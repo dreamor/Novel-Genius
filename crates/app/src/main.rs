@@ -66,7 +66,7 @@ struct AppView {
     author_field: Entity<Field>,
     format: Format,
     chapter_scroll: UniformListScrollHandle,
-    content_scroll: UniformListScrollHandle,
+    content_scroll: gpui::ScrollHandle,
     status: String,
     exporting: bool,
     _subs: Vec<gpui::Subscription>,
@@ -84,7 +84,7 @@ impl AppView {
             author_field,
             format: Format::Mobi,
             chapter_scroll: UniformListScrollHandle::new(),
-            content_scroll: UniformListScrollHandle::new(),
+            content_scroll: gpui::ScrollHandle::new(),
             status: "尚未打开小说。用命令行传入 .txt 路径，或稍后接入文件选择。".into(),
             exporting: false,
             _subs: Vec::new(),
@@ -233,7 +233,6 @@ impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chapter_count = self.loaded.as_ref().map(|l| l.chapters.len()).unwrap_or(0);
         let lines = self.content_lines();
-        let line_count = lines.len();
         let status = self.status.clone();
         let exporting = self.exporting;
         let format = self.format;
@@ -325,8 +324,8 @@ impl Render for AppView {
                                                             MouseButton::Left,
                                                             cx.listener(move |this, _, _w, cx| {
                                                                 this.selected = i;
-                                                                this.content_scroll =
-                                                                    UniformListScrollHandle::new();
+                                                                this.content_scroll
+                                                                    .scroll_to_top_of_item(0);
                                                                 cx.notify();
                                                             }),
                                                         )
@@ -341,35 +340,26 @@ impl Render for AppView {
                                 .flex_1(),
                             ),
                     )
-                    // 中：正文浏览
+                    // 中：正文浏览（单章全文，可滚动；行高自然，避免 uniform_list 等高假设导致重叠）
                     .child(
-                        div().flex_1().flex().flex_col().bg(rgb(0xfbfcfb)).child(
-                            uniform_list(
-                                "content",
-                                line_count,
-                                cx.processor(
-                                    move |_this, range: std::ops::Range<usize>, _w, _cx| {
-                                        let mut items = Vec::new();
-                                        for i in range {
-                                            let line = lines.get(i).cloned().unwrap_or_default();
-                                            items.push(
-                                                div()
-                                                    .id(i)
-                                                    .min_h(px(26.))
-                                                    .px_6()
-                                                    .py_1()
-                                                    .text_size(px(15.))
-                                                    .text_color(rgb(0x22302c))
-                                                    .child(line),
-                                            );
-                                        }
-                                        items
-                                    },
-                                ),
-                            )
+                        div()
+                            .id("content")
+                            .flex_1()
+                            .overflow_y_scroll()
                             .track_scroll(&self.content_scroll)
-                            .flex_1(),
-                        ),
+                            .bg(rgb(0xfbfcfb))
+                            .px_6()
+                            .py_3()
+                            .flex()
+                            .flex_col()
+                            .children(lines.into_iter().map(|line| {
+                                div()
+                                    .min_h(px(26.))
+                                    .py_1()
+                                    .text_size(px(15.))
+                                    .text_color(rgb(0x22302c))
+                                    .child(line)
+                            })),
                     )
                     // 右：元数据与成书
                     .child(
