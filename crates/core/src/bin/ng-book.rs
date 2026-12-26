@@ -9,7 +9,7 @@ use std::{env, ffi::OsString, fs, path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "ng-book <输入.txt> <新输出目录> [选项]
   --title 书名             默认使用输入文件主名
-  --author 作者            可选
+  --author 作者            可选；不填时 Kindle 可能显示 Unknown
   --heading 正则           替代默认分章规则，逐行去首尾空白后从行首匹配
   --encoding 编码          auto（默认）| utf8 | gb18030 | utf16le | utf16be
   --format 格式            mobi（默认双格式）| epub | mobi7 | azw3 | all
@@ -138,6 +138,9 @@ fn run(opts: Options) -> Result<()> {
     temp.persist_noclobber(&epub_path).map_err(|e| e.error)?;
     println!("EPUB2：{}", epub_path.display());
     if !opts.formats.is_empty() {
+        if book.author.is_none() {
+            eprintln!("未填写作者，Kindle 可能显示 Unknown。可用 --author \"作者笔名\" 指定署名。");
+        }
         let zero_width = text.matches('\u{200b}').count();
         if zero_width > 0 {
             eprintln!("注意：原文含 {zero_width} 个 U+200B 零宽空格。EPUB 保留原字符，Kindle 转换或回读时可能丢失。");

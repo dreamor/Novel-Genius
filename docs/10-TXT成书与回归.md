@@ -26,7 +26,7 @@ cargo run --release --locked --bin ng-book -- crates/core/tests/fixtures/txtform
 
 Kindle 模式调用本机可信的 Calibre `ebook-convert`，先用 `--converter` 指定路径，未指定时查看 macOS 标准应用目录或 PATH；Windows 可传完整的 `ebook-convert.exe` 路径。不要把 Windows 版 kindlegen 当作此参数。没有转换器或输出格式与请求不同，命令返回失败，保留已经成功生成的 EPUB；修复后请换新目录再试。这里只调用本机工具，不在仓库中分发 Calibre 或旧工具。
 
-参数 `--title` 默认取文件主名；`--author` 缺省时省略作者字段。`--encoding` 可选 `auto`、`utf8`、`gb18030`、`utf16le`、`utf16be`。使用严格解码，合法不等于一定猜对；无 BOM 混淆时请手动指定。
+参数 `--title` 默认取文件主名；`--author` 缺省时 EPUB 省略作者字段，但 Calibre 可能在 MOBI 中写入 `Unknown`。已知作者时请显式传 `--author "作者笔名"`。`--encoding` 可选 `auto`、`utf8`、`gb18030`、`utf16le`、`utf16be`。使用严格解码，合法不等于一定猜对；无 BOM 混淆时请手动指定。
 
 ## 分章与保真边界
 
@@ -73,4 +73,10 @@ cargo test --locked --test book_export -- --include-ignored
 
 **内容差异**：逐章比较原生 EPUB 和 Calibre 回转 EPUB 的 `body` 文本（包括显示标题，去除常规空白），3,848,699 个字符变为 3,848,698 个。唯一差异在从零编号的 `chapter1169`，少一个 `U+200B` 零宽空格。未定位是正向转换还是回读造成，不能声称 MOBI 逐字符无损。CLI 检测到该字符时会提示；原 TXT 与本项目 EPUB 保留它。转换器还可能改变缩进、封面和排版，不能用回转结果覆盖原书。
 
-**仍待验证**：EPUBCheck（本机未安装 Java 运行时）、Windows 实机、Kindle 阅读器上的分页、字体、封面与跳转。尚未实现卷章树编辑、图片封面、字体子集化、EPUB3 或完整桌面 UI。
+## Kindle 真机反馈（2026-12-26）
+
+用户在 Kindle 上试读 `reference/book-kindle-full/book.mobi`，确认本书阅读正常、章节跳转正常。此结论仅覆盖该设备上的这份双格式 MOBI，不代表全部机型或每个目录项都经过人工测试。
+
+已知问题：书库作者显示 `Unknown`。核对原 TXT 未找到明确署名，参考 EPUB 和本次 EPUB 均无 `dc:creator`；本次 MOBI 两个头的 EXTH 100 都是 `Unknown`。对照显式传 `--author 样本组` 的自造样本，两处均为 `样本组`。CLI 在未填写作者的 Kindle 导出中给出提示，不自动猜测作者。正式界面导出前应展示可编辑的书名、作者及缺失提示。
+
+**仍待验证**：EPUBCheck（本机未安装 Java 运行时）、Windows 实机、其他 Kindle 格式及设备上的分页、字体、封面与跳转。尚未实现卷章树编辑、图片封面、字体子集化、EPUB3 或完整桌面 UI。
