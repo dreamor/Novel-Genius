@@ -1,5 +1,5 @@
-//! Novel-Genius 桌面应用（M2 原型）：打开 TXT → 章节导航 → 元数据确认 → EPUB/MOBI 成书。
-//! 正文只读浏览；校对/编辑在后续里程碑接入。成书在后台线程执行，不阻塞 UI。
+//! Novel-Genius 桌面应用（M2 原型）：打开 TXT → 章节导航 → 查找替换（带撤销）→ 元数据 → EPUB/MOBI 成书。
+//! 正文目前只读浏览 + 查找替换编辑；自由光标编辑在后续里程碑接入。成书在后台线程执行。
 
 mod field;
 
@@ -11,7 +11,12 @@ use gpui::{
     TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use novel_genius_core::{chapter, kindle::KindleFormat, publication, text};
+use novel_genius_core::{
+    chapter,
+    diff::{Edit, UndoStack},
+    kindle::KindleFormat,
+    publication, text,
+};
 
 const UI_FONT: &str = if cfg!(target_os = "macos") {
     "PingFang SC"
@@ -64,12 +69,16 @@ struct AppView {
     selected: usize,
     title_field: Entity<Field>,
     author_field: Entity<Field>,
+    search_field: Entity<Field>,
+    replace_field: Entity<Field>,
+    use_regex: bool,
+    match_count: Option<usize>,
+    undo: UndoStack,
     format: Format,
     chapter_scroll: UniformListScrollHandle,
     content_scroll: gpui::ScrollHandle,
     status: String,
     exporting: bool,
-    _subs: Vec<gpui::Subscription>,
 }
 
 impl AppView {
@@ -77,25 +86,32 @@ impl AppView {
         let title_field = cx.new(|cx| Field::new(String::new(), "书名", cx));
         let author_field =
             cx.new(|cx| Field::new(String::new(), "作者（未填可能显示 Unknown）", cx));
+        let search_field = cx.new(|cx| Field::new(String::new(), "查找内容", cx));
+        let replace_field = cx.new(|cx| Field::new(String::new(), "替换为", cx));
         let mut view = Self {
             loaded: None,
             selected: 0,
             title_field,
             author_field,
+            search_field,
+            replace_field,
+            use_regex: false,
+            match_count: None,
+            undo: UndoStack::new(),
             format: Format::Mobi,
             chapter_scroll: UniformListScrollHandle::new(),
             content_scroll: gpui::ScrollHandle::new(),
-            status: "尚未打开小说。用命令行传入 .txt 路径，或稍后接入文件选择。".into(),
+            status: "尚未打开小说。点「打开」或命令行传入 .txt 路径。".into(),
             exporting: false,
-            _subs: Vec::new(),
         };
         if let Some(path) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
-            view.open(PathBuf::from(path), window, cx);
+            view.open(PathBuf::from(path), cx);
         }
+        let _ = window;
         view
     }
 
-    fn open(&mut self, path: PathBuf, _window: &Window, cx: &mut Context<Self>) {
+    fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match load_book(&path) {
             Ok((loaded, suggested_title, suggested_author)) => {
                 self.title_field
@@ -110,9 +126,156 @@ impl AppView {
                     loaded.chapters.len()
                 );
                 self.selected = 0;
+                self.undo = UndoStack::new();
+                self.match_count = None;
                 self.loaded = Some(loaded);
             }
             Err(e) => self.status = format!("打开失败：{e}"),
+        }
+        cx.notify();
+    }
+
+    fn open_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .add_filter("文本文件", &["txt"])
+                .pick_file()
+                .await;
+            if let Some(file) = file {
+                let path = file.path().to_path_buf();
+                let _ = this.update(cx, |this, cx| this.open(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn rebuild_chapters(&mut self) {
+        let Some(l) = &mut self.loaded else {
+            return;
+        };
+        let built = chapter::split(&l.text, "书", None, None).ok().map(|book| {
+            let mut v = Vec::new();
+            let mut cur = 0usize;
+            for c in &book.chapters {
+                let h = c.heading.map(|x| x.len()).unwrap_or(0);
+                let s = cur + h;
+                let e = s + c.body.len();
+                v.push(ChapterInfo {
+                    title: c.title.clone(),
+                    start: s,
+                    end: e,
+                });
+                cur = e;
+            }
+            v
+        });
+        if let Some(v) = built {
+            l.chapters = v;
+            if self.selected >= l.chapters.len() {
+                self.selected = l.chapters.len().saturating_sub(1);
+            }
+        }
+    }
+
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let search = self.search_field.read(cx).value().to_string();
+        if search.is_empty() {
+            self.match_count = None;
+            cx.notify();
+            return;
+        }
+        let pat = if self.use_regex {
+            search
+        } else {
+            regex::escape(&search)
+        };
+        match regex::Regex::new(&pat) {
+            Ok(re) => self.match_count = Some(re.find_iter(&l.text).count()),
+            Err(e) => {
+                self.match_count = None;
+                self.status = format!("正则错误：{e}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.loaded.as_ref().map(|l| l.text.clone()) else {
+            return;
+        };
+        let search = self.search_field.read(cx).value().to_string();
+        let replace = self.replace_field.read(cx).value().to_string();
+        if search.is_empty() {
+            return;
+        }
+        let pat = if self.use_regex {
+            search
+        } else {
+            regex::escape(&search)
+        };
+        let edits = match compute_replace_edits(&text, &pat, &replace, self.use_regex) {
+            Ok(e) => e,
+            Err(e) => {
+                self.status = format!("正则错误：{e}");
+                cx.notify();
+                return;
+            }
+        };
+        if edits.is_empty() {
+            self.status = "无匹配。".into();
+            cx.notify();
+            return;
+        }
+        let n = edits.len();
+        match self.undo.apply_stages(&text, [edits]) {
+            Ok(new_text) => {
+                if let Some(l) = &mut self.loaded {
+                    l.text = new_text;
+                }
+                self.rebuild_chapters();
+                self.match_count = Some(0);
+                self.status = format!("已替换 {n} 处。");
+            }
+            Err(e) => self.status = format!("替换失败：{e}"),
+        }
+        cx.notify();
+    }
+
+    fn undo_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.loaded.as_ref().map(|l| l.text.clone()) else {
+            return;
+        };
+        match self.undo.undo(&cur) {
+            Some(Ok(prev)) => {
+                if let Some(l) = &mut self.loaded {
+                    l.text = prev;
+                }
+                self.rebuild_chapters();
+                self.status = "已撤销。".into();
+            }
+            Some(Err(e)) => self.status = format!("撤销失败：{e}"),
+            None => self.status = "没有可撤销的操作。".into(),
+        }
+        cx.notify();
+    }
+
+    fn redo_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.loaded.as_ref().map(|l| l.text.clone()) else {
+            return;
+        };
+        match self.undo.redo(&cur) {
+            Some(Ok(next)) => {
+                if let Some(l) = &mut self.loaded {
+                    l.text = next;
+                }
+                self.rebuild_chapters();
+                self.status = "已重做。".into();
+            }
+            Some(Err(e)) => self.status = format!("重做失败：{e}"),
+            None => self.status = "没有可重做的操作。".into(),
         }
         cx.notify();
     }
@@ -229,6 +392,49 @@ fn load_book(path: &PathBuf) -> Result<(Loaded, String, Option<String>), String>
     ))
 }
 
+/// 计算查找替换的编辑区间（相对原文）。`pat` 已是正则（字面模式调用前先 escape）。
+/// 字面替换不做 `$n` 展开；正则替换用捕获展开。跳过内容不变的匹配。
+fn compute_replace_edits(
+    text: &str,
+    pat: &str,
+    replace: &str,
+    use_regex: bool,
+) -> Result<Vec<Edit>, String> {
+    let re = regex::Regex::new(pat).map_err(|e| e.to_string())?;
+    let mut edits = Vec::new();
+    for cap in re.captures_iter(text) {
+        let m = cap.get(0).unwrap();
+        let new = if use_regex {
+            let mut s = String::new();
+            cap.expand(replace, &mut s);
+            s
+        } else {
+            replace.to_string()
+        };
+        if text[m.start()..m.end()] != new {
+            edits.push(Edit::new(m.start(), m.end(), new));
+        }
+    }
+    Ok(edits)
+}
+
+/// 小按钮工厂。
+fn button(label: &str, enabled: bool) -> gpui::Div {
+    div()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .text_size(px(12.))
+        .cursor_pointer()
+        .bg(if enabled {
+            rgb(0x167769)
+        } else {
+            rgb(0xc4cfcb)
+        })
+        .text_color(rgb(0xffffff))
+        .child(label.to_string())
+}
+
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chapter_count = self.loaded.as_ref().map(|l| l.chapters.len()).unwrap_or(0);
@@ -238,6 +444,10 @@ impl Render for AppView {
         let format = self.format;
         let has_book = self.loaded.is_some();
         let author_missing = self.author_field.read(cx).value().trim().is_empty();
+        let use_regex = self.use_regex;
+        let match_count = self.match_count;
+        let can_undo = self.undo.can_undo();
+        let can_redo = self.undo.can_redo();
 
         div()
             .size_full()
@@ -250,7 +460,7 @@ impl Render for AppView {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .px_4()
                     .py_2()
                     .bg(rgb(0x18342f))
@@ -260,6 +470,11 @@ impl Render for AppView {
                             .text_color(rgb(0xffffff))
                             .child("Novel-Genius"),
                     )
+                    .child(button("打开", true).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| this.open_dialog(cx)),
+                    ))
+                    .child(div().flex_1())
                     .child(
                         div()
                             .text_size(px(12.))
@@ -340,7 +555,7 @@ impl Render for AppView {
                                 .flex_1(),
                             ),
                     )
-                    // 中：正文浏览（单章全文，可滚动；行高自然，避免 uniform_list 等高假设导致重叠）
+                    // 中：正文浏览
                     .child(
                         div()
                             .id("content")
@@ -361,19 +576,96 @@ impl Render for AppView {
                                     .child(line)
                             })),
                     )
-                    // 右：元数据与成书
+                    // 右：查找替换 + 元数据 + 成书（可滚动）
                     .child(
                         div()
-                            .w(px(280.))
+                            .id("side")
+                            .w(px(300.))
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .gap_2()
                             .p_4()
                             .bg(rgb(0xffffff))
                             .border_l_1()
                             .border_color(rgb(0xdadfdc))
                             .child(
                                 div()
+                                    .text_size(px(14.))
+                                    .text_color(rgb(0x18342f))
+                                    .child("查找替换"),
+                            )
+                            .child(self.search_field.clone())
+                            .child(self.replace_field.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("regex")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .bg(if use_regex {
+                                                rgb(0x167769)
+                                            } else {
+                                                rgb(0xeef2f0)
+                                            })
+                                            .text_color(if use_regex {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0x2c3a36)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _w, cx| {
+                                                    this.use_regex = !this.use_regex;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("正则"),
+                                    )
+                                    .child(
+                                        div().text_size(px(12.)).text_color(rgb(0x5a6b66)).child(
+                                            match_count
+                                                .map(|n| format!("命中 {n} 处"))
+                                                .unwrap_or_default(),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(button("查找", has_book).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| this.find(cx)),
+                                    ))
+                                    .child(button("全部替换", has_book).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| this.replace_all(cx)),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(button("撤销", can_undo).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| this.undo_edit(cx)),
+                                    ))
+                                    .child(button("重做", can_redo).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| this.redo_edit(cx)),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .mt_2()
                                     .text_size(px(14.))
                                     .text_color(rgb(0x18342f))
                                     .child("书籍信息"),
@@ -443,7 +735,7 @@ impl Render for AppView {
                             )
                             .child({
                                 let btn = div()
-                                    .mt_3()
+                                    .mt_2()
                                     .px_4()
                                     .py_2()
                                     .rounded_md()
@@ -473,7 +765,7 @@ impl Render for AppView {
                             })
                             .child(
                                 div()
-                                    .mt_2()
+                                    .mt_1()
                                     .text_size(px(12.))
                                     .text_color(rgb(0x5a6b66))
                                     .child("输出到源文件旁的新目录，不覆盖原书。"),
@@ -486,7 +778,7 @@ impl Render for AppView {
 fn main() {
     application().run(|cx: &mut App| {
         field::bind_keys(cx);
-        let bounds = Bounds::centered(None, gpui::size(px(1240.), px(820.)), cx);
+        let bounds = Bounds::centered(None, gpui::size(px(1280.), px(840.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -504,4 +796,48 @@ fn main() {
         .expect("打开窗口失败");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_replace_edits_and_undo() {
+        let text = "甲说：你好，世界。乙说：你好，朋友。";
+        let edits = compute_replace_edits(text, &regex::escape("你好"), "您好", false).unwrap();
+        assert_eq!(edits.len(), 2);
+        let mut undo = UndoStack::new();
+        let new = undo.apply_stages(text, [edits]).unwrap();
+        assert_eq!(new, "甲说：您好，世界。乙说：您好，朋友。");
+        assert_eq!(undo.undo(&new).unwrap().unwrap(), text);
+        assert_eq!(undo.redo(text).unwrap().unwrap(), new);
+    }
+
+    #[test]
+    fn regex_replace_expands_captures() {
+        let text = "第1章 起\n第2章 承";
+        let edits = compute_replace_edits(text, r"第(\d+)章", "Chapter $1", true).unwrap();
+        let mut undo = UndoStack::new();
+        let new = undo.apply_stages(text, [edits]).unwrap();
+        assert_eq!(new, "Chapter 1 起\nChapter 2 承");
+    }
+
+    #[test]
+    fn literal_dollar_is_not_expanded() {
+        let text = "价格 X 元";
+        let edits = compute_replace_edits(text, &regex::escape("X"), "$1", false).unwrap();
+        let mut undo = UndoStack::new();
+        assert_eq!(undo.apply_stages(text, [edits]).unwrap(), "价格 $1 元");
+    }
+
+    #[test]
+    fn no_match_and_invalid_regex() {
+        assert!(
+            compute_replace_edits("abc", &regex::escape("zzz"), "x", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(compute_replace_edits("abc", "[", "x", true).is_err());
+    }
 }
