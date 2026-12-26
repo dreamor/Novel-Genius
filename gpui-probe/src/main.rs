@@ -72,6 +72,12 @@ fn byte_to_utf16(s: &str, b: usize) -> usize {
 const IME_CONTEXT: &str = "ImeSearchBox";
 const BOX_FONT_SIZE: f32 = 13.0;
 
+// Novel-Genius mac port: Microsoft YaHei only exists on Windows; use PingFang SC on macOS.
+#[cfg(target_os = "macos")]
+const UI_FONT: &str = "PingFang SC";
+#[cfg(not(target_os = "macos"))]
+const UI_FONT: &str = "Microsoft YaHei";
+
 actions!(
     ime_search_box,
     [
@@ -179,7 +185,7 @@ impl ImeSearchBox {
     fn base_run(&self, color: gpui::Hsla) -> TextRun {
         TextRun {
             len: self.content.len(),
-            font: font("Microsoft YaHei"),
+            font: font(UI_FONT),
             color,
             background_color: None,
             underline: None,
@@ -627,7 +633,7 @@ impl Element for BoxTextElement {
     ) -> Self::PrepaintState {
         self.input.update(cx, |this, _| this.last_content_bounds = Some(bounds));
         let input = self.input.read(cx);
-        let font = font("Microsoft YaHei");
+        let font = font(UI_FONT);
         let normal_color: gpui::Hsla = rgb(0x0f172a).into();
         let mut runs = Vec::new();
         match &input.marked_range {
@@ -759,7 +765,7 @@ impl Render for ImeSearchBox {
             .border_color(if focused { rgb(0x2563eb) } else { rgb(0xcbd2de) })
             .rounded_md()
             .cursor(CursorStyle::IBeam)
-            .font_family("Microsoft YaHei")
+            .font_family(UI_FONT)
             .text_size(px(13.))
             .track_focus(&focus_handle)
             .key_context(IME_CONTEXT)
@@ -1152,7 +1158,7 @@ impl Render for ProbeView {
                     .bg(rgb(0xeef2ff))
                     .text_size(px(12.))
                     .text_color(rgb(0x1e293b))
-                    .font_family("Microsoft YaHei")
+                    .font_family(UI_FONT)
                     .child(status),
             )
             .child(
@@ -1201,7 +1207,7 @@ impl Render for ProbeView {
                                 .items_center()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .font_family("Microsoft YaHei")
+                                .font_family(UI_FONT)
                                 .text_size(px(14.))
                                 .child(
                                     div()
@@ -1393,6 +1399,7 @@ fn schedule_bench(window: &Window, _cx: &mut App, view: Entity<ProbeView>) {
     });
 }
 
+#[cfg(windows)]
 fn install_panic_dialog() {
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture().to_string();
@@ -1412,11 +1419,13 @@ fn install_panic_dialog() {
     }));
 }
 
+#[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(hwnd: *mut core::ffi::c_void, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn SetUnhandledExceptionFilter(
@@ -1424,6 +1433,7 @@ extern "system" {
     ) -> Option<extern "system" fn(*mut core::ffi::c_void) -> i32>;
 }
 
+#[cfg(windows)]
 #[link(name = "ntdll")]
 extern "system" {
     fn RtlCaptureStackBackTrace(
@@ -1435,6 +1445,7 @@ extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct SymbolInfoW {
     size_of_struct: u32,
@@ -1455,6 +1466,7 @@ struct SymbolInfoW {
     name: [u16; 1024],
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct ImagehlpLineW64 {
     size_of_struct: u32,
@@ -1466,6 +1478,7 @@ struct ImagehlpLineW64 {
     line_address: u64,
 }
 
+#[cfg(windows)]
 #[link(name = "dbghelp")]
 extern "system" {
     fn SymInitializeW(h_process: *mut core::ffi::c_void, search_path: *const u16, invade: i32) -> i32;
@@ -1475,11 +1488,13 @@ extern "system" {
     fn SymGetLineFromAddrW64(h_process: *mut core::ffi::c_void, addr: u64, disp: *mut u32, line: *mut ImagehlpLineW64) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
 }
 
+#[cfg(windows)]
 fn resolve_addr(hproc: *mut core::ffi::c_void, addr: u64) -> String {
     if addr == 0 { return String::new(); }
     unsafe {
@@ -1508,6 +1523,7 @@ fn resolve_addr(hproc: *mut core::ffi::c_void, addr: u64) -> String {
     }
 }
 
+#[cfg(windows)]
 fn init_dbghelp() {
     let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
     let hproc = unsafe { GetCurrentProcess() };
@@ -1518,6 +1534,7 @@ fn init_dbghelp() {
     }
 }
 
+#[cfg(windows)]
 extern "system" fn native_crash_filter(info: *mut core::ffi::c_void) -> i32 {
     let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
     let hproc = unsafe { GetCurrentProcess() };
@@ -1561,15 +1578,21 @@ extern "system" fn native_crash_filter(info: *mut core::ffi::c_void) -> i32 {
 }
 
 fn main() {
-    init_dbghelp();
-    install_panic_dialog();
-    unsafe {
-        SetUnhandledExceptionFilter(Some(native_crash_filter));
+    #[cfg(windows)]
+    {
+        init_dbghelp();
+        install_panic_dialog();
+        unsafe {
+            SetUnhandledExceptionFilter(Some(native_crash_filter));
+        }
     }
     application().run(|cx: &mut App| {
         bind_ime_keys(cx);
         let auto_bench = std::env::args().any(|a| a == "--auto-bench");
         let ime_selftest = std::env::args().any(|a| a == "--ime-selftest");
+        // Novel-Genius mac port: drive the highlight render path without UI automation.
+        let search_pattern = std::env::args()
+            .find_map(|a| a.strip_prefix("--search=").map(|s| s.to_string()));
         let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
         cx.open_window(
             WindowOptions {
@@ -1591,6 +1614,12 @@ fn main() {
                 } else if ime_selftest {
                     window.on_next_frame(move |window, cx| {
                         run_ime_selftest(window, cx, ime_box);
+                    });
+                }
+                if let Some(pattern) = search_pattern {
+                    let view2 = view.clone();
+                    window.on_next_frame(move |window, cx| {
+                        view2.update(cx, |this, cx| this.apply_search(&pattern, "pcre2", window, cx));
                     });
                 }
                 view

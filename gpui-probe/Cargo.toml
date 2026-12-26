@@ -14,9 +14,18 @@ pcre2 = "0.2.11"
 encoding_rs = "0.8"
 serde_json = "1"
 
+# Novel-Genius mac port: gpui-pre-platform pulls the macOS backend with
+# default-features = false; without `font-kit` the CoreText font system is
+# compiled out and no text renders at all.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-pre-macos = { version = "=0.3.14", features = ["font-kit"] }
+
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# Novel-Genius mac port: vendored to implement the atlas trait items that the
+# Arke-patched gpui-pre (zed#67659) requires of every platform backend.
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 
 [profile.release]
 opt-level = 3

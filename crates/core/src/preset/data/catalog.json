@@ -1,0 +1,349 @@
+{
+  "_comment": "txtFormat V2.10 下拉预设名候选（UTF-16LE 提取并过滤，非完整清单）。help_doc 仅表示帮助文档中有同名预设；pending 尚无同名关联。两者均不表示已完成原工具名称、正则与替换的配对。",
+  "entries": [
+    {
+      "name": "繁转简(GBK2GB)",
+      "status": "pending"
+    },
+    {
+      "name": "繁转简(BIG52GB)",
+      "status": "pending"
+    },
+    {
+      "name": "简转繁(GB2BIG5)",
+      "status": "pending"
+    },
+    {
+      "name": "简转繁(GB2GBK)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 常见错别字(自定义)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 云轩阁广告",
+      "status": "pending"
+    },
+    {
+      "name": "查找 UU书盟广告",
+      "status": "pending"
+    },
+    {
+      "name": "查找 小说txt天堂广告",
+      "status": "pending"
+    },
+    {
+      "name": "OCR 修正之三:常见字",
+      "status": "pending"
+    },
+    {
+      "name": "OCR 修正之二:常见词组",
+      "status": "pending"
+    },
+    {
+      "name": "OCR 修正之一:人和入",
+      "status": "pending"
+    },
+    {
+      "name": "单引号独用修正组合之四‘’“",
+      "status": "pending"
+    },
+    {
+      "name": "单引号独用修正组合之三”‘’“",
+      "status": "pending"
+    },
+    {
+      "name": "单引号独用修正组合之二‘”",
+      "status": "pending"
+    },
+    {
+      "name": "单引号独用修正组合之一“’",
+      "status": "pending"
+    },
+    {
+      "name": "查找 分隔线",
+      "status": "pending"
+    },
+    {
+      "name": "查找 章末广告(需要先格式处理)",
+      "status": "pending"
+    },
+    {
+      "name": "将4个半角空格或两个全角空格转换成换行",
+      "status": "help_doc"
+    },
+    {
+      "name": "以句号为段落标记，强制分段",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 引号引住的多行硬回车的处理(五行)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 引号引住的多行硬回车的处理(四行)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 引号引住的多行硬回车的处理(三行)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 引号引住的多行硬回车的处理(双行)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 超过5行的段落",
+      "status": "pending"
+    },
+    {
+      "name": "查找 干扰符",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 各种括号括起来的内容",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 标点缺失",
+      "status": "pending"
+    },
+    {
+      "name": "查找 长句(用于检查标点缺失)",
+      "status": "pending"
+    },
+    {
+      "name": "查找 纯序号章节名（默认添加“第章”）",
+      "status": "pending"
+    },
+    {
+      "name": "查找 缺少‘章’字的章节名",
+      "status": "pending"
+    },
+    {
+      "name": "查找 缺少‘第’字的章节名",
+      "status": "pending"
+    },
+    {
+      "name": "将纯数字章名替换为第X章",
+      "status": "pending"
+    },
+    {
+      "name": "章节标题顶格",
+      "status": "pending"
+    },
+    {
+      "name": "查找 章节名",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 叠词",
+      "status": "pending"
+    },
+    {
+      "name": "按排版规范处理章节标题(须先删除空白行)",
+      "status": "pending"
+    },
+    {
+      "name": "删除空白行",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 无标点的行尾（默认增加句号）",
+      "status": "pending"
+    },
+    {
+      "name": "查找 行尾右引号前缺少标点（默认为增加叹号）",
+      "status": "pending"
+    },
+    {
+      "name": "查找 “的得地”误用",
+      "status": "pending"
+    },
+    {
+      "name": "查找 常见错别字",
+      "status": "pending"
+    },
+    {
+      "name": "查找 拼音",
+      "status": "pending"
+    },
+    {
+      "name": "查找 硬回车",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 空白行中的空格（默认删除空格，保留空行）",
+      "status": "pending"
+    },
+    {
+      "name": "查找 中文间的空格",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 查找段首书名号",
+      "status": "pending"
+    },
+    {
+      "name": "查找 叠字",
+      "status": "pending"
+    },
+    {
+      "name": "查找 不规则的标点符号",
+      "status": "pending"
+    },
+    {
+      "name": "查找 不常见的特殊字符",
+      "status": "pending"
+    },
+    {
+      "name": "查找 数字串",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 字母串",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 半角标点符号",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 防和谐间隔符",
+      "status": "pending"
+    },
+    {
+      "name": "查找 屏蔽字",
+      "status": "pending"
+    },
+    {
+      "name": "查找 单引号独用",
+      "status": "pending"
+    },
+    {
+      "name": "查找 嵌套的双引号",
+      "status": "pending"
+    },
+    {
+      "name": "查找 含有 ps 的行",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 字数:xxxx",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 更新时间…本章字数 及 字数:xxxx",
+      "status": "pending"
+    },
+    {
+      "name": "查找 广告及其它问题……",
+      "status": "pending"
+    },
+    {
+      "name": "查找 段首字母串",
+      "status": "pending"
+    },
+    {
+      "name": "查找 不规则重复章节名",
+      "status": "pending"
+    },
+    {
+      "name": "查找 同行重复章节名",
+      "status": "pending"
+    },
+    {
+      "name": "查找 重复行",
+      "status": "pending"
+    },
+    {
+      "name": "查找 章节名数字间的空格",
+      "status": "pending"
+    },
+    {
+      "name": "查找 章节名数字间的小数点",
+      "status": "pending"
+    },
+    {
+      "name": "查找 章节标题文本中的小数点",
+      "status": "pending"
+    },
+    {
+      "name": "查找 章节标题广告",
+      "status": "pending"
+    },
+    {
+      "name": "查找 汉字间的点号",
+      "status": "pending"
+    },
+    {
+      "name": "查找 生僻字",
+      "status": "pending"
+    },
+    {
+      "name": "查找 不规范的章节名",
+      "status": "pending"
+    },
+    {
+      "name": "查找 包含串1且不包含串2的行",
+      "status": "pending"
+    },
+    {
+      "name": "查找 从指定字符串开始到行尾的行",
+      "status": "pending"
+    },
+    {
+      "name": "查找 以指定字符串开始的行",
+      "status": "pending"
+    },
+    {
+      "name": "查找 包含指定字符串的行",
+      "status": "pending"
+    },
+    {
+      "name": "查找 从指定字符串开始到下一个空行的内容",
+      "status": "pending"
+    },
+    {
+      "name": "查找 同时包含串1和串2的行",
+      "status": "pending"
+    },
+    {
+      "name": "查找 以指定字符(串)开始的行",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 日期时间",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 网络地址",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 单独行的双省略号",
+      "status": "pending"
+    },
+    {
+      "name": "查找 硬回车处理1",
+      "status": "pending"
+    },
+    {
+      "name": "查找 硬回车处理2",
+      "status": "pending"
+    },
+    {
+      "name": "将 chapter X 替换为第X章",
+      "status": "pending"
+    },
+    {
+      "name": "查找 【】括起来的内容",
+      "status": "help_doc"
+    },
+    {
+      "name": "查找 HTML 标识",
+      "status": "help_doc"
+    }
+  ]
+}

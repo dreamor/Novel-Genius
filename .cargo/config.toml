@@ -1,0 +1,4 @@
+# 随程序静态链接 pcre2-sys 自带的库，不要求用户安装 Homebrew PCRE2。
+# 可在单次构建时通过环境变量覆盖；不更改用户的 registry / 镜像配置。
+[env]
+PCRE2_SYS_STATIC = "1"

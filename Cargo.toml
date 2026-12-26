@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/core"]
+# gpui-probe 保留为独立探针 crate：它自带 [patch.crates-io]（vendored gpui-pre）
+# 与独立 Cargo.lock，作为 workspace 成员会使 patch 失效。产品 UI（crates/app，M2）
+# 接入时再统一 gpui 依赖与 patch 到本根。
+exclude = ["gpui-probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/dreamor/Novel-Genius"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ropey = "1.6.1"
+regex = "1.13.2"
+pcre2 = "0.2.11"
+encoding_rs = "0.8"
+aho-corasick = "1.1"
+rayon = "1.10"
+similar = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
