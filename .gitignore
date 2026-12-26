@@ -18,6 +18,8 @@ gpui-probe/ime_selftest.json
 gpui-probe/*.log
 gpui-probe/*.png
 !docs/assets/*.png
+# macOS 探针截图含本地样书正文，仅本地留存
+/docs/assets/mac-probe-*.png
 panic.log
 native_crash.log
 dumps/
@@ -26,3 +28,7 @@ dumps/
 Thumbs.db
 .DS_Store
 *.bak
+
+# 老工具实物资产（闭源第三方，仅本地兼容基准用，不入库）
+/reference/*
+!/reference/README.md

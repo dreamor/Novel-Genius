@@ -1,11 +1,11 @@
 # Novel-Genius
 
-> 面向中文网文/小说处理的 Windows 原生桌面工具：**把 txtFormat（文本校对清洗）与 EasyPub（分章排版制作电子书）合并到一个极速应用里**。
+> 面向中文小说的原生桌面编辑器项目，目标是整合 txtFormat 的校对清洗与 EasyPub 的分章、排版和成书功能。
 
-当前仓库已完成**技术选型与核心可行性验证**，正式技术路线确定为：
+目前提供 Rust 核心库和独立 GPUI 探针，**尚非可发布的完整编辑器**。见 [开发规划](docs/03-架构设计与开发规划.md) 和 [正确性审查与回归验证](docs/07-正确性审查与回归验证.md)。
 
-- **只做 Windows**（首版不考虑跨平台）
-- **Rust + GPUI（`gpui-pre 0.3.14`）原生 DirectX 11 / DirectWrite 渲染**，不走 Tauri / WebView2 套壳
+- 目标平台：**Windows + macOS**。MOBI/AZW3 为核心交付，简繁转换延后。
+- **Rust + GPUI（`gpui-pre 0.3.14`）**：Windows 使用 DirectX 11 / DirectWrite，macOS 使用 Metal / CoreText。
 - **Windows 中文输入法方案**：采用 [Arke](https://github.com/Koimsurai/Arke) 在 `third_party/` 中维护的 `gpui-pre` / `gpui-pre-windows` 补丁副本（含 `0039-ime-position`、`0063-composition-keeps-its-field` 等补丁），已实测微软拼音组字、候选窗定位、上屏、退格、光标移动、快捷键全链路可用。
 
 ![GPUI 探针中文搜索高亮实测](docs/assets/gpui-search-demo.png)
@@ -18,13 +18,18 @@
 
 ```text
 .
-├── gpui-probe/                 # GPUI + IME + 大文本性能验证探针（当前可直接编译运行的工程）
+├── crates/core/                # 校对、编码、规则、事务及测试（cargo test --locked --workspace）
+├── gpui-probe/                 # GPUI + IME + 大文本性能验证探针（独立 Cargo 工程）
 │   ├── src/main.rs             # ImeSearchBox（EntityInputHandler）、自定义 BoxTextElement、基准测试
 │   └── vendor/                 # 从 Arke third_party 原样复制的 gpui-pre 与 gpui-pre-windows（0.3.14 + 补丁）
 ├── docs/                       # 调研报告、IME 接入指南、后续架构与开发规划
 │   ├── 01-技术选型与调研报告.md
 │   ├── 02-GPUI中文输入法接入指南.md
 │   ├── 03-架构设计与开发规划.md
+│   ├── 04-macOS跨平台可行性验证.md
+│   ├── 05-老工具兼容规格.md
+│   ├── 06-EasyPub深度分析.md
+│   ├── 07-正确性审查与回归验证.md
 │   └── assets/
 ├── patches/                    # Arke 针对 gpui-pre 0.3.14 / gpui-pre-windows 0.3.14 的完整补丁序列归档
 └── THIRD_PARTY_NOTICES.md      # 第三方组件与许可证说明

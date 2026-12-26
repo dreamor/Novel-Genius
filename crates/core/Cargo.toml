@@ -1,0 +1,25 @@
+[package]
+name = "novel-genius-core"
+description = "Novel-Genius 核心业务库：文本清洗、规则引擎、老工具导入、分章、EPUB/MOBI。零 UI 依赖，跨平台，可单测/CLI。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ropey.workspace = true
+regex.workspace = true
+pcre2.workspace = true
+encoding_rs.workspace = true
+aho-corasick.workspace = true
+rayon.workspace = true
+similar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# M1 期间 ropey/serde/regex 等供后续模块（text 缓冲/project/chapter）使用，
+# 暂允许未用依赖 lint，避免骨架阶段噪声；模块补齐后移除。
+[lints.cargo]
+unused_dependencies = "allow"
