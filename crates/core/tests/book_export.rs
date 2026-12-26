@@ -1,5 +1,10 @@
 //! 从命令行读入 TXT，再独立解析归档；测试不依赖系统安装 Calibre。
-use novel_genius_core::text::{encode, Encoding, EncodingMeta};
+use novel_genius_core::{
+    chapter,
+    kindle::KindleFormat,
+    publication::{export, suggest_metadata},
+    text::{encode, Encoding, EncodingMeta},
+};
 use roxmltree::{Document, ParsingOptions};
 use std::{fs, io::Read, path::Path, process::Command};
 use zip::ZipArchive;
@@ -245,4 +250,136 @@ fn compare_local_epub_titles_and_all_source_lines() {
     let labels: Vec<_> = titles.iter().map(String::as_str).collect();
     verify(&out.join("book.epub"), &text, &labels, true);
     assert!(fs::read_to_string(src).unwrap() == text);
+}
+
+#[test]
+fn metadata_suggestion_from_labeled_filename() {
+    for stem in [
+        "《灯下集》作者：张三",
+        "《灯下集》 作者：张三",
+        "《灯下集》 - 作者：张三",
+        "《灯下集》—作者:张三",
+    ] {
+        assert_eq!(
+            suggest_metadata(stem, ""),
+            ("灯下集".to_owned(), Some("张三".to_owned())),
+            "文件名 {stem}"
+        );
+    }
+    assert_eq!(
+        suggest_metadata("《灯下集》作者:J. K. Rowling", ""),
+        ("灯下集".to_owned(), Some("J. K. Rowling".to_owned()))
+    );
+    assert_eq!(
+        suggest_metadata("灯下集 - 作者：张三", ""),
+        ("灯下集".to_owned(), Some("张三".to_owned()))
+    );
+    assert_eq!(
+        suggest_metadata("《灯下集》", ""),
+        ("灯下集".to_owned(), None)
+    );
+    // 无明确标签或有歧义：书名保持主名原样，不猜作者。
+    for stem in [
+        "灯下集 张三",
+        "灯下集 作者：张三",
+        "《灯下集》修订版",
+        "《灯下集》作者：张三 备注",
+        "作者：张三",
+        "《》作者：张三",
+        "《灯下集》作者：张三，李四",
+        "《灯下集》作者：张\u{200b}三",
+    ] {
+        assert_eq!(
+            suggest_metadata(stem, ""),
+            (stem.to_owned(), None),
+            "文件名 {stem}"
+        );
+    }
+}
+
+#[test]
+fn metadata_suggestion_from_preface_signature() {
+    let text = "灯下集\n作者：张三\n\n第一章 码头\n岸上亮起一盏灯。\n";
+    assert_eq!(
+        suggest_metadata("输入文件", text),
+        ("输入文件".to_owned(), Some("张三".to_owned()))
+    );
+    // 第一处明确标题之后的“作者：”是正文，不识别。
+    let text = "第一章 码头\n作者：张三\n岸上亮起一盏灯。\n";
+    assert_eq!(suggest_metadata("输入文件", text).1, None);
+    // 全文没有明确标题：不猜，避免误识别正文。
+    assert_eq!(
+        suggest_metadata("输入文件", "作者：张三\n一段没有章节的正文。").1,
+        None
+    );
+    // 非整行单行署名（散句）不识别。
+    let text = "本书作者：张三写过很多书\n第一章\n正文";
+    assert_eq!(suggest_metadata("输入文件", text).1, None);
+    // 署名含句读：视为正文句子，不识别。
+    let text = "作者：张三，李四。\n第一章\n正文";
+    assert_eq!(suggest_metadata("输入文件", text).1, None);
+    // 只看开头少量行（至多 5 个非空行）。
+    let text = "一\n二\n三\n四\n五\n作者：张三\n第一章\n正文";
+    assert_eq!(suggest_metadata("输入文件", text).1, None);
+    // 开头多个不同署名：歧义不猜；相同署名不算歧义。
+    let text = "作者：张三\n作者：李四\n第一章\n正文";
+    assert_eq!(suggest_metadata("输入文件", text).1, None);
+    let text = "作者：张三\n作者：张三\n第一章\n正文";
+    assert_eq!(
+        suggest_metadata("输入文件", text).1.as_deref(),
+        Some("张三")
+    );
+    // 空文本与空主名。
+    assert_eq!(
+        suggest_metadata("输入文件", ""),
+        ("输入文件".to_owned(), None)
+    );
+    assert_eq!(suggest_metadata("", ""), (String::new(), None));
+}
+
+#[test]
+fn metadata_suggestion_conflict_and_agreement() {
+    let text = "作者：张三\n第一章\n正文";
+    assert_eq!(
+        suggest_metadata("《灯下集》作者：张三", text),
+        ("灯下集".to_owned(), Some("张三".to_owned()))
+    );
+    // 文件名与正文署名不一致：不猜。
+    assert_eq!(
+        suggest_metadata("《灯下集》作者：李四", text),
+        ("灯下集".to_owned(), None)
+    );
+}
+
+#[test]
+fn export_epub_only_creates_new_dir_and_no_clobber() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "第一章 码头\n岸上亮起一盏灯。\n";
+    let book = chapter::split(text, "灯下集", Some("张三"), None).unwrap();
+    let out = tmp.path().join("嵌套 父目录").join("输出");
+    export(&book, &out, &[], None).unwrap();
+    let entries: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [std::ffi::OsString::from("book.epub")]);
+    verify(&out.join("book.epub"), text, &["第一章 码头"], false);
+    let original = fs::read(out.join("book.epub")).unwrap();
+    let err = export(&book, &out, &[], None).unwrap_err();
+    assert!(err.to_string().contains("输出目录已存在"), "{err}");
+    assert_eq!(fs::read(out.join("book.epub")).unwrap(), original);
+}
+
+#[test]
+fn export_conversion_failure_keeps_epub() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "第一章\n正文\u{200b}末尾\n";
+    let book = chapter::split(text, "书", None, None).unwrap();
+    let out = tmp.path().join("输出");
+    let missing = tmp.path().join("missing-exe");
+    assert!(export(&book, &out, &[KindleFormat::Dual], Some(&missing)).is_err());
+    // 失败后已发布的 EPUB 完整保留，且没有半成品目标文件。
+    assert!(out.join("book.epub").is_file());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    verify(&out.join("book.epub"), text, &["第一章"], false);
 }

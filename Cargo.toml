@@ -1,10 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/core"]
-# gpui-probe 保留为独立探针 crate：它自带 [patch.crates-io]（vendored gpui-pre）
-# 与独立 Cargo.lock，作为 workspace 成员会使 patch 失效。产品 UI（crates/app，M2）
-# 接入时再统一 gpui 依赖与 patch 到本根。
+members = ["crates/core", "crates/app"]
+# gpui-probe 保留为独立探针 crate：它自带 [patch.crates-io] 与独立 Cargo.lock，
+# 作为 workspace 成员会使局部 patch 失效，故继续 exclude。
 exclude = ["gpui-probe"]
+
+# M2：把 Arke third_party 的 Apache-2.0 gpui 补丁副本统一到 workspace 根，
+# 供 crates/app 使用（与 gpui-probe 相同的 vendored 路径）。
+[patch.crates-io]
+gpui-pre = { path = "gpui-probe/vendor/gpui-pre" }
+gpui-pre-windows = { path = "gpui-probe/vendor/gpui-pre-windows" }
+gpui-pre-apple = { path = "gpui-probe/vendor/gpui-pre-apple" }
 
 [workspace.package]
 version = "0.1.0"
@@ -28,6 +34,9 @@ thiserror = "2"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 tempfile = "3"
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+novel-genius-core = { path = "crates/core" }
 
 [profile.release]
 opt-level = 3

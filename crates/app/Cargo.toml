@@ -1,0 +1,21 @@
+[package]
+name = "novel-genius-app"
+description = "Novel-Genius 桌面应用（GPUI）：打开小说、章节导航、元数据确认与 EPUB/MOBI 成书。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "novel-genius"
+path = "src/main.rs"
+
+[dependencies]
+novel-genius-core.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+
+# macOS 后端需 font-kit 才会启用 CoreText 文字渲染（与 gpui-probe 一致）。
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-pre-macos = { version = "=0.3.14", features = ["font-kit"] }

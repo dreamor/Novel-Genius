@@ -24,11 +24,20 @@ cargo run --locked --release --bin ng-book -- crates/core/tests/fixtures/txtform
 
 安装 Calibre 并确保能启动 `ebook-convert` 后，省略 `--format` 默认生成 EPUB2 和双格式 MOBI；`--format all` 另生成旧版 MOBI 与独立 AZW3。程序不对 TXT 做广告删除或自动校对。详见 [TXT 成书与回归](docs/10-TXT成书与回归.md)。
 
+## 桌面应用（M2 原型）
+
+```sh
+cargo run -p novel-genius-app -- "路径/小说.txt"
+```
+
+GPUI 窗口：左侧章节列表、中间正文浏览、右侧书名/作者（中文输入法）与输出格式，点击“制作电子书”在后台导出 EPUB/MOBI。详见 [桌面应用 M2 原型](docs/11-桌面应用M2原型.md)。
+
 ## 仓库目录结构
 
 ```text
 .
-├── crates/core/                # 校对、编码、规则、事务及测试（cargo test --locked --workspace）
+├── crates/core/                # 校对、编码、规则、事务、分章、EPUB/Kindle 及测试
+├── crates/app/                 # GPUI 桌面应用（M2 原型）：章节导航 + 元数据 + 成书
 ├── gpui-probe/                 # GPUI + IME + 大文本性能验证探针（独立 Cargo 工程）
 │   ├── src/main.rs             # ImeSearchBox（EntityInputHandler）、自定义 BoxTextElement、基准测试
 │   └── vendor/                 # 从 Arke third_party 原样复制的 gpui-pre 与 gpui-pre-windows（0.3.14 + 补丁）
@@ -43,6 +52,7 @@ cargo run --locked --release --bin ng-book -- crates/core/tests/fixtures/txtform
 │   ├── 08-Windows黑盒对照操作.md
 │   ├── 09-格式整理与Kindle验证.md
 │   ├── 10-TXT成书与回归.md
+│   ├── 11-桌面应用M2原型.md
 │   └── assets/
 ├── patches/                    # Arke 针对 gpui-pre 0.3.14 / gpui-pre-windows 0.3.14 的完整补丁序列归档
 └── THIRD_PARTY_NOTICES.md      # 第三方组件与许可证说明

@@ -12,6 +12,7 @@
 //! - [`chapter`]：按标题行分章和无损书籍模型；卷章树待接入。
 //! - [`epub`]：EPUB2、NCX、目录和文字封面；EPUB3 待实现。
 //! - [`kindle`]：Calibre 桥接及独立的 Kindle 容器结构检查。
+//! - [`publication`]：本地保守元数据建议与无 UI 成书导出（桌面与 CLI 共享）。
 //! - `project` / `batch`：工程序列化、批处理调度。（M2/M3，待建）
 //!
 //! ## 关键兼容约定
@@ -26,6 +27,7 @@ pub mod epub;
 pub mod kindle;
 pub mod legacy_import;
 pub mod preset;
+pub mod publication;
 pub mod rules;
 pub mod text;
 

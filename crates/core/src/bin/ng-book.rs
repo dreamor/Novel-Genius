@@ -1,15 +1,16 @@
 //! 只读源 TXT；在新的输出目录生成 EPUB2，按需调用本机 Calibre。
 use novel_genius_core::{
-    chapter, epub,
-    kindle::{calibre, KindleFormat},
+    chapter,
+    kindle::{self, KindleFormat},
+    publication,
     text::{decode_strict_with_meta, decode_with_encoding, normalize_to_lf, Encoding},
     Error, Result,
 };
 use std::{env, ffi::OsString, fs, path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "ng-book <输入.txt> <新输出目录> [选项]
-  --title 书名             默认使用输入文件主名
-  --author 作者            可选；不填时 Kindle 可能显示 Unknown
+  --title 书名             默认取文件名《书名》或输入文件主名
+  --author 作者            可选；缺省时保守识别本地署名，仍无则 Kindle 可能显示 Unknown
   --heading 正则           替代默认分章规则，逐行去首尾空白后从行首匹配
   --encoding 编码          auto（默认）| utf8 | gb18030 | utf16le | utf16be
   --format 格式            mobi（默认双格式）| epub | mobi7 | azw3 | all
@@ -19,7 +20,7 @@ const USAGE: &str = "ng-book <输入.txt> <新输出目录> [选项]
 struct Options {
     source: PathBuf,
     directory: PathBuf,
-    title: String,
+    title: Option<String>,
     author: Option<String>,
     heading: Option<String>,
     encoding: Option<Encoding>,
@@ -32,13 +33,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     let source = PathBuf::from(args.next().ok_or_else(usage)?);
     let directory = PathBuf::from(args.next().ok_or_else(usage)?);
     let mut options = Options {
-        title: source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_owned(),
         source,
         directory,
+        title: None,
         author: None,
         heading: None,
         encoding: None,
@@ -55,7 +52,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
             .into_string()
             .map_err(|_| Error::Book("参数值必须是有效 Unicode 文本".into()))?;
         match key.to_str() {
-            Some("--title") => options.title = value,
+            Some("--title") => options.title = Some(value),
             Some("--author") => options.author = Some(value),
             Some("--heading") if !value.trim().is_empty() => options.heading = Some(value),
             Some("--encoding") => {
@@ -102,12 +99,16 @@ fn run(opts: Options) -> Result<()> {
     } else {
         decoded
     };
-    let book = chapter::split(
-        &text,
-        &opts.title,
-        opts.author.as_deref(),
-        opts.heading.as_deref(),
-    )?;
+    // 显式 --title/--author 优先；缺省才用保守的本地建议（不改动原文）。
+    let stem = opts
+        .source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let (suggested_title, suggested_author) = publication::suggest_metadata(stem, &text);
+    let title = opts.title.unwrap_or(suggested_title);
+    let author = opts.author.or(suggested_author);
+    let book = chapter::split(&text, &title, author.as_deref(), opts.heading.as_deref())?;
     let headings = book.chapters.iter().filter(|c| c.heading.is_some()).count();
     let empty = book
         .chapters
@@ -126,27 +127,16 @@ fn run(opts: Options) -> Result<()> {
         eprintln!("未识别到标题，保留全文为一章。可用 --heading 指定标题规则。");
     }
 
-    // 先在同一文件系统暂存，打包失败不留下损坏的 book.epub。
+    // 成书与转换共用无 UI 核心；失败后已发布的 book.epub 保留。
     let dir = &opts.directory;
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::create_dir(dir)?;
-    let epub_path = dir.join("book.epub");
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    epub::write_epub2(temp.as_file_mut(), &book)?;
-    temp.persist_noclobber(&epub_path).map_err(|e| e.error)?;
-    println!("EPUB2：{}", epub_path.display());
-    if !opts.formats.is_empty() {
-        if book.author.is_none() {
-            eprintln!("未填写作者，Kindle 可能显示 Unknown。可用 --author \"作者笔名\" 指定署名。");
+    if let Err(e) = publication::export(&book, dir, opts.formats, opts.converter.as_deref()) {
+        let epub = dir.join("book.epub");
+        if epub.is_file() {
+            eprintln!("已保留 EPUB：{}", epub.display());
         }
-        let zero_width = text.matches('\u{200b}').count();
-        if zero_width > 0 {
-            eprintln!("注意：原文含 {zero_width} 个 U+200B 零宽空格。EPUB 保留原字符，Kindle 转换或回读时可能丢失。");
-        }
+        return Err(e);
     }
-    let exe = calibre::executable(opts.converter.as_deref());
+    println!("EPUB2：{}", dir.join("book.epub").display());
     for &format in opts.formats {
         let filename = match format {
             KindleFormat::Dual => "book.mobi",
@@ -154,7 +144,8 @@ fn run(opts: Options) -> Result<()> {
             KindleFormat::Kf8 => "book.azw3",
         };
         let output = dir.join(filename);
-        let info = calibre::convert_epub(&exe, &epub_path, &output, format)?;
+        let info = kindle::inspect(&fs::read(&output)?)
+            .map_err(|e| Error::Book(format!("Kindle 输出复查失败：{e}")))?;
         println!(
             "{:?}：{}（{} 条记录）",
             info.format,
