@@ -10,6 +10,7 @@
 //! - [`preset`]：按帮助文档整理的原生预设及候选名表，并非老工具全部预设。
 //! - [`diff`]：字节区间编辑、事务撤销/重做、行级 diff。
 //! - `chapter`：章节识别、卷章树、切分。（M3，待建）
+//! - [`kindle`]：只读识别 Kindle 样本的记录结构，不依赖文件扩展名。
 //! - `epub`：EPUB2 兼容 / EPUB3 现代双模式打包 + MOBI/AZW3 桥接。（M3，待建）
 //! - `project` / `batch`：工程序列化、批处理调度。（M2/M3，待建）
 //!
@@ -20,6 +21,7 @@
 //! - 法律边界：只复用事实性规则/格式/行为规格，全部代码 Rust 重写，不搬运反编译代码。
 
 pub mod diff;
+pub mod kindle;
 pub mod legacy_import;
 pub mod preset;
 pub mod rules;

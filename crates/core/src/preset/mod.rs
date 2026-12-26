@@ -9,6 +9,9 @@
 
 pub mod builtin;
 pub mod catalog;
+pub mod format;
+
+pub use format::{FormatOptions, FormatPreview, Punctuation};
 
 pub use builtin::{builtin_presets, BuiltInPreset, Category, Kind, PresetError};
 pub use catalog::{catalog_entries, CatalogEntry, PairStatus};

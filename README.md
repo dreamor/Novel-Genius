@@ -30,6 +30,8 @@
 │   ├── 05-老工具兼容规格.md
 │   ├── 06-EasyPub深度分析.md
 │   ├── 07-正确性审查与回归验证.md
+│   ├── 08-Windows黑盒对照操作.md
+│   ├── 09-格式整理与Kindle验证.md
 │   └── assets/
 ├── patches/                    # Arke 针对 gpui-pre 0.3.14 / gpui-pre-windows 0.3.14 的完整补丁序列归档
 └── THIRD_PARTY_NOTICES.md      # 第三方组件与许可证说明
