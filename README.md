@@ -14,6 +14,16 @@
 
 ---
 
+## TXT 成书（命令行）
+
+使用 Rust 1.88+ 与本机 C 工具链。在仓库根执行，输出目录必须尚不存在。只生成 EPUB2 不需要安装 Calibre：
+
+```sh
+cargo run --locked --release --bin ng-book -- crates/core/tests/fixtures/txtformat/input.txt target/epub-demo --title 试灯 --format epub
+```
+
+安装 Calibre 并确保能启动 `ebook-convert` 后，省略 `--format` 默认生成 EPUB2 和双格式 MOBI；`--format all` 另生成旧版 MOBI 与独立 AZW3。程序不对 TXT 做广告删除或自动校对。详见 [TXT 成书与回归](docs/10-TXT成书与回归.md)。
+
 ## 仓库目录结构
 
 ```text
@@ -32,6 +42,7 @@
 │   ├── 07-正确性审查与回归验证.md
 │   ├── 08-Windows黑盒对照操作.md
 │   ├── 09-格式整理与Kindle验证.md
+│   ├── 10-TXT成书与回归.md
 │   └── assets/
 ├── patches/                    # Arke 针对 gpui-pre 0.3.14 / gpui-pre-windows 0.3.14 的完整补丁序列归档
 └── THIRD_PARTY_NOTICES.md      # 第三方组件与许可证说明

@@ -117,7 +117,7 @@ fn sniff_utf16(bytes: &[u8]) -> Option<Encoding> {
     let sample = &bytes[..bytes.len().min(4096)];
     let mut le = 0;
     let mut be = 0;
-    for pair in sample.chunks_exact(2) {
+    for pair in sample.as_chunks::<2>().0 {
         match pair {
             [b'\t' | b'\n' | b'\r' | b' '..=b'~', 0] => le += 1,
             [0, b'\t' | b'\n' | b'\r' | b' '..=b'~'] => be += 1,

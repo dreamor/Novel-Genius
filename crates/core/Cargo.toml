@@ -18,6 +18,11 @@ similar.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zip.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+roxmltree.workspace = true
 
 # M1 期间 ropey/serde/regex 等供后续模块（text 缓冲/project/chapter）使用，
 # 暂允许未用依赖 lint，避免骨架阶段噪声；模块补齐后移除。

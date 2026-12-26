@@ -1,5 +1,7 @@
-//! 只读检查单目录 PalmDB BOOKMOBI 容器。仅验证记录范围和分版元数据，
+//! [`calibre`] 提供外部转换；[`inspect`] 只读检查单目录 PalmDB BOOKMOBI 的记录范围和分版元数据，
 //! 不解压或校验正文、资源，不处理 DRM。检查通过不代表全书可读。
+
+pub mod calibre;
 
 use std::fmt;
 

@@ -26,12 +26,16 @@
 | `ropey` | 1.6 | 大文本 Rope 数据结构、行索引 | MIT / Apache-2.0 |
 | `pcre2` | 0.2 | PCRE2 正则绑定（支持环视、反向引用、JIT） | MIT |
 | `regex` | 1.13 | 线性时间简单正则 | MIT / Apache-2.0 |
-| `encoding_rs` | 0.8 | GBK/GB18030/UTF-16 编码识别与转换 | BSD-3-Clause / MIT |
+| `encoding_rs` | 0.8 | GBK/GB18030/UTF-16 编码识别与转换 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
+| `zip` | 2.x | EPUB2 容器写入与测试回读 | MIT |
+| `tempfile` | 3.x | 同目录暂存与禁止覆盖的输出发布 | MIT / Apache-2.0 |
+| `roxmltree` | 0.21 | 测试时解析 OPF、NCX 和 XHTML | MIT / Apache-2.0 |
 
 ## 4. 原版参考软件（仅作功能对标与格式兼容参考，未内嵌其二进制）
 
 - **txtFormat 文本校对 V2.10**：随附 `remove.txt`、`custreg.txt` 等规则库使用 GB18030 编码；本项目在导入兼容层中支持读取用户本地安装目录中的这些规则文件，不默认打包分发第三方规则文件。
-- **EasyPub**：随附 `config.xml`、`ereaders.xml` 和 `css/` 样式模板。读取用户配置和生成电子书是后续计划；若调用外部 `kindlegen`，由用户自行提供匹配运行平台的二进制，不内置分发。
+- **EasyPub**：仅对照配置和本机产物。EPUB2 打包与排版样式由本项目实现，未集成 EasyPub、kindlegen 或其样式模板。
+- **Calibre**：`ng-book` 调用用户提供的外部 `ebook-convert` 程序，未把 Calibre 打包进本项目。程序和源代码见 https://calibre-ebook.com/ 。
 
 ## 5. PCRE2 原生库
 

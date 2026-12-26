@@ -9,9 +9,9 @@
 //! - [`legacy_import`]：txtFormat custreg/remove 导入。其余格式待验证。
 //! - [`preset`]：按帮助文档整理的原生预设及候选名表，并非老工具全部预设。
 //! - [`diff`]：字节区间编辑、事务撤销/重做、行级 diff。
-//! - `chapter`：章节识别、卷章树、切分。（M3，待建）
-//! - [`kindle`]：只读识别 Kindle 样本的记录结构，不依赖文件扩展名。
-//! - `epub`：EPUB2 兼容 / EPUB3 现代双模式打包 + MOBI/AZW3 桥接。（M3，待建）
+//! - [`chapter`]：按标题行分章和无损书籍模型；卷章树待接入。
+//! - [`epub`]：EPUB2、NCX、目录和文字封面；EPUB3 待实现。
+//! - [`kindle`]：Calibre 桥接及独立的 Kindle 容器结构检查。
 //! - `project` / `batch`：工程序列化、批处理调度。（M2/M3，待建）
 //!
 //! ## 关键兼容约定
@@ -20,7 +20,9 @@
 //! - 光标/选区/高亮一律 **UTF-8 字节偏移**，仅在最外层与 IME/平台交互做 UTF-16 换算。
 //! - 法律边界：只复用事实性规则/格式/行为规格，全部代码 Rust 重写，不搬运反编译代码。
 
+pub mod chapter;
 pub mod diff;
+pub mod epub;
 pub mod kindle;
 pub mod legacy_import;
 pub mod preset;
@@ -49,6 +51,12 @@ pub enum Error {
     /// 编辑事务冲突（重叠/乱序/越界/非字符边界）。
     #[error("编辑事务冲突: {0}")]
     Edit(String),
+
+    #[error("成书失败: {0}")]
+    Book(String),
+
+    #[error("EPUB 打包失败: {0}")]
+    Zip(#[from] zip::result::ZipError),
 
     /// I/O 错误。
     #[error(transparent)]
