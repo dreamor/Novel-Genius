@@ -1,0 +1,5 @@
+# Keep patch files and Rust sources in LF so git apply / vendor comparisons work cleanly
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary

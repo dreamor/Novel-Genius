@@ -1,0 +1,28 @@
+# Rust build outputs
+**/target/
+*.map
+
+# Local workspace / IDE / assistant data
+.workbuddy/
+.vs/
+.idea/
+.vscode/
+
+# Local test sample novels (do not upload personal/copyrighted texts)
+/八十年代渔猎日常.txt
+*.tmp.txt
+
+# Probe runtime artifacts
+gpui-probe/report.json
+gpui-probe/ime_selftest.json
+gpui-probe/*.log
+gpui-probe/*.png
+!docs/assets/*.png
+panic.log
+native_crash.log
+dumps/
+
+# OS / editor misc
+Thumbs.db
+.DS_Store
+*.bak
