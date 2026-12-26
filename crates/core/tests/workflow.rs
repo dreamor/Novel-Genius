@@ -1,0 +1,146 @@
+//! 端到端工作流：规则校对 → 章节管理 → EPUB3/封面/样式导出 → 项目存档 → 批处理。
+//! 自造样本，不依赖 Calibre/真实小说。
+
+use novel_genius_core::{
+    batch::{self, BatchJob},
+    chapter,
+    epub::{Cover, EpubVersion, ExportOptions},
+    epub_style::{StyleOptions, Theme},
+    model::OwnedBook,
+    project::Project,
+    publication,
+    rulelib::RuleLibrary,
+    text::{self, EncodingMeta},
+};
+use std::io::Read;
+
+const NOVEL: &str = "作者：测试甲\n第1章 起  \n甲 乙\n广告X\n第2章 承\n丙\n第3章 转\n丁\n";
+
+#[test]
+fn full_workflow_self_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 1. 规则校对（字面删除广告 + 自定义替换）
+    let mut rules = RuleLibrary::default();
+    rules.add_remove("广告X\n");
+    rules.add_custreg("替换\n(甲) (乙)\n$1$2\n").unwrap();
+    let (pipe, errs) = rules.to_pipeline();
+    assert!(errs.is_empty());
+    let cleaned = pipe.run(NOVEL).unwrap().text;
+    assert!(!cleaned.contains("广告X"));
+    assert!(cleaned.contains("甲乙"));
+
+    // 2. 章节管理
+    let mut book = OwnedBook::from_text(&cleaned, "测试书", Some("测试甲"), None).unwrap();
+    let n0 = book.chapters.len();
+    book.merge_with_next(0).unwrap();
+    assert_eq!(book.chapters.len(), n0 - 1);
+    book.rename(0, "第一卷 合集").unwrap();
+    let text = book.to_text();
+
+    // 3. EPUB3 + 图片封面 + 样式导出
+    let cover_png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+    let opts = ExportOptions {
+        version: EpubVersion::V3,
+        cover: Cover::Image {
+            bytes: cover_png,
+            mime: "image/png".into(),
+        },
+        style: StyleOptions::webnovel(),
+        include_ncx: true,
+    };
+    let out = tmp.path().join("export");
+    let b = chapter::split(&text, "测试书", Some("测试甲"), None).unwrap();
+    publication::export_with_options(&b, &out, &[], None, &opts).unwrap();
+    let epub = std::fs::read(out.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(epub)).unwrap();
+    let mut opf = String::new();
+    zip.by_name("OEBPS/content.opf")
+        .unwrap()
+        .read_to_string(&mut opf)
+        .unwrap();
+    assert!(opf.contains("version=\"3.0\""));
+    assert!(opf.contains("cover-image"));
+    let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+    assert!(names.iter().any(|n| n == "OEBPS/nav.xhtml"));
+    assert!(names.iter().any(|n| n.starts_with("OEBPS/cover.")));
+
+    // 4. 项目存档/恢复
+    let meta = EncodingMeta {
+        encoding: text::Encoding::Utf8,
+        has_bom: false,
+    };
+    let proj =
+        Project::from_source_text(&text, "测试书", Some("测试甲"), rules.clone(), meta, None)
+            .unwrap();
+    let pp = tmp.path().join("book.ngproj");
+    proj.save(&pp).unwrap();
+    let loaded = Project::load(&pp).unwrap();
+    assert_eq!(loaded.book.to_text(), text);
+    assert_eq!(loaded.rules.rules.len(), rules.rules.len());
+
+    // 5. 批处理（EPUB-only）
+    let in1 = tmp.path().join("a.txt");
+    let in2 = tmp.path().join("b.txt");
+    std::fs::write(&in1, NOVEL).unwrap();
+    std::fs::write(&in2, NOVEL).unwrap();
+    let job = BatchJob {
+        inputs: vec![in1.clone(), in2],
+        out_dir: tmp.path().join("batch"),
+        rules: rules.clone(),
+        formats: vec![],
+        export_epub: true,
+    };
+    let reports = batch::run(&job, None, |_, _, _| {});
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|r| r.ok));
+    assert_eq!(std::fs::read(&in1).unwrap(), NOVEL.as_bytes()); // 输入不变
+}
+
+#[test]
+#[ignore = "设置 NOVEL_GENIUS_REFERENCE_TXT 为真实小说路径"]
+fn real_novel_epub3_and_project() {
+    let path = std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT").unwrap();
+    let raw = std::fs::read(&path).unwrap();
+    let (text, _) = text::decode_strict_with_meta(&raw).unwrap();
+    let text = text::normalize_to_lf(&text);
+    let book = OwnedBook::from_text(&text, "真实样本", None, None).unwrap();
+    assert!(book.chapters.len() > 1000);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("epub3");
+    let opts = ExportOptions {
+        version: EpubVersion::V3,
+        style: StyleOptions {
+            theme: Theme::Classic,
+            ..StyleOptions::classic()
+        },
+        ..ExportOptions::epub3_default()
+    };
+    let b = book.as_book();
+    publication::export_with_options(&b, &out, &[], None, &opts).unwrap();
+    let epub = std::fs::read(out.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(epub)).unwrap();
+    let mut opf = String::new();
+    zip.by_name("OEBPS/content.opf")
+        .unwrap()
+        .read_to_string(&mut opf)
+        .unwrap();
+    assert!(opf.contains("version=\"3.0\""));
+    // 项目往返
+    let meta = EncodingMeta {
+        encoding: text::Encoding::Utf8,
+        has_bom: false,
+    };
+    let proj = Project::from_source_text(
+        &text,
+        "真实样本",
+        None,
+        RuleLibrary::default(),
+        meta,
+        Some(std::path::Path::new(&path)),
+    )
+    .unwrap();
+    let pp = tmp.path().join("real.ngproj");
+    proj.save(&pp).unwrap();
+    let loaded = Project::load(&pp).unwrap();
+    assert_eq!(loaded.book.chapters.len(), book.chapters.len());
+}

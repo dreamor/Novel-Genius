@@ -57,6 +57,23 @@ pub fn export(
     formats: &[KindleFormat],
     converter: Option<&Path>,
 ) -> Result<()> {
+    export_with_options(
+        book,
+        directory,
+        formats,
+        converter,
+        &epub::ExportOptions::epub2_default(),
+    )
+}
+
+/// 同 [`export`]，但可指定 EPUB 版本/封面/样式。
+pub fn export_with_options(
+    book: &Book<'_>,
+    directory: &Path,
+    formats: &[KindleFormat],
+    converter: Option<&Path>,
+    options: &epub::ExportOptions,
+) -> Result<()> {
     if directory.try_exists()? {
         return Err(Error::Book(format!(
             "输出目录已存在，请指定新目录：{}",
@@ -70,7 +87,7 @@ pub fn export(
     fs::create_dir(directory)?;
     let epub_path = directory.join("book.epub");
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    epub::write_epub2(temp.as_file_mut(), book)?;
+    epub::write_epub(temp.as_file_mut(), book, options)?;
     temp.persist_noclobber(&epub_path).map_err(|e| e.error)?;
     if !formats.is_empty() {
         if book.author.is_none() {

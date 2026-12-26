@@ -1,0 +1,318 @@
+//! `.ngproj` 项目存档：把书籍模型、规则库与源文件元数据（编码、换行、路径）
+//! 序列化为单个 JSON 文件，供桌面与 CLI 共享。
+//!
+//! 保存采用同目录临时文件 + 原子改名：允许覆盖项目文件本身，但中途失败
+//! 不会留下写了一半的存档。内部文本一律 LF 规范换行；源换行风格单独记录，
+//! 可用 [`Project::source_text`] 还原。视图状态为可选自由 JSON，核心不解释。
+
+use crate::{
+    model::OwnedBook,
+    rulelib::RuleLibrary,
+    text::{self, Encoding, EncodingMeta, Newline},
+    Error, Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+/// 当前存档格式版本。读取高于此版本的文件会报错，不做向前兼容猜测。
+pub const PROJECT_VERSION: u32 = 1;
+
+/// 项目存档。`encoding`/`newline` 用小写标签字符串保存（见 [`encoding_label`]），
+/// 便于人工查看与跨版本演进。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    /// 源 txt 的路径（仅记录，加载时不读取源文件）。
+    #[serde(default)]
+    pub source_path: Option<String>,
+    /// 源编码标签，如 `utf-8`、`utf-8-bom`、`utf-16le`、`gb18030`。
+    pub encoding: String,
+    /// 源换行标签：`lf`、`crlf`、`cr`。
+    pub newline: String,
+    pub book: OwnedBook,
+    #[serde(default)]
+    pub rules: RuleLibrary,
+    /// 可选视图状态（光标/选区/滚动等），由 UI 层自定义结构，核心只透传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_state: Option<serde_json::Value>,
+}
+
+/// 编码 + BOM 状态对应的存档标签。
+pub fn encoding_label(meta: EncodingMeta) -> &'static str {
+    match meta.encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            if meta.has_bom {
+                "utf-8-bom"
+            } else {
+                "utf-8"
+            }
+        }
+        Encoding::Utf16Le => {
+            if meta.has_bom {
+                "utf-16le-bom"
+            } else {
+                "utf-16le"
+            }
+        }
+        Encoding::Utf16Be => {
+            if meta.has_bom {
+                "utf-16be-bom"
+            } else {
+                "utf-16be"
+            }
+        }
+        Encoding::Gb18030 => "gb18030",
+    }
+}
+
+/// 存档标签解析回编码元数据；未知标签报错。
+pub fn parse_encoding_label(label: &str) -> Result<EncodingMeta> {
+    let (encoding, has_bom) = match label {
+        "utf-8" => (Encoding::Utf8, false),
+        "utf-8-bom" => (Encoding::Utf8Bom, true),
+        "utf-16le" => (Encoding::Utf16Le, false),
+        "utf-16le-bom" => (Encoding::Utf16Le, true),
+        "utf-16be" => (Encoding::Utf16Be, false),
+        "utf-16be-bom" => (Encoding::Utf16Be, true),
+        "gb18030" => (Encoding::Gb18030, false),
+        other => {
+            return Err(Error::Book(format!("未知的项目编码标签: {other}")));
+        }
+    };
+    Ok(EncodingMeta { encoding, has_bom })
+}
+
+fn newline_label(nl: Newline) -> &'static str {
+    match nl {
+        Newline::Lf => "lf",
+        Newline::CrLf => "crlf",
+        Newline::Cr => "cr",
+    }
+}
+
+impl Project {
+    /// 从解码后的源文本（换行尚未归一化）与规则库构造项目。
+    /// 先探测并记录源换行，再归一为 LF 分章；`meta` 来自严格解码。
+    pub fn from_source_text(
+        text: &str,
+        title: &str,
+        author: Option<&str>,
+        rules: RuleLibrary,
+        meta: EncodingMeta,
+        source_path: Option<&Path>,
+    ) -> Result<Self> {
+        let newline = text::detect_newline(text);
+        let normalized = text::normalize_to_lf(text);
+        let book = OwnedBook::from_text(&normalized, title, author, None)?;
+        Ok(Self {
+            version: PROJECT_VERSION,
+            source_path: source_path.map(|p| p.display().to_string()),
+            encoding: encoding_label(meta).to_owned(),
+            newline: newline_label(newline).to_owned(),
+            book,
+            rules,
+            view_state: None,
+        })
+    }
+
+    /// 原子保存：父目录自动创建；先写同目录临时文件再改名覆盖目标，
+    /// 中途失败不损坏已有存档。允许覆盖项目文件本身。
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| Error::Book(format!("项目序列化失败: {e}")))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            use std::io::Write;
+            temp.write_all(json.as_bytes())?;
+            temp.flush()?;
+            temp.as_file().sync_all()?;
+        }
+        temp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// 读取并校验存档：JSON 损坏、版本过高、编码/换行标签非法均报错。
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let project: Self = serde_json::from_str(&raw)
+            .map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))?;
+        if project.version > PROJECT_VERSION {
+            return Err(Error::Book(format!(
+                "项目版本 {} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius",
+                project.version
+            )));
+        }
+        project.encoding_meta()?;
+        project.newline_kind()?;
+        Ok(project)
+    }
+
+    /// 源编码元数据，可直接用于 [`crate::text::encode`] 回写。
+    pub fn encoding_meta(&self) -> Result<EncodingMeta> {
+        parse_encoding_label(&self.encoding)
+    }
+
+    /// 源换行风格。
+    pub fn newline_kind(&self) -> Result<Newline> {
+        match self.newline.as_str() {
+            "lf" => Ok(Newline::Lf),
+            "crlf" => Ok(Newline::CrLf),
+            "cr" => Ok(Newline::Cr),
+            other => Err(Error::Book(format!("未知的项目换行标签: {other}"))),
+        }
+    }
+
+    /// 拼接书籍文本并按存档记录的源换行还原（LF 规范文本 → 源风格）。
+    pub fn source_text(&self) -> Result<String> {
+        Ok(text::restore_newline(
+            &self.book.to_text(),
+            self.newline_kind()?,
+        ))
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).map_err(|e| Error::Book(format!("项目序列化失败: {e}")))
+    }
+
+    pub fn from_json(s: &str) -> Result<Self> {
+        serde_json::from_str(s).map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rulelib::RuleEntry;
+
+    fn sample() -> Project {
+        let mut rules = RuleLibrary::default();
+        rules.rules.push(RuleEntry {
+            name: "替换".into(),
+            pattern: "甲".into(),
+            replacement: Some("乙".into()),
+            enabled: true,
+            legacy: false,
+        });
+        rules.literals.push("广告".into());
+        let meta = EncodingMeta {
+            encoding: Encoding::Utf8,
+            has_bom: false,
+        };
+        Project::from_source_text(
+            "第1章 起\r\n甲\r\n第2章 承\r\n乙\r\n",
+            "书",
+            Some("作者"),
+            rules,
+            meta,
+            Some(Path::new("/tmp/样例.txt")),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn save_load_round_trip_and_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("a.ngproj");
+        let mut project = sample();
+        project.view_state = Some(serde_json::json!({"cursor": 3}));
+        project.save(&path).unwrap(); // 父目录自动创建
+        let back = Project::load(&path).unwrap();
+        assert_eq!(back.version, PROJECT_VERSION);
+        assert_eq!(back.source_path.as_deref(), Some("/tmp/样例.txt"));
+        assert_eq!(back.encoding, "utf-8");
+        assert_eq!(back.newline, "crlf");
+        assert_eq!(back.book.to_text(), project.book.to_text());
+        assert_eq!(back.book.title, "书");
+        assert_eq!(back.book.author.as_deref(), Some("作者"));
+        assert_eq!(back.rules.rules.len(), 1);
+        assert_eq!(back.rules.literals, vec!["广告".to_owned()]);
+        assert_eq!(back.view_state, Some(serde_json::json!({"cursor": 3})));
+        assert_eq!(
+            back.source_text().unwrap(),
+            "第1章 起\r\n甲\r\n第2章 承\r\n乙\r\n"
+        );
+        assert_eq!(
+            back.encoding_meta().unwrap(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            }
+        );
+        // 覆盖保存同样走原子写。
+        project.book.title = "新书名".into();
+        project.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap().book.title, "新书名");
+    }
+
+    #[test]
+    fn encoding_labels_round_trip() {
+        for meta in [
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            EncodingMeta {
+                encoding: Encoding::Utf8Bom,
+                has_bom: true,
+            },
+            EncodingMeta {
+                encoding: Encoding::Utf16Le,
+                has_bom: false,
+            },
+            EncodingMeta {
+                encoding: Encoding::Utf16Le,
+                has_bom: true,
+            },
+            EncodingMeta {
+                encoding: Encoding::Utf16Be,
+                has_bom: false,
+            },
+            EncodingMeta {
+                encoding: Encoding::Utf16Be,
+                has_bom: true,
+            },
+            EncodingMeta {
+                encoding: Encoding::Gb18030,
+                has_bom: false,
+            },
+        ] {
+            assert_eq!(parse_encoding_label(encoding_label(meta)).unwrap(), meta);
+        }
+        assert!(parse_encoding_label("big5").is_err());
+    }
+
+    #[test]
+    fn corrupt_json_and_bad_fields_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.ngproj");
+        fs::write(&path, "{ definitely not json").unwrap();
+        let err = Project::load(&path).unwrap_err();
+        assert!(err.to_string().contains("项目 JSON 解析失败"), "{err}");
+        // 缺少必需字段。
+        fs::write(&path, r#"{"version":1}"#).unwrap();
+        assert!(Project::load(&path).is_err());
+        // 未知编码标签。
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample().to_json().unwrap()).unwrap();
+        value["encoding"] = serde_json::json!("big5");
+        fs::write(&path, value.to_string()).unwrap();
+        assert!(Project::load(&path).is_err());
+    }
+
+    #[test]
+    fn future_version_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.ngproj");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample().to_json().unwrap()).unwrap();
+        value["version"] = serde_json::json!(PROJECT_VERSION + 1);
+        fs::write(&path, value.to_string()).unwrap();
+        let err = Project::load(&path).unwrap_err();
+        assert!(err.to_string().contains("项目版本"), "{err}");
+    }
+}
