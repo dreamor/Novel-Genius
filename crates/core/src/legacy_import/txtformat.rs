@@ -44,6 +44,17 @@ pub fn parse_remove(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// 审阅词典（错字/敏感词候选）：每行一个词，去首尾空白、跳过空行与 # 注释。
+/// 仅用于高亮审阅，不参与自动替换。
+pub fn parse_review_list(content: &str) -> Vec<String> {
+    normalize_to_lf(content.strip_prefix('\u{feff}').unwrap_or(content))
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

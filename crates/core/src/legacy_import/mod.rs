@@ -7,4 +7,4 @@
 
 pub mod txtformat;
 
-pub use txtformat::{parse_custreg, parse_remove};
+pub use txtformat::{parse_custreg, parse_remove, parse_review_list};

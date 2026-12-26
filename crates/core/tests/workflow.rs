@@ -97,6 +97,42 @@ fn full_workflow_self_made() {
 }
 
 #[test]
+fn txt_export_renumber_nested_toc() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 重编号
+    let mut book = OwnedBook::from_text("第1章 起\n甲\n第2章 承\n乙\n", "书", None, None).unwrap();
+    book.renumber("第", "章");
+    assert_eq!(book.chapters[0].title, "第1章");
+    assert_eq!(book.chapters[1].title, "第2章");
+    // 导出 TXT（GB18030 + CRLF）
+    let p = tmp.path().join("out.txt");
+    let meta = EncodingMeta {
+        encoding: text::Encoding::Gb18030,
+        has_bom: false,
+    };
+    publication::export_txt("甲\n乙\n", &p, meta, text::Newline::CrLf).unwrap();
+    let bytes = std::fs::read(&p).unwrap();
+    let (back, m) = text::decode_strict_with_meta(&bytes).unwrap();
+    assert_eq!(m.encoding, text::Encoding::Gb18030);
+    assert_eq!(back, "甲\r\n乙\r\n");
+    // 多级目录（卷→章）
+    let nested = "第一卷 开端\n第1章 起\n甲\n第2章 承\n乙\n第二卷 发展\n第3章 转\n丙\n";
+    let b = chapter::split(nested, "书", None, None).unwrap();
+    let out = tmp.path().join("nested");
+    publication::export_with_options(&b, &out, &[], None, &ExportOptions::epub2_default()).unwrap();
+    let epub = std::fs::read(out.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(epub)).unwrap();
+    let mut ncx = String::new();
+    zip.by_name("OEBPS/toc.ncx")
+        .unwrap()
+        .read_to_string(&mut ncx)
+        .unwrap();
+    // 卷 navPoint 含嵌套子 navPoint
+    assert!(ncx.contains("第一卷 开端"));
+    assert!(ncx.matches("<navPoint").count() >= 6);
+}
+
+#[test]
 #[ignore = "设置 NOVEL_GENIUS_REFERENCE_TXT 为真实小说路径"]
 fn real_novel_epub3_and_project() {
     let path = std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT").unwrap();

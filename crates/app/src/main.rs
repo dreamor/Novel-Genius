@@ -88,6 +88,7 @@ struct ChapterInfo {
     heading_start: usize,
     start: usize,
     end: usize,
+    level: u8,
 }
 struct Loaded {
     path: PathBuf,
@@ -139,6 +140,16 @@ struct AppView {
     batch_reports: Vec<core::batch::BatchReport>,
     batch_running: bool,
     project_label: String,
+    review_terms: Vec<String>,
+    review_count: Option<usize>,
+    sandbox_sample: Entity<Field>,
+    sandbox_out: String,
+    split_line: Entity<Field>,
+    rename_field: Entity<Field>,
+    recent: Vec<String>,
+    txt_encoding: usize,
+    txt_newline: usize,
+    recovery_available: bool,
 }
 
 fn hash_text(s: &str) -> u64 {
@@ -164,6 +175,7 @@ fn build_chapters(text: &str) -> Vec<ChapterInfo> {
             heading_start: hs,
             start: s,
             end: e,
+            level: core::model::detect_level(&c.title),
         });
         cur = e;
     }
@@ -199,6 +211,9 @@ impl AppView {
         let search_field = cx.new(|cx| Field::new(String::new(), "查找内容", cx));
         let replace_field = cx.new(|cx| Field::new(String::new(), "替换为", cx));
         let editor = cx.new(|cx| MultiEditor::new(String::new(), cx));
+        let sandbox_sample = cx.new(|cx| Field::new("甲你好乙".into(), "沙盒样本", cx));
+        let split_line = cx.new(|cx| Field::new("1".into(), "拆分行号", cx));
+        let rename_field = cx.new(|cx| Field::new(String::new(), "新章标题", cx));
         let mut view = Self {
             loaded: None,
             selected: 0,
@@ -235,6 +250,16 @@ impl AppView {
             batch_reports: Vec::new(),
             batch_running: false,
             project_label: String::new(),
+            review_terms: Vec::new(),
+            review_count: None,
+            sandbox_sample,
+            sandbox_out: String::new(),
+            split_line,
+            rename_field,
+            recent: core::project::load_recent(),
+            txt_encoding: 0,
+            txt_newline: 1,
+            recovery_available: core::project::recovery_path().is_some_and(|p| p.exists()),
         };
         // 编辑器内容变化 → 写回当前章节正文
         let ed = view.editor.clone();
@@ -306,6 +331,9 @@ impl AppView {
                 self.rule_preview = None;
                 self.edit_mode = false;
                 self.loaded = Some(loaded);
+                core::project::push_recent(&path.display().to_string());
+                self.recent = core::project::load_recent();
+                self.autosave(cx);
             }
             Err(e) => self.status = format!("打开失败：{e}"),
         }
@@ -355,6 +383,7 @@ impl AppView {
                 self.edit_mode = false;
                 self.rebuild_chapters();
                 self.status = format!("{label} {n} 处。");
+                self.autosave(cx);
             }
             Err(e) => self.status = format!("应用失败：{e}"),
         }
@@ -643,6 +672,7 @@ impl AppView {
                 self.proof = None;
                 self.rule_preview = None;
                 self.status = "章节已更新。".into();
+                self.autosave(cx);
             }
             Err(e) => self.status = format!("章节操作失败：{e}"),
         }
@@ -966,6 +996,283 @@ impl AppView {
         .detach();
     }
 
+    // ---- 审阅词典（错字/敏感词，仅高亮计数） ----
+    fn import_review(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Some(f) = rfd::AsyncFileDialog::new()
+                .add_filter("词典", &["txt"])
+                .pick_file()
+                .await
+            {
+                if let Ok(b) = std::fs::read(f.path()) {
+                    let (s, _) = text::decode_strict_with_meta(&b).unwrap_or_else(|_| {
+                        (
+                            String::new(),
+                            text::EncodingMeta {
+                                encoding: text::Encoding::Utf8,
+                                has_bom: false,
+                            },
+                        )
+                    });
+                    let _ = this.update(cx, |this, cx| {
+                        this.review_terms = core::legacy_import::parse_review_list(&s);
+                        this.status = format!("已导入 {} 条审阅词。", this.review_terms.len());
+                        this.review_scan(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+    fn review_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let n: usize = self
+            .review_terms
+            .iter()
+            .map(|t| l.text.matches(t.as_str()).count())
+            .sum();
+        self.review_count = Some(n);
+        self.status = format!("审阅命中 {n} 处（仅提示，不自动替换）。");
+        cx.notify();
+    }
+
+    // ---- 规则沙盒 / 规则库 JSON ----
+    fn sandbox_run(&mut self, cx: &mut Context<Self>) {
+        let sample = self.sandbox_sample.read(cx).value().to_string();
+        let pat = self.search_field.read(cx).value().to_string();
+        let repl = self.replace_field.read(cx).value().to_string();
+        if pat.is_empty() {
+            self.sandbox_out = "（请先在「校对」页填写查找/替换）".into();
+            cx.notify();
+            return;
+        }
+        let entry = core::rulelib::RuleEntry {
+            name: "sandbox".into(),
+            pattern: if self.use_regex {
+                pat
+            } else {
+                regex::escape(&pat)
+            },
+            replacement: Some(repl),
+            enabled: true,
+            legacy: false,
+        };
+        self.sandbox_out = match core::rulelib::RuleLibrary::sandbox(&entry, &sample) {
+            Ok(s) => s,
+            Err(e) => format!("错误：{e}"),
+        };
+        cx.notify();
+    }
+    fn export_rules(&mut self, cx: &mut Context<Self>) {
+        let json = match self.rules.to_json() {
+            Ok(j) => j,
+            Err(e) => {
+                self.status = format!("{e}");
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            if let Some(f) = rfd::AsyncFileDialog::new()
+                .add_filter("规则库", &["json"])
+                .save_file()
+                .await
+            {
+                let r = std::fs::write(f.path(), json);
+                let _ = this.update(cx, |this, cx| {
+                    this.status = match r {
+                        Ok(()) => format!("规则库已导出：{}", f.path().display()),
+                        Err(e) => format!("导出失败：{e}"),
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    fn import_rules(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Some(f) = rfd::AsyncFileDialog::new()
+                .add_filter("规则库", &["json"])
+                .pick_file()
+                .await
+            {
+                let r = std::fs::read_to_string(f.path())
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| RuleLibrary::from_json(&s).map_err(|e| e.to_string()));
+                let _ = this.update(cx, |this, cx| {
+                    match r {
+                        Ok(lib) => {
+                            this.rules = lib;
+                            this.status = "规则库已导入。".into();
+                        }
+                        Err(e) => this.status = format!("导入失败：{e}"),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- 导出 TXT ----
+    fn export_txt(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let text = l.text.clone();
+        let enc = match self.txt_encoding {
+            1 => text::Encoding::Utf8Bom,
+            2 => text::Encoding::Gb18030,
+            3 => text::Encoding::Utf16Le,
+            _ => text::Encoding::Utf8,
+        };
+        let meta = text::EncodingMeta {
+            encoding: enc,
+            has_bom: matches!(self.txt_encoding, 1 | 3),
+        };
+        let nl = if self.txt_newline == 0 {
+            text::Newline::Lf
+        } else {
+            text::Newline::CrLf
+        };
+        cx.spawn(async move |this, cx| {
+            if let Some(f) = rfd::AsyncFileDialog::new()
+                .add_filter("文本", &["txt"])
+                .save_file()
+                .await
+            {
+                let r = publication::export_txt(&text, f.path(), meta, nl);
+                let _ = this.update(cx, |this, cx| {
+                    this.status = match r {
+                        Ok(()) => format!("TXT 已导出：{}", f.path().display()),
+                        Err(e) => format!("导出失败：{e}"),
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- 章节拆分/改名/重编号 ----
+    fn split_chapter(&mut self, cx: &mut Context<Self>) {
+        let line_no: usize = self.split_line.read(cx).value().trim().parse().unwrap_or(0);
+        let i = self.selected;
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        if i >= l.chapters.len() || line_no == 0 {
+            self.status = "拆分行号须≥1。".into();
+            cx.notify();
+            return;
+        }
+        let c = &l.chapters[i];
+        let body = &l.text[c.start..c.end];
+        let mut offset = 0usize;
+        for (n, line) in body.split_inclusive('\n').enumerate() {
+            if n + 1 == line_no {
+                break;
+            }
+            offset += line.len();
+        }
+        if offset == 0 || offset >= body.len() {
+            self.status = "拆分行号超出本章正文。".into();
+            cx.notify();
+            return;
+        }
+        self.chapter_op(move |b| b.split_at(i, offset), cx);
+    }
+    fn rename_chapter(&mut self, cx: &mut Context<Self>) {
+        let t = self.rename_field.read(cx).value().trim().to_string();
+        if t.is_empty() {
+            self.status = "新标题不能为空。".into();
+            cx.notify();
+            return;
+        }
+        let i = self.selected;
+        self.chapter_op(move |b| b.rename(i, &t), cx);
+    }
+    fn renumber(&mut self, cx: &mut Context<Self>) {
+        self.chapter_op(
+            |b| {
+                b.renumber("第", "章");
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    // ---- 自动保存 / 恢复 / 最近 ----
+    fn autosave(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let Some(rp) = core::project::recovery_path() else {
+            return;
+        };
+        let title = self.title_field.read(cx).value().trim().to_string();
+        let author = self.author_field.read(cx).value().trim().to_string();
+        let text = l.text.clone();
+        let rules = self.rules.clone();
+        let source = l.path.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let meta = text::EncodingMeta {
+                    encoding: text::Encoding::Utf8,
+                    has_bom: false,
+                };
+                if let Ok(p) = Project::from_source_text(
+                    &text,
+                    &title,
+                    if author.is_empty() {
+                        None
+                    } else {
+                        Some(&author)
+                    },
+                    rules,
+                    meta,
+                    Some(&source),
+                ) {
+                    let _ = p.save(&rp);
+                }
+            })
+            .detach();
+    }
+    fn recover(&mut self, cx: &mut Context<Self>) {
+        let Some(rp) = core::project::recovery_path() else {
+            return;
+        };
+        match Project::load(&rp) {
+            Ok(p) => {
+                let text = p.book.to_text();
+                let chapters = build_chapters(&text);
+                self.title_field
+                    .update(cx, |f, cx| f.set_value(p.book.title.clone(), cx));
+                self.author_field.update(cx, |f, cx| {
+                    f.set_value(p.book.author.clone().unwrap_or_default(), cx)
+                });
+                self.rules = p.rules.clone();
+                self.loaded = Some(Loaded {
+                    path: rp.clone(),
+                    text,
+                    chapters,
+                    encoding: p.encoding.clone(),
+                });
+                self.selected = 0;
+                self.undo = UndoStack::new();
+                self.proof = None;
+                self.rule_preview = None;
+                self.recovery_available = false;
+                self.status = "已恢复自动保存的现场。".into();
+            }
+            Err(e) => self.status = format!("恢复失败：{e}"),
+        }
+        cx.notify();
+    }
+
     fn content_lines(&self) -> Vec<String> {
         match self.active() {
             Some((t, c)) if self.selected < c.len() => {
@@ -1211,13 +1518,17 @@ impl Render for AppView {
                                                 for i in range {
                                                     let active = i == selected;
                                                     let title = chapters[i].title.clone();
+                                                    let indent =
+                                                        px(12.0
+                                                            + (chapters[i].level as f32) * 14.0);
                                                     items.push(
                                                         div()
                                                             .id(i)
                                                             .h(px(30.))
                                                             .flex()
                                                             .items_center()
-                                                            .px_3()
+                                                            .pl(indent)
+                                                            .pr_3()
                                                             .text_size(px(13.))
                                                             .whitespace_nowrap()
                                                             .text_ellipsis()
@@ -1514,7 +1825,20 @@ impl AppView {
                         let enabled = r.enabled;
                         let name = r.name.clone();
                         toggle(&name, enabled).id(i).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _w, cx| { if let Some(e) = this.rules.rules.get_mut(i) { e.enabled = !e.enabled; } cx.notify(); }))
-                    })));
+                    })))
+                    .child(heading("规则沙盒"))
+                    .child(self.sandbox_sample.clone())
+                    .child(button("试跑（用校对页的查找/替换）", true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _w, cx| this.sandbox_run(cx))))
+                    .child(note(&self.sandbox_out))
+                    .child(heading("规则库 JSON"))
+                    .child(div().flex().gap_2()
+                        .child(button("导出 JSON", true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _w, cx| this.export_rules(cx))))
+                        .child(button("导入 JSON", true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _w, cx| this.import_rules(cx)))))
+                    .child(heading("错字/敏感词审阅"))
+                    .child(div().flex().gap_2()
+                        .child(button("导入审阅词典", true).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _w, cx| this.import_review(cx))))
+                        .child(button("扫描", has_book).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _w, cx| this.review_scan(cx)))))
+                    .child(note(&self.review_count.map(|n| format!("命中 {n} 处（仅提示）")).unwrap_or_else(|| "未扫描".into())));
             }
             Panel::Chapters => {
                 let warns = self
@@ -1565,6 +1889,27 @@ impl AppView {
                                 cx.listener(|this, _, _w, cx| this.resplit_length(cx)),
                             )),
                     )
+                    .child(heading("拆分 / 改名 / 重编号"))
+                    .child(note("在本章第 N 行处拆分"))
+                    .child(self.split_line.clone())
+                    .child(button("拆分本章", has_book).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| this.split_chapter(cx)),
+                    ))
+                    .child(self.rename_field.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button("改名", has_book).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| this.rename_chapter(cx)),
+                            ))
+                            .child(button("批量重编号", has_book).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| this.renumber(cx)),
+                            )),
+                    )
                     .child(heading("校验告警"))
                     .child(
                         div()
@@ -1575,8 +1920,26 @@ impl AppView {
                     );
             }
             Panel::Book => {
+                let stats = self
+                    .loaded
+                    .as_ref()
+                    .map(|l| {
+                        let chars = l.text.chars().count();
+                        let cjk = l
+                            .text
+                            .chars()
+                            .filter(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
+                            .count();
+                        let lines = l.text.lines().count();
+                        format!(
+                            "字数 {chars}｜汉字 {cjk}｜行 {lines}｜章 {}",
+                            l.chapters.len()
+                        )
+                    })
+                    .unwrap_or_else(|| "未打开".into());
                 col = col
                     .child(heading("书籍信息"))
+                    .child(note(&stats))
                     .child(note("书名"))
                     .child(self.title_field.clone())
                     .child(note("作者"))
@@ -1726,6 +2089,42 @@ impl AppView {
                     })
                     .child(note(
                         "输出到源文件旁新目录，不覆盖原书。MOBI 需本机 Calibre。",
+                    ))
+                    .child(heading("导出 TXT"))
+                    .child(note("编码"))
+                    .child(
+                        div().flex().flex_wrap().gap_1().children(
+                            ["UTF-8", "UTF-8 BOM", "GB18030", "UTF-16LE"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, label)| {
+                                    let active = self.txt_encoding == i;
+                                    toggle(label, active).id(label).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.txt_encoding = i;
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                        ),
+                    )
+                    .child(note("换行"))
+                    .child(div().flex().gap_1().children(
+                        ["LF", "CRLF"].into_iter().enumerate().map(|(i, label)| {
+                            let active = self.txt_newline == i;
+                            toggle(label, active).id(label).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.txt_newline = i;
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    ))
+                    .child(button("导出 TXT", has_book).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| this.export_txt(cx)),
                     ));
             }
             Panel::Project => {
@@ -1751,6 +2150,40 @@ impl AppView {
                     )
                     .child(note(
                         ".ngproj 保存正文、章节、元数据与规则库，重开恢复现场。",
+                    ))
+                    .when(self.recovery_available, |d| {
+                        d.child(button("恢复自动保存", true).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| this.recover(cx)),
+                        ))
+                    })
+                    .child(heading("最近打开"))
+                    .child(div().flex().flex_col().gap_1().children(
+                        self.recent.iter().take(8).map(|p| {
+                            let path = p.clone();
+                            let label = std::path::Path::new(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.clone());
+                            div()
+                                .id(label.clone())
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .bg(rgb(0xeef2f0))
+                                .text_color(rgb(0x2c3a36))
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.open(std::path::PathBuf::from(path.clone()), cx)
+                                    }),
+                                )
+                                .child(label)
+                        }),
                     ));
             }
             Panel::Batch => {

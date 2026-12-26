@@ -122,6 +122,28 @@ fn filename(format: KindleFormat) -> &'static str {
     }
 }
 
+/// 导出纯文本：按指定编码与换行风格写文件（原子写，覆盖目标由调用方选择）。
+pub fn export_txt(
+    text: &str,
+    path: &Path,
+    meta: crate::text::EncodingMeta,
+    newline: crate::text::Newline,
+) -> Result<()> {
+    let restored = crate::text::restore_newline(text, newline);
+    let bytes = crate::text::encode(&restored, meta)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut temp, &bytes)?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 const SEPARATORS: [char; 4] = ['-', '－', '—', '–'];
 
 /// 解析文件主名：仅认书名号与明确的“作者：”标签，其余保持原样、不猜。

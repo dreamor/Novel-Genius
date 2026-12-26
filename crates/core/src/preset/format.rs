@@ -23,6 +23,8 @@ pub struct FormatOptions<'s> {
     pub join_after: Option<usize>,
     /// 只展开以分号结束的十进制汉字实体，不还原控制符或 HTML 标签。
     pub decode_han: bool,
+    /// 还原简单屏蔽码/防和谐间隔符：删除两个汉字之间的单个干扰字符（* | ^ ~ - _ / \ 等）。
+    pub restore_mask: bool,
     /// None 保持原样，Some("") 顶格，其他值仅允许半角、全角空格或 Tab。
     pub indent: Option<&'s str>,
 }
@@ -50,6 +52,11 @@ impl FormatPreview<'_> {
 }
 
 const SPACE: [char; 3] = [' ', '　', '\t'];
+/// 防和谐间隔符/简单屏蔽码中夹在两个汉字之间的单个干扰字符。
+const MASK: [char; 24] = [
+    '*', '＊', '|', '｜', '‖', '^', '＾', '~', '～', '-', '－', '—', '_', '＿', '/', '／', '\\',
+    '＼', '·', '•', '‰', '‵', '′', '″',
+];
 static TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)^(?:第[一二两三四五六七八九十百千万零〇○0-9０-９]+[章节節回集卷部篇]|卷[一二三四五六七八九十0-9０-９]+|chapter[ \t]+[0-9]+|序章?|序言|前言|楔子|后记|尾声|附录)"
@@ -154,6 +161,7 @@ impl FormatOptions<'_> {
         if !self.compact_han
             && !self.decode_han
             && !self.split_sentences
+            && !self.restore_mask
             && self.punctuation == Punctuation::Keep
         {
             return;
@@ -193,6 +201,15 @@ impl FormatOptions<'_> {
                     i = end;
                     continue;
                 }
+            }
+            if self.restore_mask
+                && MASK.contains(&c)
+                && before.is_some_and(han)
+                && after.is_some_and(han)
+            {
+                edits.push(Edit::new(base + i, base + end, ""));
+                i = end;
+                continue;
             }
             if self.compact_han && SPACE.contains(&c) {
                 end = body.len() - rest.trim_start_matches(SPACE).len();
@@ -305,5 +322,28 @@ mod tests {
         assert!(opts.preview(&new).unwrap().edits().is_empty());
         assert_eq!(stack.undo(&new).unwrap().unwrap(), src);
         assert_eq!(stack.redo(src).unwrap().unwrap(), new);
+    }
+
+    #[test]
+    fn restore_mask_removes_interference_between_han() {
+        let opts = FormatOptions {
+            restore_mask: true,
+            ..Default::default()
+        };
+        let src = "少*妇成|人甲^乙\nA*B";
+        let p = opts.preview(src).unwrap();
+        assert_eq!(p.text(), "少妇成人甲乙\nA*B");
+    }
+
+    #[test]
+    fn join_after_continues_long_lines() {
+        let opts = FormatOptions {
+            join_after: Some(3),
+            ..Default::default()
+        };
+        let src = "甲乙丙丁\n戊己\n短\n";
+        let p = opts.preview(src).unwrap();
+        // 第一行 4 字 >3 且两端汉字 → 与下一行接行
+        assert!(p.text().contains("甲乙丙丁戊己"));
     }
 }

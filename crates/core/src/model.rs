@@ -236,6 +236,20 @@ impl OwnedBook {
         Ok(())
     }
 
+    /// 批量重编号：对 level==1 的章按顺序重写标题为 `prefix+n+suffix`，并同步标题行。
+    pub fn renumber(&mut self, prefix: &str, suffix: &str) {
+        let mut n = 1usize;
+        for c in &mut self.chapters {
+            if c.level == 1 {
+                c.title = format!("{prefix}{n}{suffix}");
+                if c.heading.is_some() {
+                    c.heading = Some(format!("{}\n", c.title));
+                }
+                n += 1;
+            }
+        }
+    }
+
     /// 校验告警：重复标题、空章、过长/过短。
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();

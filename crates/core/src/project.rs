@@ -184,6 +184,54 @@ impl Project {
     }
 }
 
+/// 跨平台配置目录（macOS `~/Library/Application Support`，Windows `%APPDATA%`，其余 `~/.config`）。
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Library/Application Support"));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
+    base.map(|b| b.join("novel-genius"))
+}
+
+/// 崩溃恢复存档路径（自动保存写入此处）。
+pub fn recovery_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("recovery.ngproj"))
+}
+
+/// 最近文件列表路径。
+pub fn recent_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("recent.json"))
+}
+
+/// 读取最近打开的文件路径（最多 10 条，新→旧）。
+pub fn load_recent() -> Vec<String> {
+    let Some(p) = recent_path() else {
+        return Vec::new();
+    };
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 记录一次打开（去重、置顶、截断 10 条）。失败静默。
+pub fn push_recent(path: &str) {
+    let Some(p) = recent_path() else { return };
+    let mut list = load_recent();
+    list.retain(|x| x != path);
+    list.insert(0, path.to_owned());
+    list.truncate(10);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(s) = serde_json::to_string(&list) {
+        let _ = fs::write(p, s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

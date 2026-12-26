@@ -12,6 +12,7 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::chapter::Book;
 use crate::epub_style::StyleOptions;
+use crate::model::detect_level;
 use crate::{Error, Result};
 
 const CONTAINER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -409,7 +410,65 @@ fn opf(
     writeln!(w, "</package>")
 }
 
+/// 目录树节点：`chapter` 是 `book.chapters` 的下标，层级由标题推断。
+struct TocNode {
+    chapter: usize,
+    level: u8,
+    children: Vec<TocNode>,
+}
+
+/// 按 [`detect_level`] 推断的层级嵌套，保持文档顺序：level0 卷为顶层，
+/// level1 章挂当前卷（无卷时为顶层），level2 节挂当前章（无章时挂当前卷，
+/// 卷章皆无时为顶层）。全部为 level1 时即平铺列表。
+fn toc_tree(book: &Book<'_>) -> Vec<TocNode> {
+    fn attach(stack: &mut [TocNode], roots: &mut Vec<TocNode>, node: TocNode) {
+        match stack.last_mut() {
+            Some(parent) => parent.children.push(node),
+            None => roots.push(node),
+        }
+    }
+    let mut roots = Vec::new();
+    let mut stack: Vec<TocNode> = Vec::new();
+    for (i, chapter) in book.chapters.iter().enumerate() {
+        let level = detect_level(&chapter.title);
+        while stack.last().is_some_and(|n| n.level >= level) {
+            let node = stack.pop().unwrap();
+            attach(&mut stack, &mut roots, node);
+        }
+        stack.push(TocNode {
+            chapter: i,
+            level,
+            children: Vec::new(),
+        });
+    }
+    while let Some(node) = stack.pop() {
+        attach(&mut stack, &mut roots, node);
+    }
+    roots
+}
+
+/// 目录最大嵌套深度（平铺为 1），用于 `dtb:depth`。
+fn toc_depth(nodes: &[TocNode]) -> usize {
+    nodes
+        .iter()
+        .map(|n| 1 + toc_depth(&n.children))
+        .max()
+        .unwrap_or(0)
+}
+
+/// 节点链接目标：卷若无自身 heading 则指向其下第一个章，否则（含无子节点
+/// 兜底）指向自身；章/节恒指向自身章节文件。
+fn toc_target(book: &Book<'_>, node: &TocNode) -> String {
+    let target = if node.level == 0 && book.chapters[node.chapter].heading.is_none() {
+        node.children.first().map_or(node.chapter, |c| c.chapter)
+    } else {
+        node.chapter
+    };
+    format!("chapter{target}.html")
+}
+
 fn ncx(w: &mut dyn Write, book: &Book<'_>, uid: &str) -> io::Result<()> {
+    let tree = toc_tree(book);
     writeln!(
         w,
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -417,12 +476,13 @@ fn ncx(w: &mut dyn Write, book: &Book<'_>, uid: &str) -> io::Result<()> {
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1" xml:lang="zh-CN">
 <head>
   <meta name="dtb:uid" content="{uid}"/>
-  <meta name="dtb:depth" content="1"/>
+  <meta name="dtb:depth" content="{}"/>
   <meta name="dtb:totalPageCount" content="0"/>
   <meta name="dtb:maxPageNumber" content="0"/>
 </head>
 <docTitle><text>{}</text></docTitle>
 <navMap>"#,
+        toc_depth(&tree),
         Xml(&book.title)
     )?;
     let mut point = |order: usize, target: &str, title: &str| {
@@ -434,13 +494,45 @@ fn ncx(w: &mut dyn Write, book: &Book<'_>, uid: &str) -> io::Result<()> {
     };
     point(1, "cover.html", "封面")?;
     point(2, "book-toc.html", "目录")?;
-    for (i, chapter) in book.chapters.iter().enumerate() {
-        point(i + 3, &format!("chapter{i}.html"), &chapter.title)?;
-    }
+    let mut order = 2;
+    ncx_points(w, book, &tree, &mut order, 1)?;
     writeln!(w, "</navMap></ncx>")
 }
 
-/// EPUB3 导航文档：toc 与 NCX 保持同一顺序，另附 landmarks 替代旧 guide。
+/// 递归写 navPoint，playOrder 按文档顺序递增；叶子行与旧平铺版逐字节一致。
+fn ncx_points(
+    w: &mut dyn Write,
+    book: &Book<'_>,
+    nodes: &[TocNode],
+    order: &mut usize,
+    depth: usize,
+) -> io::Result<()> {
+    for node in nodes {
+        *order += 1;
+        let o = *order;
+        let title = &book.chapters[node.chapter].title;
+        let target = toc_target(book, node);
+        let indent = "  ".repeat(depth);
+        if node.children.is_empty() {
+            writeln!(
+                w,
+                r#"{indent}<navPoint id="nav{o}" playOrder="{o}"><navLabel><text>{}</text></navLabel><content src="{target}"/></navPoint>"#,
+                Xml(title)
+            )?;
+        } else {
+            writeln!(
+                w,
+                r#"{indent}<navPoint id="nav{o}" playOrder="{o}"><navLabel><text>{}</text></navLabel><content src="{target}"/>"#,
+                Xml(title)
+            )?;
+            ncx_points(w, book, &node.children, order, depth + 1)?;
+            writeln!(w, "{indent}</navPoint>")?;
+        }
+    }
+    Ok(())
+}
+
+/// EPUB3 导航文档：toc 与 NCX 保持同一顺序与层级，另附 landmarks 替代旧 guide。
 fn nav(w: &mut dyn Write, book: &Book<'_>) -> io::Result<()> {
     writeln!(
         w,
@@ -455,13 +547,7 @@ fn nav(w: &mut dyn Write, book: &Book<'_>) -> io::Result<()> {
 <li><a href="cover.html">封面</a></li>
 <li><a href="book-toc.html">目录</a></li>"#
     )?;
-    for (i, chapter) in book.chapters.iter().enumerate() {
-        writeln!(
-            w,
-            r#"<li><a href="chapter{i}.html">{}</a></li>"#,
-            Xml(&chapter.title)
-        )?;
-    }
+    nav_items(w, book, &toc_tree(book), 0)?;
     writeln!(
         w,
         r#"</ol>
@@ -476,6 +562,35 @@ fn nav(w: &mut dyn Write, book: &Book<'_>) -> io::Result<()> {
 </nav>
 </body></html>"#
     )
+}
+
+/// 递归写 toc 列表项：子目录的 `<ol>` 嵌在父 `<li>` 内；
+/// 顶层叶子行与旧平铺版逐字节一致。
+fn nav_items(
+    w: &mut dyn Write,
+    book: &Book<'_>,
+    nodes: &[TocNode],
+    depth: usize,
+) -> io::Result<()> {
+    for node in nodes {
+        let title = &book.chapters[node.chapter].title;
+        let target = toc_target(book, node);
+        let indent = "  ".repeat(depth);
+        if node.children.is_empty() {
+            writeln!(
+                w,
+                r#"{indent}<li><a href="{target}">{}</a></li>"#,
+                Xml(title)
+            )?;
+        } else {
+            writeln!(w, r#"{indent}<li><a href="{target}">{}</a>"#, Xml(title))?;
+            writeln!(w, "{indent}<ol>")?;
+            nav_items(w, book, &node.children, depth + 1)?;
+            writeln!(w, "{indent}</ol>")?;
+            writeln!(w, "{indent}</li>")?;
+        }
+    }
+    Ok(())
 }
 
 /// EPUB3 必需的 `dcterms:modified`（UTC，秒级，无外部时间依赖）。
@@ -879,5 +994,351 @@ mod tests {
         assert_eq!(civil_from_days(18262), (2020, 1, 1));
         assert_eq!(civil_from_days(19723), (2024, 1, 1));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    /// 卷（无 heading）→ 章 → 节 → 章；卷（有 heading）→ 章。
+    fn nested_sample() -> Book<'static> {
+        Book {
+            title: "嵌套书".into(),
+            author: None,
+            chapters: vec![
+                Chapter {
+                    title: "第一卷 起风".into(),
+                    heading: None,
+                    body: "",
+                },
+                Chapter {
+                    title: "第1章 码头".into(),
+                    heading: Some("第1章 码头\n"),
+                    body: "甲\n",
+                },
+                Chapter {
+                    title: "第1节 灯".into(),
+                    heading: Some("第1节 灯\n"),
+                    body: "乙\n",
+                },
+                Chapter {
+                    title: "第2章 小船".into(),
+                    heading: Some("第2章 小船\n"),
+                    body: "丙\n",
+                },
+                Chapter {
+                    title: "第二卷 归航".into(),
+                    heading: Some("第二卷 归航\n"),
+                    body: "",
+                },
+                Chapter {
+                    title: "第3章 岸".into(),
+                    heading: Some("第3章 岸\n"),
+                    body: "丁\n",
+                },
+            ],
+        }
+    }
+
+    fn write_book(book: &Book<'_>, options: &ExportOptions) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        write_epub(&mut buf, book, options).unwrap();
+        buf.into_inner()
+    }
+
+    fn toc_nav<'a>(doc: &'a Document<'a>) -> roxmltree::Node<'a, 'a> {
+        doc.descendants()
+            .find(|n| {
+                n.has_tag_name("nav")
+                    && n.attribute(("http://www.idpf.org/2007/ops", "type")) == Some("toc")
+            })
+            .unwrap()
+    }
+
+    /// 指定标签名的子元素，保持文档顺序。
+    fn tagged<'a, 'i>(n: roxmltree::Node<'a, 'i>, tag: &str) -> Vec<roxmltree::Node<'a, 'i>> {
+        n.children().filter(|d| d.has_tag_name(tag)).collect()
+    }
+
+    /// 第一个指定标签名的子元素。
+    fn first_tagged<'a, 'i>(n: roxmltree::Node<'a, 'i>, tag: &str) -> roxmltree::Node<'a, 'i> {
+        n.children().find(|d| d.has_tag_name(tag)).unwrap()
+    }
+
+    #[test]
+    fn nested_ncx_parent_child_and_play_order() {
+        let bytes = write_book(&nested_sample(), &ExportOptions::epub3_default());
+        let src = read_text(&bytes, "OEBPS/toc.ncx");
+        let doc = parse(&src);
+        assert!(doc.descendants().any(
+            |n| n.attribute("name") == Some("dtb:depth") && n.attribute("content") == Some("3")
+        ));
+        let label = |n: roxmltree::Node| {
+            n.descendants()
+                .find(|d| d.has_tag_name("text"))
+                .unwrap()
+                .text()
+                .unwrap()
+                .to_owned()
+        };
+        let content = |n: roxmltree::Node| {
+            n.children()
+                .find(|d| d.has_tag_name("content"))
+                .unwrap()
+                .attribute("src")
+                .unwrap()
+                .to_owned()
+        };
+        fn kids<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
+            tagged(n, "navPoint")
+        }
+        let map = doc
+            .descendants()
+            .find(|n| n.has_tag_name("navMap"))
+            .unwrap();
+        let tops = kids(map);
+        // 封面/目录两个前置 navPoint 保持现状，随后是两卷。
+        assert_eq!(tops.len(), 4);
+        assert_eq!(label(tops[0]), "封面");
+        assert_eq!(content(tops[0]), "cover.html");
+        assert_eq!(label(tops[1]), "目录");
+        assert_eq!(content(tops[1]), "book-toc.html");
+        // 卷一无 heading：content 指向其下第一个章。
+        assert_eq!(label(tops[2]), "第一卷 起风");
+        assert_eq!(content(tops[2]), "chapter1.html");
+        let vol1 = kids(tops[2]);
+        assert_eq!(vol1.len(), 2);
+        assert_eq!(label(vol1[0]), "第1章 码头");
+        assert_eq!(content(vol1[0]), "chapter1.html");
+        assert_eq!(label(vol1[1]), "第2章 小船");
+        assert_eq!(content(vol1[1]), "chapter3.html");
+        assert!(kids(vol1[1]).is_empty());
+        // 节挂在当前章下。
+        let secs = kids(vol1[0]);
+        assert_eq!(secs.len(), 1);
+        assert_eq!(label(secs[0]), "第1节 灯");
+        assert_eq!(content(secs[0]), "chapter2.html");
+        // 卷二有 heading：content 指向卷自身章节。
+        assert_eq!(label(tops[3]), "第二卷 归航");
+        assert_eq!(content(tops[3]), "chapter4.html");
+        let vol2 = kids(tops[3]);
+        assert_eq!(vol2.len(), 1);
+        assert_eq!(label(vol2[0]), "第3章 岸");
+        assert_eq!(content(vol2[0]), "chapter5.html");
+        // playOrder 与 id 按文档顺序连续递增。
+        let points: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("navPoint"))
+            .collect();
+        for (i, p) in points.iter().enumerate() {
+            let o = (i + 1).to_string();
+            assert_eq!(p.attribute("playOrder"), Some(o.as_str()));
+            assert_eq!(p.attribute("id"), Some(format!("nav{o}").as_str()));
+        }
+        assert_eq!(points.len(), 8);
+    }
+
+    #[test]
+    fn nested_nav_ol_mirrors_ncx() {
+        let bytes = write_book(&nested_sample(), &ExportOptions::epub3_default());
+        let src = read_text(&bytes, "OEBPS/nav.xhtml");
+        let doc = parse(&src);
+        fn a_of<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> roxmltree::Node<'a, 'i> {
+            first_tagged(n, "a")
+        }
+        fn lis<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
+            tagged(n, "li")
+        }
+        let ol = toc_nav(&doc)
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .unwrap();
+        let tops = lis(ol);
+        assert_eq!(tops.len(), 4);
+        assert_eq!(a_of(tops[0]).attribute("href"), Some("cover.html"));
+        assert_eq!(a_of(tops[1]).attribute("href"), Some("book-toc.html"));
+        assert_eq!(a_of(tops[2]).text(), Some("第一卷 起风"));
+        assert_eq!(a_of(tops[2]).attribute("href"), Some("chapter1.html"));
+        let sub = tops[2].children().find(|n| n.has_tag_name("ol")).unwrap();
+        let chapters = lis(sub);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(a_of(chapters[0]).text(), Some("第1章 码头"));
+        assert_eq!(a_of(chapters[1]).text(), Some("第2章 小船"));
+        assert!(chapters[1]
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .is_none());
+        let sec_ol = chapters[0]
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .unwrap();
+        let secs = lis(sec_ol);
+        assert_eq!(secs.len(), 1);
+        assert_eq!(a_of(secs[0]).text(), Some("第1节 灯"));
+        assert_eq!(a_of(secs[0]).attribute("href"), Some("chapter2.html"));
+        assert_eq!(a_of(tops[3]).text(), Some("第二卷 归航"));
+        assert_eq!(a_of(tops[3]).attribute("href"), Some("chapter4.html"));
+        let vol2 = lis(tops[3].children().find(|n| n.has_tag_name("ol")).unwrap());
+        assert_eq!(vol2.len(), 1);
+        assert_eq!(a_of(vol2[0]).text(), Some("第3章 岸"));
+        // landmarks 不受嵌套影响。
+        assert!(doc.descendants().any(|n| {
+            n.has_tag_name("nav")
+                && n.attribute(("http://www.idpf.org/2007/ops", "type")) == Some("landmarks")
+        }));
+    }
+
+    #[test]
+    fn sections_without_volumes_nest_under_chapters() {
+        let book = Book {
+            title: "无卷书".into(),
+            author: None,
+            chapters: vec![
+                Chapter {
+                    title: "第1章 起".into(),
+                    heading: Some("第1章 起\n"),
+                    body: "甲\n",
+                },
+                Chapter {
+                    title: "第1节 承".into(),
+                    heading: Some("第1节 承\n"),
+                    body: "乙\n",
+                },
+                Chapter {
+                    title: "第2章 转".into(),
+                    heading: Some("第2章 转\n"),
+                    body: "丙\n",
+                },
+            ],
+        };
+        let bytes = write_book(&book, &ExportOptions::epub3_default());
+        let src = read_text(&bytes, "OEBPS/toc.ncx");
+        let doc = parse(&src);
+        assert!(doc.descendants().any(
+            |n| n.attribute("name") == Some("dtb:depth") && n.attribute("content") == Some("2")
+        ));
+        let map = doc
+            .descendants()
+            .find(|n| n.has_tag_name("navMap"))
+            .unwrap();
+        let tops: Vec<_> = map
+            .children()
+            .filter(|n| n.has_tag_name("navPoint"))
+            .collect();
+        // 封面、目录、第1章、第2章为顶层；节挂在第1章下。
+        assert_eq!(tops.len(), 4);
+        let ch1_kids: Vec<_> = tops[2]
+            .children()
+            .filter(|n| n.has_tag_name("navPoint"))
+            .collect();
+        assert_eq!(ch1_kids.len(), 1);
+        assert_eq!(
+            ch1_kids[0]
+                .descendants()
+                .find(|n| n.has_tag_name("text"))
+                .unwrap()
+                .text(),
+            Some("第1节 承")
+        );
+        assert!(tops[3]
+            .children()
+            .find(|n| n.has_tag_name("navPoint"))
+            .is_none());
+        let src = read_text(&bytes, "OEBPS/nav.xhtml");
+        let doc = parse(&src);
+        let ol = toc_nav(&doc)
+            .children()
+            .find(|n| n.has_tag_name("ol"))
+            .unwrap();
+        let tops: Vec<_> = ol.children().filter(|n| n.has_tag_name("li")).collect();
+        assert_eq!(tops.len(), 4);
+        let sub = tops[2].children().find(|n| n.has_tag_name("ol")).unwrap();
+        let secs: Vec<_> = sub.children().filter(|n| n.has_tag_name("li")).collect();
+        assert_eq!(secs.len(), 1);
+        assert_eq!(
+            secs[0]
+                .children()
+                .find(|n| n.has_tag_name("a"))
+                .unwrap()
+                .text(),
+            Some("第1节 承")
+        );
+    }
+
+    /// 全 level1（默认小说情形）：NCX 与 nav 必须与旧平铺版逐字节一致。
+    /// 期望串按改动前的平铺实现原样冻结。
+    #[test]
+    fn all_level1_toc_is_byte_identical_to_legacy_flat() {
+        let book = sample(); // “序 <一>”与“终”均为 level1，含 XML 转义。
+        assert!(book.chapters.iter().all(|c| detect_level(&c.title) == 1));
+        let author = book.author.as_deref().filter(|s| !s.trim().is_empty());
+        let uid = identifier(&book, author, &Cover::Text).unwrap();
+        let bytes = write_book(&book, &ExportOptions::epub3_default());
+
+        let mut expected_ncx = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1" xml:lang="zh-CN">
+<head>
+  <meta name="dtb:uid" content="{uid}"/>
+  <meta name="dtb:depth" content="1"/>
+  <meta name="dtb:totalPageCount" content="0"/>
+  <meta name="dtb:maxPageNumber" content="0"/>
+</head>
+<docTitle><text>{}</text></docTitle>
+<navMap>
+  <navPoint id="nav1" playOrder="1"><navLabel><text>封面</text></navLabel><content src="cover.html"/></navPoint>
+  <navPoint id="nav2" playOrder="2"><navLabel><text>目录</text></navLabel><content src="book-toc.html"/></navPoint>
+"#,
+            Xml(&book.title)
+        );
+        for (i, chapter) in book.chapters.iter().enumerate() {
+            let order = i + 3;
+            expected_ncx.push_str(&format!(
+                r#"  <navPoint id="nav{order}" playOrder="{order}"><navLabel><text>{}</text></navLabel><content src="chapter{i}.html"/></navPoint>
+"#,
+                Xml(&chapter.title)
+            ));
+        }
+        expected_ncx.push_str("</navMap></ncx>\n");
+        assert_eq!(read_text(&bytes, "OEBPS/toc.ncx"), expected_ncx);
+
+        let mut expected_nav = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN" lang="zh-CN">
+<head><title>目录</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body>
+<nav epub:type="toc" id="toc">
+<h1>目录</h1>
+<ol>
+<li><a href="cover.html">封面</a></li>
+<li><a href="book-toc.html">目录</a></li>
+"#,
+        );
+        for (i, chapter) in book.chapters.iter().enumerate() {
+            expected_nav.push_str(&format!(
+                "<li><a href=\"chapter{i}.html\">{}</a></li>\n",
+                Xml(&chapter.title)
+            ));
+        }
+        expected_nav.push_str(
+            r#"</ol>
+</nav>
+<nav epub:type="landmarks">
+<h2>导航</h2>
+<ol>
+<li><a epub:type="cover" href="cover.html">封面</a></li>
+<li><a epub:type="toc" href="book-toc.html">目录</a></li>
+<li><a epub:type="bodymatter" href="chapter0.html">正文</a></li>
+</ol>
+</nav>
+</body></html>
+"#,
+        );
+        assert_eq!(read_text(&bytes, "OEBPS/nav.xhtml"), expected_nav);
+
+        // EPUB2 的 NCX 与 EPUB3 附带的 NCX 也逐字节一致。
+        let v2 = write_book(&book, &ExportOptions::epub2_default());
+        assert_eq!(
+            read_text(&v2, "OEBPS/toc.ncx"),
+            read_text(&bytes, "OEBPS/toc.ncx")
+        );
     }
 }
