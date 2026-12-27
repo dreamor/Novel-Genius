@@ -47,6 +47,7 @@ fn encoding_index(meta: EncodingMeta) -> usize {
                 6
             }
         }
+        Encoding::Big5 => 7,
     }
 }
 fn output_encoding(i: usize) -> EncodingMeta {
@@ -55,6 +56,7 @@ fn output_encoding(i: usize) -> EncodingMeta {
         2 => Encoding::Gb18030,
         3 | 5 => Encoding::Utf16Le,
         4 | 6 => Encoding::Utf16Be,
+        7 => Encoding::Big5,
         _ => Encoding::Utf8,
     };
     EncodingMeta {
@@ -176,6 +178,7 @@ impl AppView {
                 v.font_bytes = None;
                 v.font_label = "未选择字体".into();
                 v.review_pairs.clear();
+                v.audit_findings.clear();
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
                 v.collapsed.clear();

@@ -30,6 +30,9 @@ pub struct FormatOptions<'s> {
     pub normalize_ellipsis: bool,
     /// 中文语境中的连续横线统一为“——”，保留单个连接号。
     pub normalize_dash: bool,
+    /// 同一行内成对的直引号转弯曲引号（“”‘’）。落单、跨行、URL 内和英文单词内部不动；
+    /// 单引号还需外侧至少一侧邻接汉字。已是弯引号不重复处理，幂等。
+    pub normalize_quotes: bool,
     /// None 保持原样，Some("") 顶格，其他值仅允许半角、全角空格或 Tab。
     pub indent: Option<&'s str>,
 }
@@ -146,6 +149,70 @@ fn convert(c: char, before: Option<char>, after: Option<char>, style: Punctuatio
     }
 }
 
+/// 网页地址内的分隔符、查询参数和锚点均当作原文。返回 URL 区段相对 rest 的结束字节数。
+fn url_span(rest: &str) -> Option<usize> {
+    ["http:", "https:"]
+        .iter()
+        .any(|s| {
+            rest.get(..s.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(s))
+        })
+        .then(|| {
+            rest.find(|v: char| !v.is_ascii_graphic())
+                .unwrap_or(rest.len())
+        })
+}
+
+/// 直引号→弯引号的行内配对计划（字节位置 → 替换字符，按位置升序）。
+/// 保守规则：URL 区段与英文单词内部（两侧均为 ASCII 字母数字，如 don't、A"B）不参与配对；
+/// 双引号按出现顺序交替配对，候选数为奇数时整行不动（无法判定哪一处落单）；
+/// 单引号逐对检查外侧（开引号之前、闭引号之后）至少一侧邻接汉字，纯英文语境不动。
+/// 弯引号不在候选内，重复执行为幂等。
+fn quote_plan(body: &str) -> Vec<(usize, char)> {
+    let mut doubles = Vec::new();
+    let mut singles: Vec<(usize, Option<char>, Option<char>)> = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let rest = &body[i..];
+        if let Some(skip) = url_span(rest) {
+            i += skip;
+            continue;
+        }
+        let c = rest.chars().next().unwrap();
+        let end = i + c.len_utf8();
+        if matches!(c, '"' | '\'') {
+            let before = body[..i].chars().next_back();
+            let after = body[end..].chars().next();
+            let word_internal = before.is_some_and(|v| v.is_ascii_alphanumeric())
+                && after.is_some_and(|v| v.is_ascii_alphanumeric());
+            if !word_internal {
+                if c == '"' {
+                    doubles.push(i);
+                } else {
+                    singles.push((i, before, after));
+                }
+            }
+        }
+        i = end;
+    }
+    let mut plan = Vec::new();
+    if doubles.len().is_multiple_of(2) {
+        for (k, &pos) in doubles.iter().enumerate() {
+            plan.push((pos, if k % 2 == 0 { '“' } else { '”' }));
+        }
+    }
+    if singles.len().is_multiple_of(2) {
+        for pair in singles.as_chunks::<2>().0 {
+            if pair[0].1.is_some_and(han) || pair[1].2.is_some_and(han) {
+                plan.push((pair[0].0, '‘'));
+                plan.push((pair[1].0, '’'));
+            }
+        }
+    }
+    plan.sort_unstable_by_key(|&(pos, _)| pos);
+    plan
+}
+
 impl FormatOptions<'_> {
     pub(crate) fn validate(&self) -> Result<()> {
         if self
@@ -252,12 +319,18 @@ impl FormatOptions<'_> {
         if !self.compact_han
             && !self.normalize_ellipsis
             && !self.normalize_dash
+            && !self.normalize_quotes
             && !self.split_sentences
             && !self.restore_mask
             && self.punctuation == Punctuation::Keep
         {
             return;
         }
+        let quotes = if self.normalize_quotes {
+            quote_plan(body)
+        } else {
+            Vec::new()
+        };
         let mut i = 0;
         while i < body.len() {
             let rest = &body[i..];
@@ -266,15 +339,16 @@ impl FormatOptions<'_> {
             let before = body[..i].chars().next_back();
             let after = body[end..].chars().next();
             // 网页地址内的分隔符、查询参数和锚点均当作原文。
-            if matches!(c, 'h' | 'H')
-                && ["http:", "https:"].iter().any(|s| {
-                    rest.get(..s.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(s))
-                })
-            {
-                i += rest
-                    .find(|v: char| !v.is_ascii_graphic())
-                    .unwrap_or(rest.len());
+            if let Some(skip) = url_span(rest) {
+                i += skip;
+                continue;
+            }
+            // 第 11 项标点规范化：直引号按行内配对计划转弯引号，与省略号/破折号同阶段
+            // （normalize_ellipsis/dash 之后、同一 inline 扫描内）。第 3 项 convert 不含
+            // 引号，二者互不冲突；标题行已在 preview 中经 protected() 跳过。
+            if let Ok(k) = quotes.binary_search_by_key(&i, |&(pos, _)| pos) {
+                edits.push(Edit::new(base + i, base + end, quotes[k].1.to_string()));
+                i = end;
                 continue;
             }
             let dots = self.normalize_ellipsis && DOTS.contains(&c);
@@ -329,7 +403,31 @@ impl FormatOptions<'_> {
                     edits.push(Edit::new(base + i, base + end, new.to_string()));
                 }
                 if self.split_sentences && (new == '。' || c == '。') {
-                    end = body.len() - body[end..].trim_start_matches(['’', '”', '」', '』']).len();
+                    // 句末闭引号留在上一段。计划转为闭引号的直引号同样处理，
+                    // 并在此发出其转换编辑（主循环随后跳过这些位置，不会重复）。
+                    let mut stop = end;
+                    for (off, ch) in body[end..].char_indices() {
+                        let pos = end + off;
+                        if matches!(ch, '’' | '”' | '」' | '』') {
+                            stop = pos + ch.len_utf8();
+                            continue;
+                        }
+                        if matches!(ch, '"' | '\'') {
+                            if let Ok(k) = quotes.binary_search_by_key(&pos, |&(p, _)| p) {
+                                if matches!(quotes[k].1, '’' | '”') {
+                                    edits.push(Edit::new(
+                                        base + pos,
+                                        base + pos + ch.len_utf8(),
+                                        quotes[k].1.to_string(),
+                                    ));
+                                    stop = pos + ch.len_utf8();
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    end = stop;
                     if end < body.len() && !body[end..].starts_with('。') {
                         let next = if self.indent.is_some() {
                             body.len() - body[end..].trim_start_matches(SPACE).len()

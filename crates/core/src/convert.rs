@@ -2111,6 +2111,26 @@ pub fn to_simplified(text: &str) -> String {
         .collect()
 }
 
+/// 繁体字集合：S2T 的繁体侧去重（排除恒等映射），只构建一次。
+/// 供审核计数用，避免每字符线性扫两千余字对。
+fn traditional_set() -> &'static std::collections::HashSet<char> {
+    static SET: std::sync::OnceLock<std::collections::HashSet<char>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        S2T.iter()
+            .filter(|(s, t)| s != t)
+            .map(|(_, t)| *t)
+            .collect()
+    })
+}
+
+/// 统计命中繁体字集合的字符数（只读审核，不做转换）。
+/// 判据即 S2T 繁体侧；个别字（如「著」）在简体语境也常用，
+/// 命中只是审阅提示，需人工确认，不据此自动改写。
+pub fn traditional_char_count(text: &str) -> usize {
+    let set = traditional_set();
+    text.chars().filter(|c| set.contains(c)).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2122,5 +2142,12 @@ mod tests {
         assert!(t.contains("風起雲湧"));
         assert_eq!(to_simplified(&t), s);
         assert_eq!(to_traditional("abc 123"), "abc 123");
+    }
+
+    #[test]
+    fn traditional_char_count_hits_only_traditional_side() {
+        assert_eq!(traditional_char_count("燈光與漢字"), 3); // 燈/與/漢；光、字共用
+        assert_eq!(traditional_char_count("简体字 abc 123"), 0);
+        assert_eq!(traditional_char_count(""), 0);
     }
 }

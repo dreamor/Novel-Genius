@@ -3,7 +3,7 @@
 //! Novel-Genius 的纯 Rust 业务核心，**零 UI 依赖**，跨平台（Windows + macOS），
 //! 可独立单测与 CLI 调用。是 txtFormat V2.10 与 EasyPub v1.50 的现代化整合平替内核。
 //!
-//! 模块一览（见 `docs/03-架构设计与开发规划.md`、`docs/05-老工具兼容规格.md`）：
+//! 模块一览（见 `docs/01-架构文档.md`、`docs/03-两款软件功能文档.md`）：
 //! - [`text`]：编码探测、严格编解码和换行处理。
 //! - [`rules`]：PCRE2（可选 JIT）、字面删除、并行及顺序执行。
 //! - [`rulelib`]：规则库（内置预设 + 导入 custreg/remove），导入默认禁用。

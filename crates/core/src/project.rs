@@ -34,7 +34,7 @@ pub struct Project {
     /// 源 txt 的路径（仅记录，加载时不读取源文件）。
     #[serde(default)]
     pub source_path: Option<String>,
-    /// 源编码标签，如 `utf-8`、`utf-8-bom`、`utf-16le`、`gb18030`。
+    /// 源编码标签，如 `utf-8`、`utf-8-bom`、`utf-16le`、`gb18030`、`big5`。
     pub encoding: String,
     /// 源换行标签：`lf`、`crlf`、`cr`。
     pub newline: String,
@@ -74,6 +74,7 @@ pub fn encoding_label(meta: EncodingMeta) -> &'static str {
             }
         }
         Encoding::Gb18030 => "gb18030",
+        Encoding::Big5 => "big5",
     }
 }
 
@@ -87,6 +88,7 @@ pub fn parse_encoding_label(label: &str) -> Result<EncodingMeta> {
         "utf-16be" => (Encoding::Utf16Be, false),
         "utf-16be-bom" => (Encoding::Utf16Be, true),
         "gb18030" => (Encoding::Gb18030, false),
+        "big5" => (Encoding::Big5, false),
         other => {
             return Err(Error::Book(format!("未知的项目编码标签: {other}")));
         }
@@ -625,10 +627,15 @@ mod tests {
                 encoding: Encoding::Gb18030,
                 has_bom: false,
             },
+            EncodingMeta {
+                encoding: Encoding::Big5,
+                has_bom: false,
+            },
         ] {
             assert_eq!(parse_encoding_label(encoding_label(meta)).unwrap(), meta);
         }
-        assert!(parse_encoding_label("big5").is_err());
+        // BIG5 无 BOM 变体，带 BOM 的标签不合法。
+        assert!(parse_encoding_label("big5-bom").is_err());
     }
 
     #[test]
@@ -644,7 +651,7 @@ mod tests {
         // 未知编码标签。
         let mut value: serde_json::Value =
             serde_json::from_str(&sample().to_json().unwrap()).unwrap();
-        value["encoding"] = serde_json::json!("big5");
+        value["encoding"] = serde_json::json!("big5-bom");
         fs::write(&path, value.to_string()).unwrap();
         assert!(Project::load(&path).is_err());
     }

@@ -131,6 +131,7 @@ struct AppView {
     review_terms: Vec<String>,
     review_count: Option<usize>,
     review_pairs: Vec<(String, String)>,
+    audit_findings: Vec<(String, usize, Vec<String>)>,
     sandbox_sample: Entity<Field>,
     sandbox_out: String,
     split_line: Entity<Field>,
@@ -203,6 +204,7 @@ impl AppView {
             review_terms: Vec::new(),
             review_count: None,
             review_pairs: Vec::new(),
+            audit_findings: Vec::new(),
             sandbox_out: String::new(),
             reset_volume: false,
             issues: Vec::new(),
@@ -664,6 +666,12 @@ impl Render for AppView {
                         "一键排版预览",
                         idle && self.loaded.is_some(),
                         Self::auto_preview,
+                    ))
+                    .child(action(
+                        cx,
+                        "一键自动整理",
+                        idle && self.loaded.is_some(),
+                        Self::auto_organize,
                     ))
                     .child(
                         div()

@@ -26,6 +26,8 @@ pub struct Plan {
     pub blank_lines: Option<usize>,
     pub normalize_ellipsis: bool,
     pub normalize_dash: bool,
+    /// 同一行内成对的直引号转弯曲引号（“”‘’）；落单、URL 内、英文单词内部不动，幂等。
+    pub normalize_quotes: bool,
     /// 相邻正文段之间，0–16 行；不跨手工切点。
     pub paragraph_blank_lines: Option<usize>,
     /// 简繁转换（M6 可选末步）。None 不转换；字级映射，一简多繁需人工复核。
@@ -55,6 +57,7 @@ impl Plan {
             join_after: self.join_after,
             normalize_ellipsis: self.normalize_ellipsis,
             normalize_dash: self.normalize_dash,
+            normalize_quotes: self.normalize_quotes,
         }
     }
 
@@ -169,4 +172,27 @@ impl Plan {
         }
         out
     }
+}
+
+/// 一键自动整理的安全默认方案：基础整理 + 省略号/破折号/直引号规范化。
+/// **不含**广告删除、屏蔽码还原、导入规则、重编号、删章——那些需显式授权。
+pub fn auto_plan() -> Plan {
+    Plan {
+        trim_trailing: true,
+        compact_han: true,
+        decode_han: true,
+        normalize_ellipsis: true,
+        normalize_dash: true,
+        normalize_quotes: true,
+        ..Plan::default()
+    }
+}
+
+/// 一键自动整理：应用 [`auto_plan`] + 按章号稳定重排（修复倒序）。
+/// 返回 `(排版改变章数, 重排移动章数)`。内容保真、不删章、不改章号、不动原文件；
+/// 调用方把结果作为**一次可撤销事务**提交，无需逐步预览确认。
+pub fn auto_organize(book: &mut OwnedBook) -> Result<(usize, usize)> {
+    let formatted = auto_plan().apply(book)?;
+    let moved = heading::reorder(book)?;
+    Ok((formatted, moved))
 }

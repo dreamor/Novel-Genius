@@ -1,17 +1,26 @@
 //! 校对审阅辅助：错字更正词表导入与拼音还原建议。
 //!
-//! 本模块只做**审阅提示**，不自动改写正文（见 docs/13 §2 第 10 项「多音、同音只审阅，
-//! 确认词表才能修改」）：
+//! 本模块只做**审阅提示**，不自动改写正文（见 docs/02-工程分析与后续规划.md
+//! 「多音、同音只审阅，确认词表才能修改」）：
 //! - [`parse_pairs`] 读取 txtFormat `replace.txt` / `custerr.txt` 风格的更正词表，
 //!   供预览层逐条确认后再决定是否替换。
 //! - [`pinyin_suggestions`] 对带声调的完整拼音音节给出最常见汉字建议，
 //!   同音多字一律标注「需人工确认」，绝不自动替换。
+//! - [`quick_audit`] 对应 txtFormat「快速审核」对话框
+//!   （docs/03-两款软件功能文档.md §5.3，18 项）：对 LF 规范文本逐行
+//!   只读扫描，返回全部类别的命中计数与样例，绝不修改文本。
 //!
-//! 拼音边界逻辑与 `heading::pinyin_spans` 保持一致，但在此独立实现，
-//! 使本模块零 crate 内依赖，可单独编译与单测。
+//! 拼音边界逻辑与 `heading::pinyin_spans` 保持一致，但在词表/拼音部分
+//! 独立实现、零 crate 内依赖；`quick_audit` 复用 `heading::is_heading`
+//! 与 `convert::traditional_char_count`。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::{convert, heading};
 
 /// 解析更正词表。兼容四种常见写法：
 /// 1. 每行 `错\t正`（制表符分隔）；
@@ -161,6 +170,397 @@ pub fn pinyin_suggestions(text: &str) -> Vec<(Range<usize>, String)> {
                 .iter()
                 .find(|(key, _)| *key == syllable)
                 .map(|(_, han)| (range, format!("{han}（需人工确认）")))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 快速审核（txtFormat「快速审核」对话框，docs/03 §5.3，18 项）。
+// 全部为保守启发式、只读提示：命中不等于错误，更不构成自动修改许可。
+// ---------------------------------------------------------------------------
+
+/// 快速审核的一个类别结果。`count == 0` 的类别也返回，便于 UI 展示全清单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFinding {
+    /// 规格中的中文类别名。
+    pub label: &'static str,
+    /// 命中次数（各类别计数单位见 `quick_audit` 内注释）。
+    pub count: usize,
+    /// 至多 3 条样例，来自不同行；每条截断到约 40 字符并带行号，形如 `L12: …`。
+    pub samples: Vec<String>,
+}
+
+/// 18 个类别名，顺序与 docs/03 §5.3 一致。
+const LABELS: [&str; 18] = [
+    "防和谐间隔符",
+    "半角标点符号",
+    "硬回车",
+    "繁体字",
+    "字母串",
+    "含 PS 的行",
+    "【】",
+    "各种括号",
+    "不匹配括号",
+    "重复章节名",
+    "拼音",
+    "干扰符",
+    "中文间空格",
+    "不常见特殊字符",
+    "引号不匹配",
+    "不规则标点",
+    "HTML 标识",
+    "数字串",
+];
+
+const I_MASK: usize = 0;
+const I_HALF: usize = 1;
+const I_HARD: usize = 2;
+const I_TRAD: usize = 3;
+const I_ALPHA: usize = 4;
+const I_PS: usize = 5;
+const I_LBRACKET: usize = 6;
+const I_BRACKET: usize = 7;
+const I_UNMATCHED: usize = 8;
+const I_DUP: usize = 9;
+const I_PINYIN: usize = 10;
+const I_JAM: usize = 11;
+const I_SPACE: usize = 12;
+const I_SPECIAL: usize = 13;
+const I_QUOTE: usize = 14;
+const I_IRREG: usize = 15;
+const I_HTML: usize = 16;
+const I_DIGIT: usize = 17;
+
+/// 汉字判定，与 preset/format.rs 保持一致（含扩展 A/B/C 区）。
+fn han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{2a6df}' | '\u{30000}'..='\u{3134f}')
+}
+
+/// 防和谐间隔符：复用 preset 屏蔽码思路（MASK 六字符），另加 `·`/`•`。
+/// 注意 `·` 也可能是合法人名间隔符（如维吾尔人名），只提示、不删除。
+const MASK_CHARS: &[char] = &['*', '＊', '|', '｜', '^', '＾', '·', '•'];
+
+/// 半角标点：仅当与汉字邻接时才算命中，避免误报 3.14、英文句点等。
+const HALF_PUNCT: &[char] = &[',', '.', '!', '?', ';', ':'];
+
+/// 干扰符：汉字间的单个方块/波浪类装饰字符（保守集合，与防和谐间隔符区分）。
+const JAM_CHARS: &[char] = &[
+    '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█', '░', '▒', '▓', '〓', '﹏', '﹋', '﹌', '〰',
+];
+
+/// 不常见特殊字符：保守集合（性别/星形/几何/箭头/杂项符号），只提示复核。
+const SPECIAL_CHARS: &[char] = &[
+    '♀', '♂', '★', '☆', '◆', '◇', '■', '□', '●', '○', '◎', '※', '♪', '♫', '♥', '❤', '☀', '☁', '☂',
+    '☃', '✓', '✔', '✗', '✘', '→', '←', '↑', '↓',
+];
+
+/// 参与配对检查的括号对。【】单列一类，但同样参与不匹配检查。
+const BRACKETS: [(char, char); 10] = [
+    ('(', ')'),
+    ('（', '）'),
+    ('[', ']'),
+    ('［', '］'),
+    ('{', '}'),
+    ('｛', '｝'),
+    ('【', '】'),
+    ('〔', '〕'),
+    ('〈', '〉'),
+    ('《', '》'),
+];
+
+/// 不规则标点：同一全角标点连续重复（，，/。。等）。
+/// 合法省略号 `……` 与破折号 `——` 不在集合内，天然豁免。
+const IRREG_PUNCT: &[char] = &['，', '。', '；', '：', '！', '？'];
+
+/// 硬回车判定的「句末」集合：句末点号、省略号/破折号及各类闭引号/闭括号。
+/// 行尾是闭引号/闭括号时视为正常收句（真正的句末标点在其内侧）。
+const SENTENCE_END: &[char] = &[
+    '。', '．', '.', '！', '!', '？', '?', '；', ';', '：', ':', '…', '—', '～', '~', '”', '’',
+    '"', '\'', '」', '』', '）', ')', '】', ']', '》', '〉',
+];
+
+/// 硬回车的行长阈值（字符数）：短于 40 字且无句末标点的行疑似被硬折行。
+/// 纯启发式：诗歌、歌词、对话短句可能误报，仅供人工复核。
+const HARD_WRAP_LIMIT: usize = 40;
+
+/// HTML 标识：`<tag …>`/`</tag>` 形式或 `&entity;`/`&#123;` 实体。
+/// 启发式：`a<b>c` 这类数学写法会误报 `<b>`，只提示复核。
+static HTML_MARK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"</?[a-zA-Z][^<>]*>|&(?:[a-zA-Z][a-zA-Z0-9]{1,9}|#[0-9]{1,7});").unwrap()
+});
+
+/// 行内是否含独立的 PS / P.S.（不区分大小写，输入须已转小写）。
+/// `ps` 两侧不得紧邻 ASCII 字母，避免把 laptops、PSP 之类误报；
+/// `ps2` 等后接数字的写法仍会命中（保守，只提示）。
+fn has_ps(lower: &str) -> bool {
+    if lower.contains("p.s.") {
+        return true;
+    }
+    lower.match_indices("ps").any(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + 2..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphabetic())
+            && !after.is_some_and(|c| c.is_ascii_alphabetic())
+    })
+}
+
+fn audit_digit(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '０'..='９')
+}
+
+/// 样例：整行去首尾空白后截断到 40 字符，前缀行号。
+fn audit_sample(line_no: usize, line: &str) -> String {
+    let t = line.trim();
+    let mut s: String = t.chars().take(40).collect();
+    if t.chars().count() > 40 {
+        s.push('…');
+    }
+    format!("L{line_no}: {s}")
+}
+
+#[derive(Default)]
+struct Tally {
+    count: usize,
+    samples: Vec<String>,
+    last_line: usize,
+}
+
+impl Tally {
+    fn hit(&mut self, line_no: usize, line: &str) {
+        self.add(1, line_no, line);
+    }
+
+    /// 累加 n 次命中；样例每行至多一条、每类至多 3 条。
+    fn add(&mut self, n: usize, line_no: usize, line: &str) {
+        if n == 0 {
+            return;
+        }
+        self.count += n;
+        if self.samples.len() < 3 && self.last_line != line_no {
+            self.samples.push(audit_sample(line_no, line));
+            self.last_line = line_no;
+        }
+    }
+}
+
+/// txtFormat「快速审核」的只读实现：对 **LF 规范文本** 逐行扫描，
+/// 返回 [`LABELS`] 全部 18 个类别（含 count=0 项）。O(n) 级别，不修改文本。
+///
+/// 计数单位：
+/// - 字符级（间隔符/半角标点/繁体字/干扰符/特殊字符/括号字符/不匹配符）按字符计；
+/// - 字母串/数字串/不规则标点/中文间空格按「段」计；
+/// - 含 PS 的行按行计；重复章节名按「多余出现次数」计（同名 n 次记 n-1）；
+/// - 拼音按 [`pinyin_suggestions`] 的建议数计；HTML 按匹配数计。
+///
+/// 标题行（[`heading::is_heading`]）豁免：字母串、数字串、中文间空格
+/// （Chapter/番号/「第一章 标题」的分隔空格均属正常）、硬回车。
+pub fn quick_audit(text: &str) -> Vec<AuditFinding> {
+    let mut tallies: Vec<Tally> = LABELS.iter().map(|_| Tally::default()).collect();
+    // 标题行 → 出现行号；用于重复章节名统计。
+    let mut titles: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut lines = text.split('\n').peekable();
+    let mut line_no = 0usize;
+
+    while let Some(raw) = lines.next() {
+        line_no += 1;
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let is_title = heading::is_heading(line);
+        if is_title {
+            titles.entry(line).or_default().push(line_no);
+        }
+
+        // 繁体字：HashSet 命中计数（见 convert::traditional_char_count）。
+        let trad = convert::traditional_char_count(line);
+        tallies[I_TRAD].add(trad, line_no, line);
+
+        // 含 PS 的行：每行至多计 1。
+        if line.contains(['p', 'P']) && has_ps(&line.to_ascii_lowercase()) {
+            tallies[I_PS].hit(line_no, line);
+        }
+
+        // 拼音：复用建议表计数（未收录音节不计，保守）。
+        let py = pinyin_suggestions(line).len();
+        tallies[I_PINYIN].add(py, line_no, line);
+
+        // HTML 标识：先做廉价字符预筛再进正则。
+        if line.contains(['<', '&']) {
+            let n = HTML_MARK.find_iter(line).count();
+            tallies[I_HTML].add(n, line_no, line);
+        }
+
+        // 行内单遍字符扫描。括号/引号按行内配对，跨行不配对计为不匹配。
+        let cs: Vec<char> = line.chars().collect();
+        let mut stack: Vec<char> = Vec::new(); // 开括号栈
+        let mut dq = 0usize; // “ 深度
+        let mut sq = 0usize; // ‘ 深度
+        let mut straight_d = 0usize; // 直双引号个数（按行奇偶校验）
+        let mut straight_s = 0usize; // 直单引号个数
+        let mut i = 0usize;
+        while i < cs.len() {
+            let c = cs[i];
+            let prev = if i > 0 { Some(cs[i - 1]) } else { None };
+            let next = cs.get(i + 1).copied();
+            let both_han = prev.is_some_and(han) && next.is_some_and(han);
+
+            // 防和谐间隔符：两汉字间的单个 *|·^ 等。
+            if both_han && MASK_CHARS.contains(&c) {
+                tallies[I_MASK].hit(line_no, line);
+            }
+            // 干扰符：两汉字间的单个方块/波浪装饰符。
+            if both_han && JAM_CHARS.contains(&c) {
+                tallies[I_JAM].hit(line_no, line);
+            }
+            // 半角标点：与汉字邻接的 ,.!?;: 。
+            if HALF_PUNCT.contains(&c) && (prev.is_some_and(han) || next.is_some_and(han)) {
+                tallies[I_HALF].hit(line_no, line);
+            }
+            // 中文间空格：两汉字间的单个或连续半角/全角空格，按段计；标题豁免。
+            if !is_title && matches!(c, ' ' | '\u{3000}') && prev.is_some_and(han) {
+                let mut j = i;
+                while j < cs.len() && matches!(cs[j], ' ' | '\u{3000}') {
+                    j += 1;
+                }
+                if cs.get(j).copied().is_some_and(han) {
+                    tallies[I_SPACE].hit(line_no, line);
+                }
+                i = j;
+                continue;
+            }
+            // 不常见特殊字符：保守集合，任意位置命中即计。
+            if SPECIAL_CHARS.contains(&c) {
+                tallies[I_SPECIAL].hit(line_no, line);
+            }
+            // 括号：【】单列；其余括号对计字符出现数；栈式配对查不匹配。
+            if c == '【' || c == '】' {
+                tallies[I_LBRACKET].hit(line_no, line);
+            }
+            if let Some(&(open, _)) = BRACKETS.iter().find(|&&(o, cl)| o == c || cl == c) {
+                if c == open {
+                    if c != '【' {
+                        tallies[I_BRACKET].hit(line_no, line);
+                    }
+                    stack.push(c);
+                } else {
+                    if c != '】' {
+                        tallies[I_BRACKET].hit(line_no, line);
+                    }
+                    if stack.last() == Some(&open) {
+                        stack.pop();
+                    } else {
+                        tallies[I_UNMATCHED].hit(line_no, line);
+                    }
+                }
+            }
+            // 引号：弯引号按行内深度配对；直引号按行内奇偶校验。
+            // 注意 ’ 也可能是英文撇号（don’t），保守计入、需人工复核。
+            match c {
+                '“' => dq += 1,
+                '”' => {
+                    if dq > 0 {
+                        dq -= 1;
+                    } else {
+                        tallies[I_QUOTE].hit(line_no, line);
+                    }
+                }
+                '‘' => sq += 1,
+                '’' => {
+                    if sq > 0 {
+                        sq -= 1;
+                    } else {
+                        tallies[I_QUOTE].hit(line_no, line);
+                    }
+                }
+                '"' => straight_d += 1,
+                '\'' => straight_s += 1,
+                _ => {}
+            }
+            // 不规则标点：同一全角标点连续重复，按段计。
+            if IRREG_PUNCT.contains(&c) && next == Some(c) {
+                let mut j = i;
+                while j < cs.len() && cs[j] == c {
+                    j += 1;
+                }
+                tallies[I_IRREG].hit(line_no, line);
+                i = j;
+                continue;
+            }
+            // 字母串：连续 ≥4 个 ASCII 字母；标题豁免。
+            // 未排除 URL 片段（网址本身也值得复核），从简注明。
+            if !is_title
+                && c.is_ascii_alphabetic()
+                && !prev.is_some_and(|p| p.is_ascii_alphabetic())
+            {
+                let mut j = i;
+                while j < cs.len() && cs[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                if j - i >= 4 {
+                    tallies[I_ALPHA].hit(line_no, line);
+                }
+                i = j;
+                continue;
+            }
+            // 数字串：连续 ≥6 位数字（含全角）；标题豁免（番号/日期正常）。
+            if !is_title && audit_digit(c) && !prev.is_some_and(audit_digit) {
+                let mut j = i;
+                while j < cs.len() && audit_digit(cs[j]) {
+                    j += 1;
+                }
+                if j - i >= 6 {
+                    tallies[I_DIGIT].hit(line_no, line);
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+
+        // 行尾结算：行内未闭合的开括号/弯引号计为不匹配（跨行不配对）。
+        tallies[I_UNMATCHED].add(stack.len(), line_no, line);
+        tallies[I_QUOTE].add(dq + sq, line_no, line);
+        if straight_d % 2 == 1 {
+            tallies[I_QUOTE].hit(line_no, line);
+        }
+        // 直单引号常作英文撇号：仅当行内含汉字时才做奇偶校验。
+        if straight_s % 2 == 1 && cs.iter().any(|&c| han(c)) {
+            tallies[I_QUOTE].hit(line_no, line);
+        }
+
+        // 硬回车（启发式）：非标题行、去空白后 <40 字、末字符不在句末集合，
+        // 且下一行非空且非标题 → 疑似段落被硬折行。只提示，不自动接行。
+        if !is_title
+            && cs.len() < HARD_WRAP_LIMIT
+            && !SENTENCE_END.contains(&cs[cs.len() - 1])
+            && lines.peek().is_some_and(|l| !l.trim().is_empty())
+            && !lines.peek().is_some_and(|l| heading::is_heading(l))
+        {
+            tallies[I_HARD].hit(line_no, line);
+        }
+    }
+
+    // 重复章节名：同一标题行出现 n 次记 n-1；样例指向重复出现的行。
+    let mut groups: Vec<(&str, &Vec<usize>)> = titles
+        .iter()
+        .filter(|(_, v)| v.len() > 1)
+        .map(|(k, v)| (*k, v))
+        .collect();
+    groups.sort_by_key(|(_, v)| v[0]);
+    for (title, locs) in groups {
+        for &ln in &locs[1..] {
+            tallies[I_DUP].add(1, ln, title);
+        }
+    }
+
+    LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| AuditFinding {
+            label,
+            count: tallies[i].count,
+            samples: std::mem::take(&mut tallies[i].samples),
         })
         .collect()
 }

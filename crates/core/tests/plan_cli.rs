@@ -161,3 +161,217 @@ fn review_pairs_apply_before_convert_so_simplified_pairs_still_match() {
     assert!(chapter.contains("再接再厲"), "{chapter}");
     assert!(!chapter.contains("迫不急待") && !chapter.contains("再接再励"));
 }
+
+#[test]
+fn custreg_and_remove_apply_in_single_and_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let custreg = tmp.path().join("custreg.txt");
+    let remove = tmp.path().join("remove.txt");
+    fs::write(&src, "第1章 起\n甲 乙\n广告X\n第2章 承\n丙\n").unwrap();
+    fs::write(&custreg, "替换\n(甲) (乙)\n$1$2\n").unwrap();
+    fs::write(&remove, "广告X\n").unwrap();
+    // 单本：规则生效。
+    let dir = tmp.path().join("单本");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--custreg"])
+        .arg(&custreg)
+        .arg("--remove")
+        .arg(&remove)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert!(report.contains("custreg 导入 1 条"), "{report}");
+    assert!(report.contains("remove 导入 1 条"), "{report}");
+    let epub = fs::read(dir.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+    let mut chapter = String::new();
+    std::io::Read::read_to_string(
+        &mut zip.by_name("OEBPS/chapter0.html").unwrap(),
+        &mut chapter,
+    )
+    .unwrap();
+    assert!(chapter.contains("甲乙"), "{chapter}");
+    assert!(!chapter.contains("广告X"), "{chapter}");
+    // 批处理：两个输入各自输出，输入只读。
+    let src2 = tmp.path().join("输入2.txt");
+    fs::write(&src2, "第1章 另\n甲 乙\n广告X\n").unwrap();
+    let before = fs::read(&src).unwrap();
+    let bout = tmp.path().join("批量");
+    let result = command(&src)
+        .arg(&src2)
+        .args(["--batch"])
+        .arg(&bout)
+        .args(["--format", "epub", "--custreg"])
+        .arg(&custreg)
+        .arg("--remove")
+        .arg(&remove)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert_eq!(report.matches("成功 ·").count(), 2, "{report}");
+    assert!(bout.join("输入").join("book.epub").exists());
+    assert!(bout.join("输入2").join("book.epub").exists());
+    assert_eq!(fs::read(&src).unwrap(), before);
+    // 批处理 --check-only：不产生输出。
+    let cout = tmp.path().join("批量检查");
+    let result = command(&src)
+        .args(["--batch"])
+        .arg(&cout)
+        .args(["--check-only", "--custreg"])
+        .arg(&custreg)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(!cout.exists());
+    // 批处理拒绝单本专属开关。
+    let result = command(&src)
+        .args(["--batch"])
+        .arg(tmp.path().join("不应创建"))
+        .args(["--title", "书名"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}
+
+#[test]
+fn split_length_preserves_text_and_rejects_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\n";
+    fs::write(&src, text).unwrap();
+    let dir = tmp.path().join("均分");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--split-length", "10"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert!(report.contains("共 3 章"), "{report}");
+    // 与 --heading 互斥。
+    let result = command(&src)
+        .arg(tmp.path().join("不应创建"))
+        .args(["--split-length", "10", "--heading", "^第"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    // 0 拒绝。
+    let result = command(&src)
+        .arg(tmp.path().join("不应创建2"))
+        .args(["--split-length", "0"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}
+
+#[test]
+fn chapter_organize_reorder_renumber_dedup_and_export_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let list = tmp.path().join("清单.tsv");
+    // 倒序 + 重号 + 一组完全重复章。
+    fs::write(
+        &src,
+        "第3章 转\n丙\n第1章 起\n甲\n第2章 承\n乙\n第1章 起\n甲\n",
+    )
+    .unwrap();
+    let dir = tmp.path().join("整理");
+    let result = command(&src)
+        .arg(&dir)
+        .args([
+            "--format",
+            "epub",
+            "--delete-duplicates",
+            "--reorder",
+            "--renumber",
+            "1",
+            "--export-chapter-list",
+        ])
+        .arg(&list)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert!(report.contains("删除完全重复章 1 章"), "{report}");
+    assert!(report.contains("按章号重排"), "{report}");
+    assert!(report.contains("重编号：从 1 起"), "{report}");
+    // 去重后 3 章，重编号连续，倒序/重号消除。
+    assert!(report.contains("共 3 章"), "{report}");
+    let after = report.split_once("归一化后").unwrap().1;
+    assert!(
+        !after.contains("倒序") && !after.contains("重号"),
+        "{after}"
+    );
+    // 清单导出且含表头与 ??? 告警列。
+    let content = fs::read_to_string(&list).unwrap();
+    assert!(content.starts_with("顺序\t标题\t字数\t检查"), "{content}");
+    assert!(content.contains("第1章 起"), "{content}");
+    // EPUB 章节按重编号顺序。
+    let epub = fs::read(dir.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+    let mut titles = Vec::new();
+    for i in 0..3 {
+        let mut s = String::new();
+        std::io::Read::read_to_string(
+            &mut zip.by_name(&format!("OEBPS/chapter{i}.html")).unwrap(),
+            &mut s,
+        )
+        .unwrap();
+        let t = s.split("<h2 id=\"title\">").nth(1).unwrap();
+        titles.push(t.split("</h2>").next().unwrap().to_owned());
+    }
+    assert_eq!(titles, ["第1章 起", "第2章 承", "第3章 转"]);
+    // 批处理拒绝章节整理开关。
+    let result = command(&src)
+        .args(["--batch"])
+        .arg(tmp.path().join("不应创建"))
+        .arg("--reorder")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}
+
+#[test]
+fn auto_organizes_formatting_and_reorder_in_one_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    // 倒序 + 行尾空白 + 直引号。
+    fs::write(&src, "第2章 乙\n他说:\"好\"  \n第1章 甲\n甲内容\n").unwrap();
+    let dir = tmp.path().join("自动");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--auto"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert!(report.contains("按章号重排：移动 2 章"), "{report}");
+    let after = report.split_once("归一化后").unwrap().1;
+    assert!(!after.contains("倒序"), "{after}");
+    // 重排后第1章在前，直引号已转弯引号、行尾空白已除。
+    let epub = fs::read(dir.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+    let mut c0 = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("OEBPS/chapter0.html").unwrap(), &mut c0)
+        .unwrap();
+    assert!(c0.contains("第1章 甲"), "{c0}");
+    let mut c1 = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("OEBPS/chapter1.html").unwrap(), &mut c1)
+        .unwrap();
+    assert!(c1.contains("“好”"), "{c1}");
+    assert!(!c1.contains("\"好\""), "{c1}");
+    // --auto 与 --plan 互斥。
+    let plan = tmp.path().join("p.json");
+    fs::write(&plan, "{}").unwrap();
+    let result = command(&src)
+        .arg(tmp.path().join("不应创建"))
+        .args(["--auto", "--plan"])
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}

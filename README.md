@@ -6,7 +6,7 @@
 
 ## 当前进度
 
-> **开发版，尚未通过替代验收。** 产品重点是自动校对、正文排版、章节自动整理与排版、电子书制作。数据安全已重做：统一文档事务 + 增量撤销、全文编辑不重切全书、导入规则与字面清单**默认禁用**、所有改动**先预览后确认**。仍建议先在副本上试用、逐条核对预览后再启用旧规则；与老工具的逐行为差分尚未验收。见 [审查与实施方案](docs/13-自动化校对与章节整理实施方案.md)。
+> **开发版，尚未通过替代验收。** 产品重点是自动校对、正文排版、章节自动整理与排版、电子书制作。数据安全已重做：统一文档事务 + 增量撤销、全文编辑不重切全书、导入规则与字面清单**默认禁用**、所有改动**先预览后确认**。仍建议先在副本上试用、逐条核对预览后再启用旧规则；与老工具的逐行为差分尚未验收。见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
 
 | 里程碑 | 状态 |
 | --- | --- |
@@ -16,7 +16,7 @@
 | M3 出版增强 | 字体子集化嵌入、简繁字级转换、错字/敏感词替换对、拼音审阅建议、EasyPub 附加表达式分章、多级目录折叠树、EPUB3 已实现并测试；目录**拖拽**重排、卷层级差分、拼音自动还原、简繁词级消歧待开发 |
 | Windows 实机黑盒差分、完整编辑器 | ⏳ 待开发 |
 
-**423.5 万字样本**：1,578 个标题与 EasyPub 样书顺序一致，EPUB 逐段对照通过。三种 Kindle 容器均曾生成，真机阅读与跳转反馈仅覆盖这本书的双格式 MOBI。这不代表已识别原书中的重号与倒序。详见 [成书验证](docs/10-TXT成书与回归.md) 与 [章节验收基准](docs/13-自动化校对与章节整理实施方案.md)。
+**423.5 万字样本**：1,578 个标题与 EasyPub 样书顺序一致，EPUB 逐段对照通过。三种 Kindle 容器均曾生成，真机阅读与跳转反馈仅覆盖这本书的双格式 MOBI。这不代表已识别原书中的重号与倒序。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
 
 ![GPUI 中文搜索高亮实测](docs/assets/gpui-search-demo.png)
 
@@ -33,7 +33,17 @@ cargo run -p novel-genius-app                       # 启动后点「打开」�
 cargo run -p novel-genius-app -- "路径/小说.txt"      # 或命令行传入
 ```
 
-窗口左侧章节列表、中间正文浏览/多行编辑、右侧标签页（校对/规则库/章节管理/书籍封面样式/导出/项目/批处理）。完整工作流：打开→校对→分章→编辑→封面样式→导出 EPUB2/3+MOBI/AZW3→项目存档→批处理。详见 [docs/11](docs/11-桌面应用M2原型.md) 与 [docs/12](docs/12-完整工作流与复刻对照.md)。
+窗口左侧章节列表（多级目录、`???` 告警、字数）、中间正文浏览/多行编辑、右侧标签页（校对/规则库/章节管理/书籍封面样式/导出/项目/批处理）。完整工作流：打开→校对→分章→编辑→封面样式→导出 EPUB2/3+MOBI/AZW3→项目存档→批处理。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
+
+**打包成 macOS 应用（可双击）**：
+
+```sh
+bash scripts/bundle-macos.sh          # 构建 release 并组装 target/NovelGenius.app（ad-hoc 签名）
+open target/NovelGenius.app           # 或 Finder 双击
+open target/NovelGenius.app --args "/路径/小说.txt"   # 直接打开某本小说
+```
+
+产物 `target/NovelGenius.app` 为本机 arm64 应用；ad-hoc 签名仅供本机运行，对外分发仍需 Developer ID 签名与公证（见后续规划 M5）。
 
 ### 命令行成书
 
@@ -45,7 +55,7 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out --title �
 cargo run --locked --release --bin ng-book -- "小说.txt" target/out --title 书名 --author 作者
 ```
 
-`--format` 可选 `epub / mobi / mobi7 / azw3 / all`；输出到新目录，不覆盖原书，不做自动广告删除。详见 [docs/10](docs/10-TXT成书与回归.md)。
+`--format` 可选 `epub / mobi / mobi7 / azw3 / all`；输出到新目录，不覆盖原书，不做自动广告删除。**EPUB 无需外部工具；MOBI/AZW3 需本机 Calibre**（`brew install --cask calibre`，自动探测 `/Applications/calibre.app/Contents/MacOS/ebook-convert`，或 `--converter` 指定；未装时优雅失败并保留 EPUB）。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
 
 ```sh
 # EPUB3 + 简→繁 + 附加分章 + 按用字子集化嵌入字体（无需 Calibre）
@@ -55,6 +65,32 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format e
 ```
 
 `--convert s2t|t2s` 字级简繁转换（一简多繁需复核）；`--additional` 附加分章正则与主规则取并集；`--embed-font` 按全书用字子集化 TTF/TTC/OTF 后嵌入；`--review` 应用错→正替换对（仅正文）；`--check-only` 仅报告统计与拼音审阅建议。
+
+```sh
+# 规则库校对（custreg/remove 显式传入即授权）+ 快速审核
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub \
+  --custreg custreg.txt --remove remove.txt --audit
+
+# 批处理：多文件套规则库+方案，逐文件输出子目录，不覆盖
+cargo run --locked --release --bin ng-book -- a.txt b.txt c.txt --batch target/batch \
+  --format epub --custreg custreg.txt --remove remove.txt --plan 方案.json
+```
+
+`--custreg`/`--remove` 导入 txtFormat 规则合集/字面删除清单并执行；`--rules` 导入原生规则库 JSON（按文件内启用标记）；`--batch <目录> <多输入>` 批处理（`--check-only` 只统计）；`--audit` 快速审核 18 项只读报告；`--split-length <字数>` 按长度均分；`--encoding` 增 `big5`（仅手选，不参与自动嗅探）。执行顺序：规则库 → 错字词对 → 排版方案（含简繁末步）。
+
+```sh
+# 自动章节整理：去重 → 按章号重排（修倒序）→ 重编号 → 导出清单 → 成书
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub \
+  --delete-duplicates --reorder --renumber 1 --export-chapter-list 章节清单.tsv
+```
+
+`--reorder` 按章号稳定重排卷内章序（正文不变，重号留待人工判断）；`--renumber <起始>` 连续重编号（保留副标题，`--reset-volume` 每卷重置）；`--delete-duplicates` 删除标题+正文逐字相同的重复章（每组保留首个）；`--export-chapter-list` 导出顺序/标题/字数/`???` 告警清单。标题数字规范化（中文/半角/全角）经 `--plan` 的 `numbers` 字段。
+
+**最省事：`--auto` 一键自动整理**——安全排版（去行尾空白/压缩汉字空格/解码实体/规范省略号·破折号·直引号）+ 按章号重排修倒序，一次完成、无需逐步确认，与 `--plan` 互斥。不含广告删除/屏蔽码/导入规则/重编号（那些需显式授权）。桌面顶栏同名按钮「一键自动整理」效果一致，结果可整体撤销、不改原文件。
+
+```sh
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub --auto
+```
 
 ### 测试
 
@@ -71,29 +107,17 @@ crates/core/      纯 Rust 核心：编码、正则/字面校对、规则库、�
                   Kindle 桥接、成书、项目存档、批处理；CLI ng-book
 crates/app/       GPUI 桌面应用（七面板完整工作流）
 gpui-probe/       GPUI + 中文 IME + 大文本性能探针（独立工程，含 vendored gpui 补丁）
-docs/             调研、规格、审查、回归与里程碑文档（见下）
+docs/             三份文档：架构 / 工程分析与后续规划 / 两款软件功能规格（见下）
 patches/          Arke 对 gpui-pre 的 Apache-2.0 补丁序列归档
 ```
 
 ## 文档索引
 
-分类导航（当前状态 / 设计规格 / 历史记录）见 [docs/README](docs/README.md)。
-
 | 文档 | 内容 |
 | --- | --- |
-| [01 技术选型与调研](docs/01-技术选型与调研报告.md) | GPUI vs Tauri 实测、性能基线 |
-| [02 GPUI 中文输入法接入](docs/02-GPUI中文输入法接入指南.md) | IME 协议与 Arke 补丁 |
-| [03 架构设计与开发规划](docs/03-架构设计与开发规划.md) | 模块、里程碑、验收 |
-| [04 macOS 跨平台可行性](docs/04-macOS跨平台可行性验证.md) | mac 移植实测 |
-| [05 老工具兼容规格](docs/05-老工具兼容规格.md) | txtFormat / EasyPub 行为规格 |
-| [06 EasyPub 深度分析](docs/06-EasyPub深度分析.md) | EPUB2 / MOBI 实物取证 |
-| [07 正确性审查与回归](docs/07-正确性审查与回归验证.md) | 数据保护审查与修复 |
-| [08 Windows 黑盒对照](docs/08-Windows黑盒对照操作.md) | 老工具差分样本与步骤 |
-| [09 格式整理与 Kindle 验证](docs/09-格式整理与Kindle验证.md) | 格式整理、容器核验 |
-| [10 TXT 成书与回归](docs/10-TXT成书与回归.md) | 成书链路、真实小说对照 |
-| [11 桌面应用 M2 原型](docs/11-桌面应用M2原型.md) | 桌面窗口用法与边界 |
-| [12 工作流原型](docs/12-完整工作流与复刻对照.md) | 原型入口与历史自检 |
-| [13 自动化校对与章节整理实施方案](docs/13-自动化校对与章节整理实施方案.md) | 数据风险、11 项排版、章节规范化及验收基准 |
+| [01 架构文档](docs/01-架构文档.md) | 技术选型、渲染与跨平台、中文 IME、模块架构、统一文档模型、许可证边界 |
+| [02 工程分析与后续规划](docs/02-工程分析与后续规划.md) | 当前工作流、复刻覆盖矩阵与缺口、审查修复与验证记录、实施进展、后续路线 |
+| [03 两款软件功能文档](docs/03-两款软件功能文档.md) | txtFormat V2.10 与 EasyPub v1.50 的事实性功能规格与实物取证 |
 
 ## 技术要点
 
