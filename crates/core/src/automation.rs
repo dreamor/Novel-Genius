@@ -173,3 +173,26 @@ impl Plan {
         out
     }
 }
+
+/// 一键自动整理的安全默认方案：基础整理 + 省略号/破折号/直引号规范化。
+/// **不含**广告删除、屏蔽码还原、导入规则、重编号、删章——那些需显式授权。
+pub fn auto_plan() -> Plan {
+    Plan {
+        trim_trailing: true,
+        compact_han: true,
+        decode_han: true,
+        normalize_ellipsis: true,
+        normalize_dash: true,
+        normalize_quotes: true,
+        ..Plan::default()
+    }
+}
+
+/// 一键自动整理：应用 [`auto_plan`] + 按章号稳定重排（修复倒序）。
+/// 返回 `(排版改变章数, 重排移动章数)`。内容保真、不删章、不改章号、不动原文件；
+/// 调用方把结果作为**一次可撤销事务**提交，无需逐步预览确认。
+pub fn auto_organize(book: &mut OwnedBook) -> Result<(usize, usize)> {
+    let formatted = auto_plan().apply(book)?;
+    let moved = heading::reorder(book)?;
+    Ok((formatted, moved))
+}

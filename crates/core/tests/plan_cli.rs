@@ -334,3 +334,44 @@ fn chapter_organize_reorder_renumber_dedup_and_export_list() {
         .unwrap();
     assert!(!result.status.success());
 }
+
+#[test]
+fn auto_organizes_formatting_and_reorder_in_one_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    // 倒序 + 行尾空白 + 直引号。
+    fs::write(&src, "第2章 乙\n他说:\"好\"  \n第1章 甲\n甲内容\n").unwrap();
+    let dir = tmp.path().join("自动");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--auto"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert!(report.contains("按章号重排：移动 2 章"), "{report}");
+    let after = report.split_once("归一化后").unwrap().1;
+    assert!(!after.contains("倒序"), "{after}");
+    // 重排后第1章在前，直引号已转弯引号、行尾空白已除。
+    let epub = fs::read(dir.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+    let mut c0 = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("OEBPS/chapter0.html").unwrap(), &mut c0)
+        .unwrap();
+    assert!(c0.contains("第1章 甲"), "{c0}");
+    let mut c1 = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("OEBPS/chapter1.html").unwrap(), &mut c1)
+        .unwrap();
+    assert!(c1.contains("“好”"), "{c1}");
+    assert!(!c1.contains("\"好\""), "{c1}");
+    // --auto 与 --plan 互斥。
+    let plan = tmp.path().join("p.json");
+    fs::write(&plan, "{}").unwrap();
+    let result = command(&src)
+        .arg(tmp.path().join("不应创建"))
+        .args(["--auto", "--plan"])
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}

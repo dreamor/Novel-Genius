@@ -1,7 +1,7 @@
 //! 只读源 TXT；在新的输出目录生成 EPUB2/EPUB3，按需调用本机 Calibre。
 //! 单本与批处理共用规则库、整理方案与导出选项；默认不自动清洗，显式开关才执行。
 use novel_genius_core::{
-    automation::Plan,
+    automation::{self, Plan},
     batch::{self, BatchJob},
     chapter,
     convert::Variant,
@@ -42,6 +42,8 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
   --rules JSON文件         导入原生规则库 JSON，按文件内启用标记执行
   --audit                  快速审核（18 项只读审计，报告命中与样例，不改正文）
+  --auto                   一键自动整理：安全排版+规范化+按章号重排，一次完成无需逐步确认
+                           （与 --plan 互斥；不含广告删除/屏蔽码/导入规则/重编号）
   --reorder                按章号稳定重排卷内章序（修复倒序，正文不变）
   --renumber 起始值        重编号（保留副标题）；--reset-volume 每卷重置，缺省全书连续
   --delete-duplicates      删除完全重复章（标题+正文逐字相同，每组保留首个）
@@ -78,6 +80,7 @@ struct Options {
     reset_volume: bool,
     delete_duplicates: bool,
     chapter_list: Option<PathBuf>,
+    auto: bool,
 }
 
 fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -110,6 +113,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         reset_volume: false,
         delete_duplicates: false,
         chapter_list: None,
+        auto: false,
     };
     let mut check_only = false;
     let mut positional: Vec<PathBuf> = Vec::new();
@@ -141,6 +145,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
         if key == "--delete-duplicates" {
             options.delete_duplicates = true;
+            continue;
+        }
+        if key == "--auto" {
+            options.auto = true;
             continue;
         }
         let value = args
@@ -257,6 +265,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--renumber", options.renumber.is_some()),
             ("--delete-duplicates", options.delete_duplicates),
             ("--export-chapter-list", options.chapter_list.is_some()),
+            ("--auto", options.auto),
         ] {
             if set {
                 return Err(Error::Book(format!("{flag} 仅单本可用，批处理请去掉")));
@@ -321,7 +330,14 @@ fn build_library(opts: &Options) -> Result<RuleLibrary> {
 }
 
 fn load_plan(opts: &Options) -> Result<Plan> {
-    let mut plan = if let Some(path) = opts.plan.as_ref() {
+    if opts.auto && opts.plan.is_some() {
+        return Err(Error::Book(
+            "--auto 与 --plan 互斥（--auto 自带安全方案）".into(),
+        ));
+    }
+    let mut plan = if opts.auto {
+        automation::auto_plan()
+    } else if let Some(path) = opts.plan.as_ref() {
         let json = fs::read(path).map_err(|e| Error::Book(format!("读取 --plan 失败：{e}")))?;
         serde_json::from_slice::<Plan>(&json).map_err(|e| {
             Error::Book(format!(
@@ -553,7 +569,7 @@ fn run(opts: Options) -> Result<()> {
             println!("删除完全重复章 {dup_count} 章（每组保留首个）");
         }
     }
-    if opts.reorder {
+    if opts.reorder || opts.auto {
         let moved = heading::reorder(&mut book)?;
         touched |= moved > 0;
         println!("按章号重排：移动 {moved} 章");
@@ -575,7 +591,12 @@ fn run(opts: Options) -> Result<()> {
             .map_err(|e| Error::Book(format!("导出章节清单失败：{e}")))?;
         println!("章节清单：{}", path.display());
     }
-    if opts.plan.is_some() || opts.convert.is_some() || touched || opts.directory.is_none() {
+    if opts.plan.is_some()
+        || opts.auto
+        || opts.convert.is_some()
+        || touched
+        || opts.directory.is_none()
+    {
         let after = if changed == 0 && !touched {
             before
         } else {

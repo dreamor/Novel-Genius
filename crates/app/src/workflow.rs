@@ -607,6 +607,44 @@ impl AppView {
     pub(super) fn auto_preview(&mut self, cx: &mut Context<Self>) {
         self.rules_with(Some(self.plan.clone()), cx);
     }
+    /// 一键自动整理：安全流水线（基础排版+规范化+按章号重排）一次提交，可整体撤销，
+    /// 不逐步预览、不改原文件。不含广告删除/屏蔽码/导入规则/重编号（需显式授权）。
+    pub(super) fn auto_organize(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let book = l.doc.book().clone();
+        let revision = l.doc.revision();
+        self.work(
+            "自动整理中…",
+            cx,
+            move || {
+                let mut next = book;
+                let (formatted, moved) = core::automation::auto_organize(&mut next)?;
+                Ok((next, formatted, moved))
+            },
+            move |v, (next, formatted, moved), cx| {
+                let Some(l) = &mut v.loaded else {
+                    return;
+                };
+                if l.doc.revision() != revision {
+                    v.report("文档已变化，已取消自动整理", cx);
+                    return;
+                }
+                match l.doc.commit(revision, next) {
+                    Ok(true) => v.committed(
+                        &format!("自动整理：排版 {formatted} 章 + 重排 {moved} 章，可撤销"),
+                        cx,
+                    ),
+                    Ok(false) => v.report("自动整理：无需改动", cx),
+                    Err(e) => v.report(e.to_string(), cx),
+                }
+            },
+        );
+    }
     pub(super) fn rule_preview(&mut self, cx: &mut Context<Self>) {
         self.rules_with(None, cx);
     }

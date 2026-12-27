@@ -86,6 +86,12 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format e
 
 `--reorder` 按章号稳定重排卷内章序（正文不变，重号留待人工判断）；`--renumber <起始>` 连续重编号（保留副标题，`--reset-volume` 每卷重置）；`--delete-duplicates` 删除标题+正文逐字相同的重复章（每组保留首个）；`--export-chapter-list` 导出顺序/标题/字数/`???` 告警清单。标题数字规范化（中文/半角/全角）经 `--plan` 的 `numbers` 字段。
 
+**最省事：`--auto` 一键自动整理**——安全排版（去行尾空白/压缩汉字空格/解码实体/规范省略号·破折号·直引号）+ 按章号重排修倒序，一次完成、无需逐步确认，与 `--plan` 互斥。不含广告删除/屏蔽码/导入规则/重编号（那些需显式授权）。桌面顶栏同名按钮「一键自动整理」效果一致，结果可整体撤销、不改原文件。
+
+```sh
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub --auto
+```
+
 ### 测试
 
 ```sh

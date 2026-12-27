@@ -667,6 +667,12 @@ impl Render for AppView {
                         idle && self.loaded.is_some(),
                         Self::auto_preview,
                     ))
+                    .child(action(
+                        cx,
+                        "一键自动整理",
+                        idle && self.loaded.is_some(),
+                        Self::auto_organize,
+                    ))
                     .child(
                         div()
                             .flex_1()
