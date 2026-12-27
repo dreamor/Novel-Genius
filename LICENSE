@@ -1,4 +1,8 @@
-Copyright 2022 - 2025 Zed Industries, Inc.
+Copyright 2026 Novel-Genius contributors
+
+Novel-Genius 自有代码以 Apache License 2.0 授权。`gpui-probe/vendor/` 内的 GPUI
+补丁副本保留其上游 Zed Industries 的 Apache-2.0 版权与许可（见各目录 LICENSE-APACHE
+及 THIRD_PARTY_NOTICES.md），不属于本项目的自有代码版权范围。
 
 
    Licensed under the Apache License, Version 2.0 (the "License");

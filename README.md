@@ -2,11 +2,11 @@
 
 > 面向中文小说的**原生桌面编辑器**，把 txtFormat 的校对清洗与 EasyPub 的分章、排版、成书整合成一条流水线：**打开 → 校对 → 分章 → 导出 EPUB / MOBI / AZW3**。
 
-**Rust + [GPUI](https://gpui.rs)** 原生渲染（Windows：DirectX 11 / DirectWrite；macOS：Metal / CoreText），不走 WebView 套壳。目标平台 **Windows + macOS**，**MOBI/AZW3 为核心交付**（国内 Kindle 停服后只能 USB 拷书），简繁转换延后。
+**Rust + [GPUI](https://gpui.rs)** 原生渲染（Windows：DirectX 11 / DirectWrite；macOS：Metal / CoreText），不走 WebView 套壳。目标平台 **Windows + macOS**，**MOBI/AZW3 为核心交付**（国内 Kindle 停服后只能 USB 拷书）。已含 EPUB2/EPUB3、多级目录、文字/图片封面、字体子集化嵌入、简繁字级转换、错字/敏感词替换对、拼音审阅、附加表达式分章。
 
 ## 当前进度
 
-> **开发版，尚未通过替代验收。** 产品重点是自动校对、正文排版、章节自动整理与排版、电子书制作。已知跨章编辑和导入规则可能误删正文，在修复并验证前请仅用副本试验，勿直接套用整套旧规则。见 [审查与实施方案](docs/13-自动化校对与章节整理实施方案.md)。
+> **开发版，尚未通过替代验收。** 产品重点是自动校对、正文排版、章节自动整理与排版、电子书制作。数据安全已重做：统一文档事务 + 增量撤销、全文编辑不重切全书、导入规则与字面清单**默认禁用**、所有改动**先预览后确认**。仍建议先在副本上试用、逐条核对预览后再启用旧规则；与老工具的逐行为差分尚未验收。见 [审查与实施方案](docs/13-自动化校对与章节整理实施方案.md)。
 
 | 里程碑 | 状态 |
 | --- | --- |
@@ -26,7 +26,7 @@
 
 需要 **Rust 1.88+** 与本机 C 工具链（macOS 需 Xcode CLT，Windows 需 MSVC Build Tools）。
 
-### 桌面应用（M2 原型）
+### 桌面应用
 
 ```sh
 cargo run -p novel-genius-app                       # 启动后点「打开」选 .txt
@@ -66,14 +66,18 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ## 仓库结构
 
 ```text
-crates/core/      纯 Rust 核心：编码、正则/字面校对、格式整理、差异撤销、分章、EPUB2、Kindle、成书
-crates/app/       GPUI 桌面应用（M2 原型）
+crates/core/      纯 Rust 核心：编码、正则/字面校对、规则库、格式整理方案、统一文档事务/撤销、
+                  分章/章节管理、EPUB2/EPUB3、多级目录、封面/样式、字体子集化、简繁、错字词对/拼音审阅、
+                  Kindle 桥接、成书、项目存档、批处理；CLI ng-book
+crates/app/       GPUI 桌面应用（七面板完整工作流）
 gpui-probe/       GPUI + 中文 IME + 大文本性能探针（独立工程，含 vendored gpui 补丁）
 docs/             调研、规格、审查、回归与里程碑文档（见下）
 patches/          Arke 对 gpui-pre 的 Apache-2.0 补丁序列归档
 ```
 
 ## 文档索引
+
+分类导航（当前状态 / 设计规格 / 历史记录）见 [docs/README](docs/README.md)。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -95,7 +99,7 @@ patches/          Arke 对 gpui-pre 的 Apache-2.0 补丁序列归档
 
 - **大文本**：Rope 和 52 ms 搜索数据来自探针，不是桌面编辑器的性能承诺。
 - **校对**：PCRE2（可选 JIT）正则 + Aho-Corasick 字面词典；差异预览 + 增量撤销，先预览后应用，不破坏原文。
-- **成书**：统一书籍模型 → EPUB2（NCX + HTML 目录 + 文字封面）→ 经本机 Calibre 转 MOBI/AZW3，独立容器结构校验，不凭扩展名判断格式。
+- **成书**：统一书籍模型 → EPUB2/EPUB3（NCX/nav 多级目录、文字/图片封面、参数化样式、可选字体子集化嵌入）→ 经本机 Calibre 转 MOBI/AZW3，独立容器结构校验，不凭扩展名判断格式。
 - **中文输入**：沿用探针验证过的 GPUI IME 路径（Windows 用 Arke 的 Apache-2.0 补丁副本）。
 
 ## 许可证与第三方

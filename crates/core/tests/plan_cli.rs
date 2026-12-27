@@ -127,3 +127,37 @@ fn missing_malformed_or_invalid_plan_never_creates_output() {
         check_report(&result);
     }
 }
+
+#[test]
+fn review_pairs_apply_before_convert_so_simplified_pairs_still_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let pairs = tmp.path().join("词对.txt");
+    let dir = tmp.path().join("输出");
+    // 简体错字词对；若先转繁则“迫不急待/再接再励”在繁体正文上失配。
+    fs::write(&src, "第1章 起\n他迫不急待地再接再励。\n").unwrap();
+    fs::write(&pairs, "迫不急待\t迫不及待\n再接再励\t再接再厉\n").unwrap();
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--review"])
+        .arg(&pairs)
+        .args(["--convert", "s2t"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let report = check_report(&result);
+    // 两对都在转繁前的简体正文上命中。
+    assert!(report.contains("正文替换 2 处"), "{report}");
+    // 导出正文已转繁，且错字已修正（厲 为 厉 的繁体）。
+    let epub = fs::read(dir.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+    let mut chapter = String::new();
+    std::io::Read::read_to_string(
+        &mut zip.by_name("OEBPS/chapter0.html").unwrap(),
+        &mut chapter,
+    )
+    .unwrap();
+    assert!(chapter.contains("迫不及待"), "{chapter}");
+    assert!(chapter.contains("再接再厲"), "{chapter}");
+    assert!(!chapter.contains("迫不急待") && !chapter.contains("再接再励"));
+}

@@ -3,17 +3,25 @@
 //! Novel-Genius 的纯 Rust 业务核心，**零 UI 依赖**，跨平台（Windows + macOS），
 //! 可独立单测与 CLI 调用。是 txtFormat V2.10 与 EasyPub v1.50 的现代化整合平替内核。
 //!
-//! 模块路线图（见 `docs/03-架构设计与开发规划.md` §3、`docs/05-老工具兼容规格.md` §4）：
-//! - [`text`]：编码探测、严格编解码和换行处理。Rope 编辑缓冲待接入。
+//! 模块一览（见 `docs/03-架构设计与开发规划.md`、`docs/05-老工具兼容规格.md`）：
+//! - [`text`]：编码探测、严格编解码和换行处理。
 //! - [`rules`]：PCRE2（可选 JIT）、字面删除、并行及顺序执行。
-//! - [`legacy_import`]：txtFormat custreg/remove 导入。其余格式待验证。
-//! - [`preset`]：按帮助文档整理的原生预设及候选名表，并非老工具全部预设。
+//! - [`rulelib`]：规则库（内置预设 + 导入 custreg/remove），导入默认禁用。
+//! - [`legacy_import`]：txtFormat custreg/remove/审阅词典导入。
+//! - [`preset`]：按帮助文档整理的原生格式预设及候选名表。
+//! - [`automation`]：可序列化整理方案 [`automation::Plan`]，单本/批处理/CLI 共用。
 //! - [`diff`]：字节区间编辑、事务撤销/重做、行级 diff。
-//! - [`chapter`]：按标题行分章和无损书籍模型；卷章树待接入。
-//! - [`epub`]：EPUB2、NCX、目录和文字封面；EPUB3 待实现。
+//! - [`document`]：唯一权威书籍状态，版本化增量撤销，全文编辑映射到章/体。
+//! - [`heading`]：统一标题解析/规范化/重编号/诊断（含拼音审阅）。
+//! - [`chapter`]：按标题行分章、无损书籍模型、附加表达式分章。
+//! - [`model`]：可编辑书籍模型（合并/拆分/排序/改名/重编号/多级目录）。
+//! - [`epub`] / [`epub_style`]：EPUB2/EPUB3、NCX/nav 多级目录、文字/图片封面、样式、字体嵌入。
+//! - [`font`]：按用字子集化 TTF/TTC/OTF（allsorts）。
+//! - [`convert`]：简繁字级转换。
+//! - [`review`]：错字/敏感词替换对解析、拼音建议。
 //! - [`kindle`]：Calibre 桥接及独立的 Kindle 容器结构检查。
 //! - [`publication`]：本地保守元数据建议与无 UI 成书导出（桌面与 CLI 共享）。
-//! - `project` / `batch`：工程序列化、批处理调度。（M2/M3，待建）
+//! - [`project`] / [`batch`]：工程序列化/自动恢复、批处理调度。
 //!
 //! ## 关键兼容约定
 //! - 内部文本以 **LF** 为规范换行；txtFormat 规则在共享 CRLF 视图中执行，

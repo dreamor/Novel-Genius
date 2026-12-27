@@ -249,7 +249,8 @@ fn run(opts: Options) -> Result<()> {
     if let Some(variant) = opts.convert {
         plan.convert = Some(variant);
     }
-    let changed = plan.apply(&mut book)?;
+    // 错字词对先于排版与简繁执行：词对按源文（通常简体）书写，
+    // 若先转繁会使简体词对失配。故顺序为 词对替换 → 排版方案（含简繁末步）。
     if let Some(path) = opts.review.as_ref() {
         let raw = fs::read(path).map_err(|e| Error::Book(format!("读取 --review 失败：{e}")))?;
         let content = novel_genius_core::text::decode_strict(&raw)?.0;
@@ -266,6 +267,7 @@ fn run(opts: Options) -> Result<()> {
         }
         println!("审阅词对 {} 条，正文替换 {replaced} 处", pairs.len());
     }
+    let changed = plan.apply(&mut book)?;
     if opts.plan.is_some() || opts.convert.is_some() || opts.directory.is_none() {
         let after = if changed == 0 { before } else { summary(&book) };
         println!("归一化后：{after}；变更 {changed} 章");
