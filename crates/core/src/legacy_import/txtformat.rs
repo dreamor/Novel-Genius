@@ -55,6 +55,18 @@ pub fn parse_review_list(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// custerr.txt（自定义错字更正表）：实物样例未取得，按「错→正」词对解释，
+/// 与 [`crate::review::parse_pairs`] 同语义（制表符/等号/空格/两行一组）。
+/// **推断格式**，待 Windows 差分确认；调用方须预览确认后才可替换。
+pub fn parse_custerr(content: &str) -> Vec<(String, String)> {
+    crate::review::parse_pairs(content)
+}
+
+/// replace.txt（替换对）：同 [`parse_custerr`]，推断格式，预览确认后替换。
+pub fn parse_replace(content: &str) -> Vec<(String, String)> {
+    crate::review::parse_pairs(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

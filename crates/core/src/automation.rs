@@ -26,6 +26,8 @@ pub struct Plan {
     pub blank_lines: Option<usize>,
     pub normalize_ellipsis: bool,
     pub normalize_dash: bool,
+    /// 同一行内成对的直引号转弯曲引号（“”‘’）；落单、URL 内、英文单词内部不动，幂等。
+    pub normalize_quotes: bool,
     /// 相邻正文段之间，0–16 行；不跨手工切点。
     pub paragraph_blank_lines: Option<usize>,
     /// 简繁转换（M6 可选末步）。None 不转换；字级映射，一简多繁需人工复核。
@@ -55,6 +57,7 @@ impl Plan {
             join_after: self.join_after,
             normalize_ellipsis: self.normalize_ellipsis,
             normalize_dash: self.normalize_dash,
+            normalize_quotes: self.normalize_quotes,
         }
     }
 

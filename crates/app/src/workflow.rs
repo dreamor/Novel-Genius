@@ -388,6 +388,25 @@ impl AppView {
             cx,
         );
     }
+    /// 删除完全重复章（标题+正文逐字相同）：每组保留首个，其余删除，预览确认。
+    pub(super) fn remove_duplicate_chapters(&mut self, cx: &mut Context<Self>) {
+        self.chapter_op(
+            |b| {
+                let groups = heading::duplicate_exact(b);
+                let mut remove: Vec<usize> =
+                    groups.iter().flat_map(|g| g[1..].iter().copied()).collect();
+                if remove.is_empty() {
+                    return Err(core::Error::Book("没有完全重复的章节".into()));
+                }
+                remove.sort_unstable();
+                for i in remove.into_iter().rev() {
+                    b.chapters.remove(i);
+                }
+                Ok(())
+            },
+            cx,
+        );
+    }
     pub(super) fn resplit_pattern(&mut self, cx: &mut Context<Self>) {
         let p = self.chapter_pattern.read(cx).value().trim().to_owned();
         let a = self.chapter_additional.read(cx).value().trim().to_owned();
@@ -429,6 +448,26 @@ impl AppView {
                 Ok((b, format!("词对替换 {n} 处（仅正文）"), vec![]))
             },
             cx,
+        );
+    }
+    /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与样例，不改正文。
+    pub(super) fn run_audit(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let book = l.doc.book().clone();
+        self.work(
+            "快速审核中…",
+            cx,
+            move || Ok(core::review::quick_audit(&book.to_text())),
+            |v, findings, cx| {
+                v.audit_findings = findings
+                    .into_iter()
+                    .map(|f| (f.label.to_owned(), f.count, f.samples))
+                    .collect();
+                let hits: usize = v.audit_findings.iter().map(|(_, n, _)| n).sum();
+                v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
+            },
         );
     }
     pub(super) fn resplit_length(&mut self, cx: &mut Context<Self>) {

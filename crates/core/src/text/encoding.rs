@@ -1,7 +1,8 @@
 //! 编码探测、解码与回写。探测优先级：BOM → 交错 NUL 的 UTF-16 → 合法 UTF-8 → GB18030。
 //! 无 BOM 的纯中文 UTF-16 可能没有字节序线索，此时请用 [`decode_with_encoding`] 指定编码。
+//! BIG5 不参与自动探测，只能通过 [`decode_with_encoding`] 手动指定（见 [`Encoding::Big5`]）。
 
-use encoding_rs::{GB18030, UTF_16BE, UTF_16LE, UTF_8};
+use encoding_rs::{BIG5, GB18030, UTF_16BE, UTF_16LE, UTF_8};
 
 /// 探测到的源编码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +12,10 @@ pub enum Encoding {
     Utf16Le,
     Utf16Be,
     Gb18030,
+    /// BIG5（繁体中文旧编码）。**不参与自动嗅探**：BIG5 与 GB18030 的双字节
+    /// 空间大量重叠，自动猜测会把简体 GB18030 文件误判为 BIG5（反之亦然），
+    /// 因此 [`sniff`] 永远不会返回此值，只能用 [`decode_with_encoding`] 手动指定。
+    Big5,
 }
 
 impl Encoding {
@@ -21,6 +26,7 @@ impl Encoding {
             Encoding::Utf16Le => UTF_16LE,
             Encoding::Utf16Be => UTF_16BE,
             Encoding::Gb18030 => GB18030,
+            Encoding::Big5 => BIG5,
         }
     }
 
@@ -40,7 +46,7 @@ impl Encoding {
             Encoding::Utf8 | Encoding::Utf8Bom => b"\xEF\xBB\xBF",
             Encoding::Utf16Le => b"\xFF\xFE",
             Encoding::Utf16Be => b"\xFE\xFF",
-            Encoding::Gb18030 => b"",
+            Encoding::Gb18030 | Encoding::Big5 => b"",
         }
     }
 }
@@ -70,7 +76,8 @@ impl EncodingMeta {
         match self.encoding {
             Encoding::Utf16Le | Encoding::Utf16Be => DetectionBasis::InterleavedNul,
             Encoding::Utf8 | Encoding::Utf8Bom => DetectionBasis::ValidUtf8,
-            Encoding::Gb18030 => DetectionBasis::LegacyFallback,
+            // Big5 不会被自动探测；手选时同样按旧编码回退解释。
+            Encoding::Gb18030 | Encoding::Big5 => DetectionBasis::LegacyFallback,
         }
     }
 
@@ -204,16 +211,19 @@ fn decode_payload_strict(
 
 /// 文本能否由目标编码表示。Rust `str` 总能表示为 UTF-8 或 UTF-16。
 pub fn can_encode(text: &str, encoding: Encoding) -> bool {
-    encoding != Encoding::Gb18030 || encode_gb18030(text).is_ok()
+    match encoding {
+        Encoding::Gb18030 | Encoding::Big5 => encode_legacy(encoding, text).is_ok(),
+        _ => true,
+    }
 }
 
-fn encode_gb18030(text: &str) -> crate::Result<std::borrow::Cow<'_, [u8]>> {
-    let (bytes, _, had_errors) = GB18030.encode(text);
+fn encode_legacy(encoding: Encoding, text: &str) -> crate::Result<std::borrow::Cow<'_, [u8]>> {
+    let (bytes, _, had_errors) = encoding.rs().encode(text);
     // encoding_rs 会把不可表示字符替换为 HTML 数字引用，不能将其写入原文。
     if had_errors {
-        return Err(crate::Error::Encoding(
-            "文本含 GB18030 无法表示的字符".into(),
-        ));
+        return Err(crate::Error::Encoding(format!(
+            "文本含 {encoding:?} 无法表示的字符"
+        )));
     }
     Ok(bytes)
 }
@@ -222,16 +232,23 @@ fn encode_gb18030(text: &str) -> crate::Result<std::borrow::Cow<'_, [u8]>> {
 pub fn encode(text: &str, meta: EncodingMeta) -> crate::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if meta.has_bom {
-        if meta.encoding == Encoding::Gb18030 {
-            return Err(crate::Error::Encoding("GB18030 不支持 BOM".into()));
+        match meta.encoding {
+            Encoding::Gb18030 => {
+                return Err(crate::Error::Encoding("GB18030 不支持 BOM".into()));
+            }
+            Encoding::Big5 => {
+                return Err(crate::Error::Encoding("BIG5 不支持 BOM".into()));
+            }
+            _ => bytes.extend_from_slice(meta.encoding.bom()),
         }
-        bytes.extend_from_slice(meta.encoding.bom());
     }
     match meta.encoding {
         Encoding::Utf8 | Encoding::Utf8Bom => bytes.extend_from_slice(text.as_bytes()),
         Encoding::Utf16Le => bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes)),
         Encoding::Utf16Be => bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes)),
-        Encoding::Gb18030 => return Ok(encode_gb18030(text)?.into_owned()),
+        Encoding::Gb18030 | Encoding::Big5 => {
+            return Ok(encode_legacy(meta.encoding, text)?.into_owned());
+        }
     }
     Ok(bytes)
 }

@@ -56,6 +56,18 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format e
 
 `--convert s2t|t2s` 字级简繁转换（一简多繁需复核）；`--additional` 附加分章正则与主规则取并集；`--embed-font` 按全书用字子集化 TTF/TTC/OTF 后嵌入；`--review` 应用错→正替换对（仅正文）；`--check-only` 仅报告统计与拼音审阅建议。
 
+```sh
+# 规则库校对（custreg/remove 显式传入即授权）+ 快速审核
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub \
+  --custreg custreg.txt --remove remove.txt --audit
+
+# 批处理：多文件套规则库+方案，逐文件输出子目录，不覆盖
+cargo run --locked --release --bin ng-book -- a.txt b.txt c.txt --batch target/batch \
+  --format epub --custreg custreg.txt --remove remove.txt --plan 方案.json
+```
+
+`--custreg`/`--remove` 导入 txtFormat 规则合集/字面删除清单并执行；`--rules` 导入原生规则库 JSON（按文件内启用标记）；`--batch <目录> <多输入>` 批处理（`--check-only` 只统计）；`--audit` 快速审核 18 项只读报告；`--split-length <字数>` 按长度均分；`--encoding` 增 `big5`（仅手选，不参与自动嗅探）。执行顺序：规则库 → 错字词对 → 排版方案（含简繁末步）。
+
 ### 测试
 
 ```sh

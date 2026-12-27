@@ -215,7 +215,7 @@ impl AppView {
         let p = &self.plan;
         let mut flags = row();
         type Flag = fn(&mut Plan) -> &mut bool;
-        let switches: [(&str, bool, Flag); 7] = [
+        let switches: [(&str, bool, Flag); 8] = [
             ("去行尾空白", p.trim_trailing, |p| &mut p.trim_trailing),
             ("解码汉字实体", p.decode_han, |p| &mut p.decode_han),
             ("压缩汉字间空格", p.compact_han, |p| {
@@ -229,6 +229,9 @@ impl AppView {
             }),
             ("规范破折号", p.normalize_dash, |p| {
                 &mut p.normalize_dash
+            }),
+            ("直引号转弯引号", p.normalize_quotes, |p| {
+                &mut p.normalize_quotes
             }),
             ("去屏蔽码 · 高风险", p.restore_mask, |p| {
                 &mut p.restore_mask
@@ -356,6 +359,31 @@ impl AppView {
             ))
             .child(self.title_options(cx))
             .child(self.plan_actions(cx))
+            .child(self.audit_panel(cx))
+    }
+
+    fn audit_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        let has_book = self.loaded.is_some();
+        let mut col = column()
+            .child(heading("快速审核 · 18 项只读"))
+            .child(note(
+                "扫描防和谐间隔符/半角标点/硬回车/繁体/括号引号匹配/拼音/HTML 等，仅报告不改正文。",
+            ))
+            .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
+        if !self.audit_findings.is_empty() {
+            let hits: usize = self.audit_findings.iter().map(|(_, n, _)| n).sum();
+            col = col.child(note(format!("共 {hits} 处命中：")));
+            for (label, count, samples) in &self.audit_findings {
+                if *count == 0 {
+                    continue;
+                }
+                col = col.child(note(format!("{label} · {count}")).text_color(rgb(0x975412)));
+                for s in samples.iter().take(2) {
+                    col = col.child(note(format!("  {s}")));
+                }
+            }
+        }
+        col
     }
 
     fn title_options(&self, cx: &Context<Self>) -> gpui::Div {
@@ -479,7 +507,7 @@ impl AppView {
             )))
             .child(heading("错字/敏感词替换对"))
             .child(note(
-                "格式：错→正（制表符/等号/空格/两行一组）。替换仅作用于正文，需预览确认。",
+                "格式：错→正（制表符/等号/空格/两行一组），兼容 txtFormat custerr.txt / replace.txt（推断格式）。替换仅作用于正文，需预览确认。",
             ))
             .child(
                 row()
@@ -571,9 +599,18 @@ impl AppView {
         column()
             .child(heading("章节整理"))
             .child(note(
-                "按章号稳定重排卷内章序（正文不变）；导出带 ??? 告警的章节清单。",
+                "按章号稳定重排卷内章序（正文不变）；删除完全重复章（每组保留首个）；导出带 ??? 告警的章节清单。",
             ))
-            .child(row().child(button(cx, "按章号重排", ready, Self::reorder_chapters)))
+            .child(
+                row()
+                    .child(button(cx, "按章号重排", ready, Self::reorder_chapters))
+                    .child(button(
+                        cx,
+                        "删除重复章",
+                        ready,
+                        Self::remove_duplicate_chapters,
+                    )),
+            )
             .child(row().child(button(
                 cx,
                 "导出章节标题列表",
@@ -797,6 +834,7 @@ impl AppView {
                     ("UTF-16BE BOM", 4),
                     ("UTF-16LE 无 BOM", 5),
                     ("UTF-16BE 无 BOM", 6),
+                    ("BIG5", 7),
                 ],
                 |v, n| v.txt_encoding = n,
             ))
