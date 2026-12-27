@@ -33,7 +33,17 @@ cargo run -p novel-genius-app                       # 启动后点「打开」�
 cargo run -p novel-genius-app -- "路径/小说.txt"      # 或命令行传入
 ```
 
-窗口左侧章节列表、中间正文浏览/多行编辑、右侧标签页（校对/规则库/章节管理/书籍封面样式/导出/项目/批处理）。完整工作流：打开→校对→分章→编辑→封面样式→导出 EPUB2/3+MOBI/AZW3→项目存档→批处理。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
+窗口左侧章节列表（多级目录、`???` 告警、字数）、中间正文浏览/多行编辑、右侧标签页（校对/规则库/章节管理/书籍封面样式/导出/项目/批处理）。完整工作流：打开→校对→分章→编辑→封面样式→导出 EPUB2/3+MOBI/AZW3→项目存档→批处理。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
+
+**打包成 macOS 应用（可双击）**：
+
+```sh
+bash scripts/bundle-macos.sh          # 构建 release 并组装 target/NovelGenius.app（ad-hoc 签名）
+open target/NovelGenius.app           # 或 Finder 双击
+open target/NovelGenius.app --args "/路径/小说.txt"   # 直接打开某本小说
+```
+
+产物 `target/NovelGenius.app` 为本机 arm64 应用；ad-hoc 签名仅供本机运行，对外分发仍需 Developer ID 签名与公证（见后续规划 M5）。
 
 ### 命令行成书
 
