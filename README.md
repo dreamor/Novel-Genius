@@ -55,7 +55,7 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out --title �
 cargo run --locked --release --bin ng-book -- "小说.txt" target/out --title 书名 --author 作者
 ```
 
-`--format` 可选 `epub / mobi / mobi7 / azw3 / all`；输出到新目录，不覆盖原书，不做自动广告删除。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
+`--format` 可选 `epub / mobi / mobi7 / azw3 / all`；输出到新目录，不覆盖原书，不做自动广告删除。**EPUB 无需外部工具；MOBI/AZW3 需本机 Calibre**（`brew install --cask calibre`，自动探测 `/Applications/calibre.app/Contents/MacOS/ebook-convert`，或 `--converter` 指定；未装时优雅失败并保留 EPUB）。详见 [工程分析与后续规划](docs/02-工程分析与后续规划.md)。
 
 ```sh
 # EPUB3 + 简→繁 + 附加分章 + 按用字子集化嵌入字体（无需 Calibre）
