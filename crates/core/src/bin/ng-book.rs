@@ -42,6 +42,10 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
   --rules JSON文件         导入原生规则库 JSON，按文件内启用标记执行
   --audit                  快速审核（18 项只读审计，报告命中与样例，不改正文）
+  --reorder                按章号稳定重排卷内章序（修复倒序，正文不变）
+  --renumber 起始值        重编号（保留副标题）；--reset-volume 每卷重置，缺省全书连续
+  --delete-duplicates      删除完全重复章（标题+正文逐字相同，每组保留首个）
+  --export-chapter-list 文件  导出章节清单（顺序/标题/字数/??? 告警）
 批处理逐文件输出到 <输出目录>/<主名>/，不覆盖旧结果；--title/--author/--heading/
 --additional/--split-length/--review/--encoding 仅单本可用。
 成书时保留 book.epub，不覆盖旧目录。";
@@ -69,6 +73,11 @@ struct Options {
     rules_json: Option<PathBuf>,
     audit: bool,
     check_only: bool,
+    reorder: bool,
+    renumber: Option<u64>,
+    reset_volume: bool,
+    delete_duplicates: bool,
+    chapter_list: Option<PathBuf>,
 }
 
 fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -96,6 +105,11 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         rules_json: None,
         audit: false,
         check_only: false,
+        reorder: false,
+        renumber: None,
+        reset_volume: false,
+        delete_duplicates: false,
+        chapter_list: None,
     };
     let mut check_only = false;
     let mut positional: Vec<PathBuf> = Vec::new();
@@ -115,6 +129,18 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
         if key == "--audit" {
             options.audit = true;
+            continue;
+        }
+        if key == "--reorder" {
+            options.reorder = true;
+            continue;
+        }
+        if key == "--reset-volume" {
+            options.reset_volume = true;
+            continue;
+        }
+        if key == "--delete-duplicates" {
+            options.delete_duplicates = true;
             continue;
         }
         let value = args
@@ -152,6 +178,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             options.rules_json = Some(value.into());
             continue;
         }
+        if key == "--export-chapter-list" {
+            options.chapter_list = Some(value.into());
+            continue;
+        }
         let value = value
             .into_string()
             .map_err(|_| Error::Book("参数值必须是有效 Unicode 文本".into()))?;
@@ -169,6 +199,13 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
                 if options.split_length == Some(0) {
                     return Err(Error::Book("--split-length 须大于 0".into()));
                 }
+            }
+            Some("--renumber") => {
+                options.renumber = Some(
+                    value
+                        .parse()
+                        .map_err(|_| Error::Book("--renumber 须为非负整数".into()))?,
+                );
             }
             Some("--convert") => {
                 options.convert = match value.as_str() {
@@ -216,6 +253,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--review", options.review.is_some()),
             ("--encoding", options.encoding.is_some()),
             ("--audit", options.audit),
+            ("--reorder", options.reorder),
+            ("--renumber", options.renumber.is_some()),
+            ("--delete-duplicates", options.delete_duplicates),
+            ("--export-chapter-list", options.chapter_list.is_some()),
         ] {
             if set {
                 return Err(Error::Book(format!("{flag} 仅单本可用，批处理请去掉")));
@@ -498,6 +539,42 @@ fn run(opts: Options) -> Result<()> {
         println!("审阅词对 {} 条，正文替换 {replaced} 处", pairs.len());
     }
     let changed = plan.apply(&mut book)?;
+    // 自动章节整理（显式开关授权）：去重 → 按章号重排 → 重编号。
+    if opts.delete_duplicates {
+        let groups = heading::duplicate_exact(&book);
+        let dup_count: usize = groups.iter().map(|g| g.len() - 1).sum();
+        let mut remove: Vec<usize> = groups.iter().flat_map(|g| g[1..].iter().copied()).collect();
+        if !remove.is_empty() {
+            remove.sort_unstable();
+            for i in remove.into_iter().rev() {
+                book.chapters.remove(i);
+            }
+            touched = true;
+            println!("删除完全重复章 {dup_count} 章（每组保留首个）");
+        }
+    }
+    if opts.reorder {
+        let moved = heading::reorder(&mut book)?;
+        touched |= moved > 0;
+        println!("按章号重排：移动 {moved} 章");
+    }
+    if let Some(start) = opts.renumber {
+        heading::renumber(&mut book, start, opts.reset_volume)?;
+        touched = true;
+        println!(
+            "重编号：从 {start} 起{}",
+            if opts.reset_volume {
+                "（每卷重置）"
+            } else {
+                "（全书连续）"
+            }
+        );
+    }
+    if let Some(path) = opts.chapter_list.as_ref() {
+        fs::write(path, heading::export_list(&book))
+            .map_err(|e| Error::Book(format!("导出章节清单失败：{e}")))?;
+        println!("章节清单：{}", path.display());
+    }
     if opts.plan.is_some() || opts.convert.is_some() || touched || opts.directory.is_none() {
         let after = if changed == 0 && !touched {
             before

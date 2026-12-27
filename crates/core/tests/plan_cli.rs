@@ -267,3 +267,70 @@ fn split_length_preserves_text_and_rejects_conflicts() {
         .unwrap();
     assert!(!result.status.success());
 }
+
+#[test]
+fn chapter_organize_reorder_renumber_dedup_and_export_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let list = tmp.path().join("清单.tsv");
+    // 倒序 + 重号 + 一组完全重复章。
+    fs::write(
+        &src,
+        "第3章 转\n丙\n第1章 起\n甲\n第2章 承\n乙\n第1章 起\n甲\n",
+    )
+    .unwrap();
+    let dir = tmp.path().join("整理");
+    let result = command(&src)
+        .arg(&dir)
+        .args([
+            "--format",
+            "epub",
+            "--delete-duplicates",
+            "--reorder",
+            "--renumber",
+            "1",
+            "--export-chapter-list",
+        ])
+        .arg(&list)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let report = check_report(&result);
+    assert!(report.contains("删除完全重复章 1 章"), "{report}");
+    assert!(report.contains("按章号重排"), "{report}");
+    assert!(report.contains("重编号：从 1 起"), "{report}");
+    // 去重后 3 章，重编号连续，倒序/重号消除。
+    assert!(report.contains("共 3 章"), "{report}");
+    let after = report.split_once("归一化后").unwrap().1;
+    assert!(
+        !after.contains("倒序") && !after.contains("重号"),
+        "{after}"
+    );
+    // 清单导出且含表头与 ??? 告警列。
+    let content = fs::read_to_string(&list).unwrap();
+    assert!(content.starts_with("顺序\t标题\t字数\t检查"), "{content}");
+    assert!(content.contains("第1章 起"), "{content}");
+    // EPUB 章节按重编号顺序。
+    let epub = fs::read(dir.join("book.epub")).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(epub)).unwrap();
+    let mut titles = Vec::new();
+    for i in 0..3 {
+        let mut s = String::new();
+        std::io::Read::read_to_string(
+            &mut zip.by_name(&format!("OEBPS/chapter{i}.html")).unwrap(),
+            &mut s,
+        )
+        .unwrap();
+        let t = s.split("<h2 id=\"title\">").nth(1).unwrap();
+        titles.push(t.split("</h2>").next().unwrap().to_owned());
+    }
+    assert_eq!(titles, ["第1章 起", "第2章 承", "第3章 转"]);
+    // 批处理拒绝章节整理开关。
+    let result = command(&src)
+        .args(["--batch"])
+        .arg(tmp.path().join("不应创建"))
+        .arg("--reorder")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}

@@ -78,6 +78,14 @@ cargo run --locked --release --bin ng-book -- a.txt b.txt c.txt --batch target/b
 
 `--custreg`/`--remove` 导入 txtFormat 规则合集/字面删除清单并执行；`--rules` 导入原生规则库 JSON（按文件内启用标记）；`--batch <目录> <多输入>` 批处理（`--check-only` 只统计）；`--audit` 快速审核 18 项只读报告；`--split-length <字数>` 按长度均分；`--encoding` 增 `big5`（仅手选，不参与自动嗅探）。执行顺序：规则库 → 错字词对 → 排版方案（含简繁末步）。
 
+```sh
+# 自动章节整理：去重 → 按章号重排（修倒序）→ 重编号 → 导出清单 → 成书
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub \
+  --delete-duplicates --reorder --renumber 1 --export-chapter-list 章节清单.tsv
+```
+
+`--reorder` 按章号稳定重排卷内章序（正文不变，重号留待人工判断）；`--renumber <起始>` 连续重编号（保留副标题，`--reset-volume` 每卷重置）；`--delete-duplicates` 删除标题+正文逐字相同的重复章（每组保留首个）；`--export-chapter-list` 导出顺序/标题/字数/`???` 告警清单。标题数字规范化（中文/半角/全角）经 `--plan` 的 `numbers` 字段。
+
 ### 测试
 
 ```sh
