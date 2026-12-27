@@ -23,6 +23,8 @@ fn full_workflow_self_made() {
     let mut rules = RuleLibrary::default();
     rules.add_remove("广告X\n");
     rules.add_custreg("替换\n(甲) (乙)\n$1$2\n").unwrap();
+    rules.rules[0].enabled = true;
+    rules.literals_enabled = true;
     let (pipe, errs) = rules.to_pipeline();
     assert!(errs.is_empty());
     let cleaned = pipe.run(NOVEL).unwrap().text;
