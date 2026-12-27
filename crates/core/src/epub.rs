@@ -28,6 +28,11 @@ const IMAGE_COVER_CSS: &str = ".cover { text-align: center; margin: 0; }
 .cover img { max-width: 100%; }
 ";
 
+/// 嵌入字体追加的样式：声明字体族并把正文/标题指向它（后写覆盖样式表默认族）。
+const FONT_CSS: &str = "@font-face { font-family: \"NovelGenius\"; src: url(font.ttf); }
+body, h1, h2, p { font-family: \"NovelGenius\", serif; }
+";
+
 /// EPUB 包版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EpubVersion {
@@ -59,6 +64,11 @@ pub struct ExportOptions {
     pub style: StyleOptions,
     /// 是否附带 NCX（EPUB2 恒需要；EPUB3 为老阅读器兼容可选，默认保留）。
     pub include_ncx: bool,
+    /// 可选嵌入字体：TTF/TTC/OTF 字节。`None` 时不嵌入，输出与旧版逐字节一致。
+    /// 经 [`crate::publication::export_with_options`] 导出时会按全书用字自动子集化
+    /// （见 [`crate::font::subset_ttf`]）再写入 `font.ttf`、追加 `@font-face`；
+    /// 直接调用 [`write_epub`] 则原样写入传入字节（调用方自行子集化）。
+    pub embed_font: Option<Vec<u8>>,
 }
 
 impl ExportOptions {
@@ -69,6 +79,7 @@ impl ExportOptions {
             cover: Cover::Text,
             style: StyleOptions::default(),
             include_ncx: true,
+            embed_font: None,
         }
     }
 
@@ -106,7 +117,13 @@ pub fn write_epub<W: Write + Seek>(
         Cover::Image { bytes, mime } => Some((cover_ext(mime, bytes)?, mime.as_str(), bytes)),
     };
     validate_style(&options.style)?;
-    let uid = identifier(book, author, &options.cover)?;
+    let font = options.embed_font.as_deref();
+    if let Some(bytes) = font {
+        if bytes.is_empty() {
+            return Err(Error::Book("嵌入字体字节为空".into()));
+        }
+    }
+    let uid = identifier(book, author, &options.cover, font)?;
     let v3 = options.version == EpubVersion::V3;
     let mut zip = ZipWriter::new(writer);
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -130,8 +147,14 @@ pub fn write_epub<W: Write + Seek>(
         if cover_image.is_some() {
             w.write_all(IMAGE_COVER_CSS.as_bytes())?;
         }
+        if font.is_some() {
+            w.write_all(FONT_CSS.as_bytes())?;
+        }
         Ok(())
     })?;
+    if let Some(bytes) = font {
+        entry(&mut zip, "OEBPS/font.ttf", |w| w.write_all(bytes))?;
+    }
     if let Some((ext, _, bytes)) = cover_image {
         entry(&mut zip, &format!("OEBPS/cover.{ext}"), |w| {
             w.write_all(bytes)
@@ -225,7 +248,12 @@ fn entry<W: Write + Seek>(
     Ok(())
 }
 
-fn identifier(book: &Book<'_>, author: Option<&str>, cover: &Cover) -> Result<String> {
+fn identifier(
+    book: &Book<'_>,
+    author: Option<&str>,
+    cover: &Cover,
+    font: Option<&[u8]>,
+) -> Result<String> {
     if book.title.trim().is_empty() || book.chapters.is_empty() {
         return Err(Error::Book("EPUB 需要书名和至少一章".into()));
     }
@@ -256,6 +284,11 @@ fn identifier(book: &Book<'_>, author: Option<&str>, cover: &Cover) -> Result<St
     }
     if let Cover::Image { bytes, mime } = cover {
         field("封面 MIME", mime)?;
+        for byte in bytes.iter().copied().chain([0xff]) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    if let Some(bytes) = font {
         for byte in bytes.iter().copied().chain([0xff]) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
@@ -360,6 +393,12 @@ fn opf(
         w,
         r#"  <item id="css" href="style.css" media-type="text/css"/>"#
     )?;
+    if options.embed_font.is_some() {
+        writeln!(
+            w,
+            r#"  <item id="font" href="font.ttf" media-type="application/x-font-ttf"/>"#
+        )?;
+    }
     if let Some((ext, mime, _)) = cover_image {
         writeln!(
             w,
@@ -988,6 +1027,51 @@ mod tests {
     }
 
     #[test]
+    fn embed_font_writes_entry_css_and_manifest() {
+        let options = ExportOptions {
+            embed_font: Some(b"fake-ttf-bytes".to_vec()),
+            ..ExportOptions::epub3_default()
+        };
+        let bytes = write_with(&options);
+        let mut zip = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+        let mut raw = Vec::new();
+        zip.by_name("OEBPS/font.ttf")
+            .unwrap()
+            .read_to_end(&mut raw)
+            .unwrap();
+        assert_eq!(raw, b"fake-ttf-bytes");
+        let css = read_text(&bytes, "OEBPS/style.css");
+        assert!(css.contains("@font-face"));
+        assert!(css.contains("url(font.ttf)"));
+        assert!(css.contains("font-family: \"NovelGenius\""));
+        let package = read_text(&bytes, "OEBPS/content.opf");
+        let opf = parse(&package);
+        let item = opf
+            .descendants()
+            .find(|n| n.attribute("id") == Some("font"))
+            .unwrap();
+        assert_eq!(item.attribute("href"), Some("font.ttf"));
+        assert_eq!(item.attribute("media-type"), Some("application/x-font-ttf"));
+        // 默认不嵌入：无 font.ttf、无 @font-face、无 font manifest 项。
+        let default = write_with(&ExportOptions::epub2_default());
+        let mut zip = ZipArchive::new(Cursor::new(default.clone())).unwrap();
+        assert!(zip.by_name("OEBPS/font.ttf").is_err());
+        assert!(!read_text(&default, "OEBPS/style.css").contains("@font-face"));
+        assert!(!read_text(&default, "OEBPS/content.opf").contains("id=\"font\""));
+        // 空字体字节在写入前报错。
+        let mut buf = Cursor::new(Vec::new());
+        let bad = ExportOptions {
+            embed_font: Some(Vec::new()),
+            ..ExportOptions::epub2_default()
+        };
+        assert!(matches!(
+            write_epub(&mut buf, &sample(), &bad),
+            Err(Error::Book(_))
+        ));
+        assert!(buf.get_ref().is_empty());
+    }
+
+    #[test]
     fn civil_from_days_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(59), (1970, 3, 1));
@@ -1268,7 +1352,7 @@ mod tests {
         let book = sample(); // “序 <一>”与“终”均为 level1，含 XML 转义。
         assert!(book.chapters.iter().all(|c| detect_level(&c.title) == 1));
         let author = book.author.as_deref().filter(|s| !s.trim().is_empty());
-        let uid = identifier(&book, author, &Cover::Text).unwrap();
+        let uid = identifier(&book, author, &Cover::Text, None).unwrap();
         let bytes = write_book(&book, &ExportOptions::epub3_default());
 
         let mut expected_ncx = format!(

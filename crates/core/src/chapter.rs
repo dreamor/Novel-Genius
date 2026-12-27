@@ -22,11 +22,25 @@ pub struct Chapter<'a> {
 
 /// 默认和自定义正则都在去掉首尾空白的非空行上从行首匹配，不要求匹配整行。
 /// 自定义规则完全替代默认规则。首个标题前只要有字节（即使仅空行）就保留为“序”。
+/// 等同于 [`split_with_additional`] 传 `None`。
 pub fn split<'a>(
     text: &'a str,
     title: &str,
     author: Option<&str>,
     pattern: Option<&str>,
+) -> Result<Book<'a>> {
+    split_with_additional(text, title, author, pattern, None)
+}
+
+/// 在 `split` 的主规则（默认或自定义）之外，`additional` 非空时也在去掉首尾
+/// 空白的行上从行首匹配，命中即为切点；与主规则命中的行合并去重，同一行只切一次。
+/// `None` 或空串等同于 `split`。附加正则编译失败或可匹配空串时报错。
+pub fn split_with_additional<'a>(
+    text: &'a str,
+    title: &str,
+    author: Option<&str>,
+    pattern: Option<&str>,
+    additional: Option<&str>,
 ) -> Result<Book<'a>> {
     let title = title.trim();
     if title.is_empty() {
@@ -44,6 +58,16 @@ pub fn split<'a>(
             "分章正则不能匹配空串，请提供明确的标题条件".into(),
         ));
     }
+    let extra = additional
+        .filter(|s| !s.is_empty())
+        .map(Regex::new)
+        .transpose()
+        .map_err(|e| Error::Book(format!("附加分章正则编译失败: {e}")))?;
+    if extra.as_ref().is_some_and(|re| re.is_match("")) {
+        return Err(Error::Book(
+            "附加分章正则不能匹配空串，请提供明确的标题条件".into(),
+        ));
+    }
 
     let mut chapters = Vec::new();
     let mut heading: Option<&str> = None;
@@ -52,10 +76,13 @@ pub fn split<'a>(
     for raw in text.split_inclusive('\n') {
         let start = offset;
         offset += raw.len();
+        let line = raw.trim();
         let is_heading = match &custom {
-            Some(re) => re.find(raw.trim()).is_some_and(|m| m.start() == 0),
+            Some(re) => re.find(line).is_some_and(|m| m.start() == 0),
             None => crate::heading::parse(raw).is_some_and(|h| h.split),
-        };
+        } || extra
+            .as_ref()
+            .is_some_and(|re| re.find(line).is_some_and(|m| m.start() == 0));
         if !is_heading {
             continue;
         }

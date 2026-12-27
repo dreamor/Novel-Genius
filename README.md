@@ -13,7 +13,7 @@
 | M0 技术可行性（GPUI + 中文 IME + 大文本性能） | ✅ 已验证 |
 | M1 核心引擎（编码 / 规则 / 正文与章节排版 / 差异撤销） | 统一文档事务+自动排版+章节诊断已实现并回归；旧工具差分未验收 |
 | M2 桌面应用（校对/章节管理/多行编辑/项目/批处理） | 统一预览确认+章内编辑+自动保存已实现；交互待人工确认（PR #2） |
-| M3 多级目录拖拽树 / 字体子集化 / 错字敏感词自动替换 / 硬回车续行等 | ⏳ 待开发 |
+| M3 出版增强 | 字体子集化嵌入、简繁字级转换、错字/敏感词替换对、拼音审阅建议、EasyPub 附加表达式分章、多级目录折叠树、EPUB3 已实现并测试；目录**拖拽**重排、卷层级差分、拼音自动还原、简繁词级消歧待开发 |
 | Windows 实机黑盒差分、完整编辑器 | ⏳ 待开发 |
 
 **423.5 万字样本**：1,578 个标题与 EasyPub 样书顺序一致，EPUB 逐段对照通过。三种 Kindle 容器均曾生成，真机阅读与跳转反馈仅覆盖这本书的双格式 MOBI。这不代表已识别原书中的重号与倒序。详见 [成书验证](docs/10-TXT成书与回归.md) 与 [章节验收基准](docs/13-自动化校对与章节整理实施方案.md)。
@@ -46,6 +46,15 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out --title �
 ```
 
 `--format` 可选 `epub / mobi / mobi7 / azw3 / all`；输出到新目录，不覆盖原书，不做自动广告删除。详见 [docs/10](docs/10-TXT成书与回归.md)。
+
+```sh
+# EPUB3 + 简→繁 + 附加分章 + 按用字子集化嵌入字体（无需 Calibre）
+cargo run --locked --release --bin ng-book -- "小说.txt" target/out --format epub \
+  --epub3 --convert s2t --additional '^\s*(简介|序言|后记)' \
+  --embed-font /path/to/font.ttf --review 错字词对.txt
+```
+
+`--convert s2t|t2s` 字级简繁转换（一简多繁需复核）；`--additional` 附加分章正则与主规则取并集；`--embed-font` 按全书用字子集化 TTF/TTC/OTF 后嵌入；`--review` 应用错→正替换对（仅正文）；`--check-only` 仅报告统计与拼音审阅建议。
 
 ### 测试
 

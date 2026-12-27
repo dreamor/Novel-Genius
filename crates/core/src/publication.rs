@@ -13,7 +13,7 @@
 
 use crate::{
     chapter::{self, Book},
-    epub,
+    epub, font,
     kindle::{calibre, KindleFormat},
     Error, Result,
 };
@@ -85,9 +85,19 @@ pub fn export_with_options(
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(directory)?;
+    // 嵌入字体按全书用字子集化（单本与批处理逐文件各自裁剪，字形不缺）。
+    let mut opts = options.clone();
+    if let Some(raw) = opts.embed_font.take() {
+        let full: String = book
+            .chapters
+            .iter()
+            .map(|c| format!("{}{}", c.heading.unwrap_or(""), c.body))
+            .collect();
+        opts.embed_font = Some(font::subset_ttf(&raw, &full)?);
+    }
     let epub_path = directory.join("book.epub");
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    epub::write_epub(temp.as_file_mut(), book, options)?;
+    epub::write_epub(temp.as_file_mut(), book, &opts)?;
     temp.persist_noclobber(&epub_path).map_err(|e| e.error)?;
     if !formats.is_empty() {
         if book.author.is_none() {

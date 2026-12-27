@@ -28,6 +28,8 @@ pub struct Plan {
     pub normalize_dash: bool,
     /// 相邻正文段之间，0–16 行；不跨手工切点。
     pub paragraph_blank_lines: Option<usize>,
+    /// 简繁转换（M6 可选末步）。None 不转换；字级映射，一简多繁需人工复核。
+    pub convert: Option<crate::convert::Variant>,
 }
 
 impl Plan {
@@ -103,6 +105,16 @@ impl Plan {
                     }
                 }
                 c.body = self.space_body(&c.body, c.heading.is_some(), before_heading);
+            }
+        }
+        if let Some(variant) = self.convert {
+            next.title = variant.apply(&next.title);
+            for c in &mut next.chapters {
+                c.title = variant.apply(&c.title);
+                if let Some(h) = &mut c.heading {
+                    *h = variant.apply(h);
+                }
+                c.body = variant.apply(&c.body);
             }
         }
         let changed = book

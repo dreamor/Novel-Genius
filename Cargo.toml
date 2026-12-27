@@ -34,6 +34,7 @@ thiserror = "2"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 tempfile = "3"
+allsorts = "0.17"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
 novel-genius-core = { path = "crates/core" }

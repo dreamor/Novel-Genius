@@ -20,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 zip.workspace = true
 tempfile.workspace = true
+allsorts.workspace = true
 
 [dev-dependencies]
 roxmltree.workspace = true

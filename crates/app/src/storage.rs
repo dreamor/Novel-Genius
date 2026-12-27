@@ -172,6 +172,13 @@ impl AppView {
                 v.sandbox_out.clear();
                 v.cover = Cover::Text;
                 v.cover_label = "文字封面".into();
+                v.embed_font = false;
+                v.font_bytes = None;
+                v.font_label = "未选择字体".into();
+                v.review_pairs.clear();
+                v.chapter_additional
+                    .update(cx, |f, cx| f.set_value(String::new(), cx));
+                v.collapsed.clear();
                 v.selected = 0;
                 v.chapter_scroll = UniformListScrollHandle::new();
                 let file = path.display().to_string();
@@ -382,7 +389,47 @@ impl AppView {
             cover: self.cover.clone(),
             style,
             include_ncx: true,
+            // 原始字体字节；导出时按全书用字自动子集化（单本/批处理逐文件裁剪）。
+            embed_font: if self.embed_font {
+                self.font_bytes.clone()
+            } else {
+                None
+            },
         }
+    }
+    pub(super) fn pick_font(&mut self, cx: &mut Context<Self>) {
+        self.choose(
+            rfd::AsyncFileDialog::new().add_filter("字体", &["ttf", "ttc", "otf"]),
+            false,
+            cx,
+            |v, path, cx| {
+                v.work(
+                    "读取字体…",
+                    cx,
+                    move || Ok((path.clone(), fs::read(&path)?)),
+                    |v, (path, bytes), cx| {
+                        v.font_label = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        v.font_bytes = Some(bytes);
+                        v.embed_font = true;
+                        v.report("已载入字体，导出时按用字子集化嵌入", cx);
+                    },
+                );
+            },
+        );
+    }
+    pub(super) fn import_review_pairs(&mut self, cx: &mut Context<Self>) {
+        self.import(
+            "txt",
+            |v, s| {
+                v.review_pairs = core::review::parse_pairs(s);
+                Ok(format!("导入 {} 对错字/敏感词替换", v.review_pairs.len()))
+            },
+            cx,
+        );
     }
     pub(super) fn export(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {

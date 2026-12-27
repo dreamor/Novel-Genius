@@ -299,3 +299,30 @@ fn batch_rejects_cross_boundary_rule_and_invalid_plan_before_export() {
     assert!(!reports[0].ok);
     assert!(!job.out_dir.exists());
 }
+
+#[test]
+fn plan_convert_traditional_and_simplified_roundtrip() {
+    use novel_genius_core::convert::Variant;
+    let mut b = book("第1章 风起云涌\n灯火阑珊。\n");
+    let plan = Plan {
+        convert: Some(Variant::Traditional),
+        ..Plan::default()
+    };
+    let n = plan.apply(&mut b).unwrap();
+    assert!(n >= 1);
+    // “风起云涌”在标题，“灯火阑珊”在正文，二者都应转换。
+    assert!(b.chapters[0].title.contains("風起雲湧"));
+    assert!(b.chapters[0].body.contains("燈火闌珊"));
+    // 反向还原。
+    let back = Plan {
+        convert: Some(Variant::Simplified),
+        ..Plan::default()
+    };
+    back.apply(&mut b).unwrap();
+    assert!(b.chapters[0].title.contains("风起云涌"));
+    assert!(b.chapters[0].body.contains("灯火阑珊"));
+    // 默认不转换。
+    let mut c = book("第1章 风起云涌\n甲\n");
+    assert_eq!(Plan::default().apply(&mut c).unwrap(), 0);
+    assert!(c.chapters[0].title.contains("风起云涌"));
+}

@@ -380,15 +380,43 @@ impl AppView {
     }
     pub(super) fn resplit_pattern(&mut self, cx: &mut Context<Self>) {
         let p = self.chapter_pattern.read(cx).value().trim().to_owned();
+        let a = self.chapter_additional.read(cx).value().trim().to_owned();
         self.chapter_op(
             |b| {
-                *b = OwnedBook::from_text(
-                    &b.to_text(),
+                let text = b.to_text();
+                let split = core::chapter::split_with_additional(
+                    &text,
                     &b.title,
                     b.author.as_deref(),
                     (!p.is_empty()).then_some(p.as_str()),
+                    (!a.is_empty()).then_some(a.as_str()),
                 )?;
+                *b = OwnedBook::from_book(&split);
                 Ok(())
+            },
+            cx,
+        );
+    }
+    /// 错字/敏感词替换对：仅替换正文，生成预览供逐章确认，不自动提交。
+    pub(super) fn apply_review_pairs(&mut self, cx: &mut Context<Self>) {
+        let pairs = self.review_pairs.clone();
+        if pairs.is_empty() {
+            self.report("请先导入错字/敏感词替换对", cx);
+            return;
+        }
+        self.preview_job(
+            move |mut b| {
+                let mut n = 0;
+                for c in &mut b.chapters {
+                    for (wrong, right) in &pairs {
+                        let count = c.body.matches(wrong.as_str()).count();
+                        if count > 0 {
+                            c.body = c.body.replace(wrong.as_str(), right);
+                            n += count;
+                        }
+                    }
+                }
+                Ok((b, format!("词对替换 {n} 处（仅正文）"), vec![]))
             },
             cx,
         );

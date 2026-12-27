@@ -49,6 +49,7 @@ fn full_workflow_self_made() {
         },
         style: StyleOptions::webnovel(),
         include_ncx: true,
+        embed_font: None,
     };
     let out = tmp.path().join("export");
     // 手工合并的章体仍含原始标题行；导出不能重新分章。

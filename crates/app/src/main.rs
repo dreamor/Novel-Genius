@@ -15,6 +15,7 @@ use gpui_platform::application;
 use novel_genius_core::{
     self as core,
     automation::Plan,
+    convert::Variant,
     document::Document,
     epub::{Cover, EpubVersion, ExportOptions},
     epub_style::{StyleOptions, Theme},
@@ -105,6 +106,8 @@ struct Loaded {
 struct AppView {
     loaded: Option<Loaded>,
     selected: usize,
+    /// 折叠的卷（level0）章节下标；其下属章/节在目录树中隐藏。
+    collapsed: std::collections::BTreeSet<usize>,
     panel: Panel,
     busy: bool,
     status: String,
@@ -125,6 +128,7 @@ struct AppView {
     match_count: Option<usize>,
     review_terms: Vec<String>,
     review_count: Option<usize>,
+    review_pairs: Vec<(String, String)>,
     sandbox_sample: Entity<Field>,
     sandbox_out: String,
     split_line: Entity<Field>,
@@ -132,6 +136,7 @@ struct AppView {
     renumber_start: Entity<Field>,
     reset_volume: bool,
     chapter_pattern: Entity<Field>,
+    chapter_additional: Entity<Field>,
     issues: Vec<heading::Issue>,
     stats: String,
     issue_page: usize,
@@ -142,6 +147,9 @@ struct AppView {
     theme: Theme,
     cover: Cover,
     cover_label: String,
+    embed_font: bool,
+    font_bytes: Option<Vec<u8>>,
+    font_label: String,
     txt_encoding: usize,
     txt_newline: usize,
     project_label: String,
@@ -168,11 +176,13 @@ impl AppView {
             rename_field: field("", "新章标题"),
             renumber_start: field("1", "起始章号"),
             chapter_pattern: field("", "自定义行首正则（可选）"),
+            chapter_additional: field("", "附加分章正则（可选，如 ^\\s*(简介|后记)）"),
             editor: cx.new(|cx| MultiEditor::new(String::new(), cx)),
             draft: String::new(),
             edit_mode: false,
             loaded: None,
             selected: 0,
+            collapsed: std::collections::BTreeSet::new(),
             panel: Panel::Proof,
             busy: false,
             status: "打开 TXT 或加载项目开始整理".into(),
@@ -186,6 +196,7 @@ impl AppView {
             match_count: None,
             review_terms: Vec::new(),
             review_count: None,
+            review_pairs: Vec::new(),
             sandbox_out: String::new(),
             reset_volume: false,
             issues: Vec::new(),
@@ -198,6 +209,9 @@ impl AppView {
             theme: Theme::Simple,
             cover: Cover::Text,
             cover_label: "文字封面".into(),
+            embed_font: false,
+            font_bytes: None,
+            font_label: "未选择字体".into(),
             txt_encoding: 0,
             txt_newline: 0,
             project_label: String::new(),
@@ -242,6 +256,23 @@ impl AppView {
         }
         self.loaded.as_ref().map(|l| l.doc.book())
     }
+    /// 目录树可见项（书章节下标）：折叠的卷隐藏其下属章/节，直到下一个卷。
+    fn visible(&self) -> Vec<usize> {
+        let Some(book) = self.active() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut hiding = false;
+        for (i, c) in book.chapters.iter().enumerate() {
+            if c.level == 0 {
+                hiding = self.collapsed.contains(&i);
+                out.push(i);
+            } else if !hiding {
+                out.push(i);
+            }
+        }
+        out
+    }
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.edit_mode {
             return;
@@ -249,9 +280,25 @@ impl AppView {
         let n = self.active().map_or(0, |b| b.chapters.len());
         self.selected = i.min(n.saturating_sub(1));
         self.content_scroll = gpui::ScrollHandle::new();
-        if n > 0 {
+        // 选中项若被折叠的卷隐藏（如告警跳转），展开其所属卷。
+        if let Some(book) = self.active() {
+            if book
+                .chapters
+                .get(self.selected)
+                .is_some_and(|c| c.level > 0)
+            {
+                if let Some(vol) = (0..self.selected)
+                    .rev()
+                    .find(|&j| book.chapters[j].level == 0)
+                {
+                    self.collapsed.remove(&vol);
+                }
+            }
+        }
+        let visible = self.visible();
+        if let Some(pos) = visible.iter().position(|&x| x == self.selected) {
             self.chapter_scroll
-                .scroll_to_item(self.selected, ScrollStrategy::Center);
+                .scroll_to_item(pos, ScrollStrategy::Center);
         }
         cx.notify();
     }
@@ -388,7 +435,8 @@ impl AppView {
         .child(self.render_panel(cx))
     }
     fn chapters(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let count = self.active().map_or(0, |b| b.chapters.len());
+        let total = self.active().map_or(0, |b| b.chapters.len());
+        let count = self.visible().len();
         div()
             .w(px(246.))
             .flex_shrink_0()
@@ -402,7 +450,7 @@ impl AppView {
                 div()
                     .p_3()
                     .text_size(px(13.))
-                    .child(format!("章节 · {count}")),
+                    .child(format!("章节 · {total}")),
             )
             .child(
                 uniform_list(
@@ -410,8 +458,12 @@ impl AppView {
                     count,
                     cx.processor(|view, range: std::ops::Range<usize>, _, cx| {
                         let mut rows = Vec::new();
+                        let visible = view.visible();
                         if let Some(book) = view.active() {
-                            for i in range {
+                            for r in range {
+                                let Some(&i) = visible.get(r) else {
+                                    continue;
+                                };
                                 let Some(c) = book.chapters.get(i) else {
                                     continue;
                                 };
@@ -419,7 +471,8 @@ impl AppView {
                                     .preview
                                     .as_ref()
                                     .is_some_and(|p| p.changed.binary_search(&i).is_ok());
-                                let row = div()
+                                let locked = view.edit_mode || view.busy;
+                                let mut row = div()
                                     .id(("chapter", i))
                                     .h(px(31.))
                                     .w_full()
@@ -433,13 +486,30 @@ impl AppView {
                                         0xffffff
                                     }))
                                     .text_color(rgb(if changed { 0x975412 } else { 0x274338 }))
-                                    .text_size(px(13.))
-                                    .child(div().truncate().child(format!(
-                                        "{}{}",
-                                        if changed { "● " } else { "" },
-                                        c.title
-                                    )));
-                                rows.push(if view.edit_mode || view.busy {
+                                    .text_size(px(13.));
+                                // 卷行带折叠标记；点击标记折叠/展开下属章/节（阻止冒泡到选中）。
+                                if c.level == 0 && !locked {
+                                    let collapsed = view.collapsed.contains(&i);
+                                    row = row.child(
+                                        div()
+                                            .id(("collapse", i))
+                                            .flex_shrink_0()
+                                            .mr_1()
+                                            .cursor_pointer()
+                                            .child(if collapsed { "▸" } else { "▾" })
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if !v.collapsed.remove(&i) {
+                                                    v.collapsed.insert(i);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            })),
+                                    );
+                                }
+                                row = row.child(div().truncate().flex_1().min_w_0().child(
+                                    format!("{}{}", if changed { "● " } else { "" }, c.title),
+                                ));
+                                rows.push(if locked {
                                     row
                                 } else {
                                     row.cursor_pointer()

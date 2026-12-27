@@ -343,6 +343,17 @@ impl AppView {
                 p.paragraph_blank_lines,
                 |p, n| p.paragraph_blank_lines = n,
             ))
+            .child(choices(
+                cx,
+                "简繁转换 · 字级映射，一简多繁需复核",
+                p.convert,
+                [
+                    ("关闭", None),
+                    ("简→繁", Some(Variant::Traditional)),
+                    ("繁→简", Some(Variant::Simplified)),
+                ],
+                |v, n| v.plan.convert = n,
+            ))
             .child(self.title_options(cx))
             .child(self.plan_actions(cx))
     }
@@ -466,6 +477,21 @@ impl AppView {
                 || "未扫描".into(),
                 |n| format!("命中 {n} 处，仅提示"),
             )))
+            .child(heading("错字/敏感词替换对"))
+            .child(note(
+                "格式：错→正（制表符/等号/空格/两行一组）。替换仅作用于正文，需预览确认。",
+            ))
+            .child(
+                row()
+                    .child(button(cx, "导入替换对", true, Self::import_review_pairs))
+                    .child(button(
+                        cx,
+                        "预览替换",
+                        has_book && !self.review_pairs.is_empty(),
+                        Self::apply_review_pairs,
+                    )),
+            )
+            .child(note(format!("已导入 {} 对替换", self.review_pairs.len())))
     }
 
     fn literal_panel(&self, cx: &Context<Self>) -> gpui::Div {
@@ -553,6 +579,27 @@ impl AppView {
             })
             .when(!ready, |d| d.child(note("请先打开书籍。")))
             .when(ready, |d| d.child(self.issue_list(cx)))
+            .child(
+                row()
+                    .child(button(cx, "折叠全部卷", ready, |v, cx| {
+                        v.collapsed = v
+                            .active()
+                            .map(|b| {
+                                b.chapters
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| c.level == 0)
+                                    .map(|(i, _)| i)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        cx.notify();
+                    }))
+                    .child(button(cx, "展开全部卷", ready, |v, cx| {
+                        v.collapsed.clear();
+                        cx.notify();
+                    })),
+            )
             .child(heading("调整本章"))
             .child(
                 row()
@@ -594,6 +641,8 @@ impl AppView {
             .child(heading("全书重新分章"))
             .child(note("将重建手工边界。标题正则留空时使用默认规则。"))
             .child(self.chapter_pattern.clone())
+            .child(note("附加分章表达式（EasyPub 风格），与主规则取并集。"))
+            .child(self.chapter_additional.clone())
             .child(
                 row()
                     .child(button(cx, "按标题重分", ready, Self::resplit_pattern))
@@ -710,6 +759,21 @@ impl AppView {
             .child(note(
                 "输出至源文件旁的新目录，不覆盖原书。Kindle 格式需本机安装 Calibre。",
             ))
+            .child(heading("嵌入字体 · 可选"))
+            .child(note(&self.font_label))
+            .child(
+                row()
+                    .child(toggle(cx, "嵌入字体", self.embed_font, |v| {
+                        v.embed_font = !v.embed_font;
+                    }))
+                    .child(button(cx, "选择字体", true, Self::pick_font)),
+            )
+            .child(note(
+                "按全书用字子集化 TTF/TTC/OTF 后嵌入 EPUB，显著减小体积。",
+            ))
+            .when(self.embed_font && self.font_bytes.is_none(), |d| {
+                d.child(note("尚未选择字体，请先「选择字体」。").text_color(rgb(0xa34a17)))
+            })
             .child(heading("导出 TXT"))
             .child(choices(
                 cx,
