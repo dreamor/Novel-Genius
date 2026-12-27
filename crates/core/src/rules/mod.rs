@@ -10,7 +10,7 @@ pub mod template;
 pub use engine::{adapt_crlf_pattern, ByteRange, CompiledRule, Dialect, Mode, Rule, ScanOptions};
 pub use literal::LiteralRemover;
 pub use pipeline::{
-    apply_sequential, Candidate, CandidateRisks, CandidateSource, Pipeline, PipelinePreview,
-    PipelineResult, PipelineStats,
+    apply_sequential, Candidate, CandidateRisks, CandidateSource, Highlight, Pipeline,
+    PipelinePreview, PipelineResult, PipelineStats,
 };
 pub use template::{render, unescape_replacement, Template, TemplateSeg};

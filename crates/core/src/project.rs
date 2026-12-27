@@ -1,4 +1,4 @@
-//! `.ngproj` 项目存档：把书籍模型、规则库与源文件元数据（编码、换行、路径）
+//! `.ngproj` 项目存档：把书籍模型、规则库、整理方案与源文件元数据（编码、换行、路径）
 //! 序列化为单个 JSON 文件，供桌面与 CLI 共享。
 //!
 //! 保存采用同目录临时文件 + 原子改名：允许覆盖项目文件本身，但中途失败
@@ -6,13 +6,22 @@
 //! 可用 [`Project::source_text`] 还原。视图状态为可选自由 JSON，核心不解释。
 
 use crate::{
+    automation::Plan,
     model::OwnedBook,
     rulelib::RuleLibrary,
     text::{self, Encoding, EncodingMeta, Newline},
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
 
 /// 当前存档格式版本。读取高于此版本的文件会报错，不做向前兼容猜测。
 pub const PROJECT_VERSION: u32 = 1;
@@ -32,6 +41,9 @@ pub struct Project {
     pub book: OwnedBook,
     #[serde(default)]
     pub rules: RuleLibrary,
+    /// 旧项目缺少此字段时不启用任何整理步骤。
+    #[serde(default)]
+    pub plan: Plan,
     /// 可选视图状态（光标/选区/滚动等），由 UI 层自定义结构，核心只透传。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_state: Option<serde_json::Value>,
@@ -104,52 +116,76 @@ impl Project {
         let newline = text::detect_newline(text);
         let normalized = text::normalize_to_lf(text);
         let book = OwnedBook::from_text(&normalized, title, author, None)?;
-        Ok(Self {
+        Ok(Self::from_book(
+            book,
+            rules,
+            Plan::default(),
+            meta,
+            newline,
+            source_path,
+        ))
+    }
+
+    /// 直接存入已确认的章节、目录名与层级，不拼接文本、不重新分章。
+    pub fn from_book(
+        book: OwnedBook,
+        rules: RuleLibrary,
+        plan: Plan,
+        meta: EncodingMeta,
+        newline: Newline,
+        source_path: Option<&Path>,
+    ) -> Self {
+        Self {
             version: PROJECT_VERSION,
             source_path: source_path.map(|p| p.display().to_string()),
             encoding: encoding_label(meta).to_owned(),
             newline: newline_label(newline).to_owned(),
             book,
             rules,
+            plan,
             view_state: None,
-        })
+        }
     }
 
-    /// 原子保存：父目录自动创建；先写同目录临时文件再改名覆盖目标，
-    /// 中途失败不损坏已有存档。允许覆盖项目文件本身。
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| Error::Book(format!("项目序列化失败: {e}")))?;
+    fn validate(&self) -> Result<()> {
+        if self.version > PROJECT_VERSION {
+            return Err(Error::Book(format!(
+                "项目版本 {} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius",
+                self.version
+            )));
+        }
+        if self.book.chapters.is_empty() {
+            return Err(Error::Book("项目至少须有一个章节".into()));
+        }
+        self.encoding_meta()?;
+        self.newline_kind()?;
+        self.plan.validate()
+    }
+
+    fn write_temp(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        let json = self.to_json()?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        {
-            use std::io::Write;
-            temp.write_all(json.as_bytes())?;
-            temp.flush()?;
-            temp.as_file().sync_all()?;
-        }
-        temp.persist(path).map_err(|e| e.error)?;
+        temp.write_all(json.as_bytes())?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        Ok(temp)
+    }
+
+    /// 原子保存：父目录自动创建；先写同目录临时文件再改名覆盖目标，
+    /// 中途失败不损坏已有存档。允许覆盖项目文件本身。
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.write_temp(path)?.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
-    /// 读取并校验存档：JSON 损坏、版本过高、编码/换行标签非法均报错。
+    /// 只读指定的项目存档并校验，绝不打开其中记录的源文件。
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)?;
-        let project: Self = serde_json::from_str(&raw)
-            .map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))?;
-        if project.version > PROJECT_VERSION {
-            return Err(Error::Book(format!(
-                "项目版本 {} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius",
-                project.version
-            )));
-        }
-        project.encoding_meta()?;
-        project.newline_kind()?;
-        Ok(project)
+        Self::from_json(&fs::read_to_string(path)?)
     }
 
     /// 源编码元数据，可直接用于 [`crate::text::encode`] 回写。
@@ -176,11 +212,15 @@ impl Project {
     }
 
     pub fn to_json(&self) -> Result<String> {
+        self.validate()?;
         serde_json::to_string_pretty(self).map_err(|e| Error::Book(format!("项目序列化失败: {e}")))
     }
 
     pub fn from_json(s: &str) -> Result<Self> {
-        serde_json::from_str(s).map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))
+        let project: Self =
+            serde_json::from_str(s).map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))?;
+        project.validate()?;
+        Ok(project)
     }
 }
 
@@ -193,12 +233,142 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let base = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
-    base.map(|b| b.join("novel-genius"))
+    // 配置变量为空或相对路径时不能回退到工作目录写用户数据。
+    base.filter(|b| b.is_absolute())
+        .map(|b| b.join("novel-genius"))
 }
 
-/// 崩溃恢复存档路径（自动保存写入此处）。
-pub fn recovery_path() -> Option<std::path::PathBuf> {
+/// 旧版单一恢复路径，仅供兼容。新会话请使用 [`Recovery`]。
+pub fn recovery_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("recovery.ngproj"))
+}
+
+/// 一本书的一次编辑会话。换书时新建；后台保存任务克隆同一个句柄。
+#[derive(Clone, Debug)]
+pub struct Recovery {
+    state: Arc<Mutex<RecoveryState>>,
+}
+
+#[derive(Debug)]
+struct RecoveryState {
+    path: Option<PathBuf>,
+    highest_seen: u64,
+    committed: Option<u64>,
+}
+
+fn recovery_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_nanos();
+    format!("recovery-{}-{stamp}-{id}.ngproj", std::process::id())
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Recovery {
+    /// 仅分配路径，打开书时不创建、覆盖或删除任何文件。
+    pub fn new() -> Self {
+        Self::in_dir(config_dir())
+    }
+
+    fn in_dir(dir: Option<PathBuf>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RecoveryState {
+                path: dir.map(|d| d.join(recovery_name())),
+                highest_seen: 0,
+                committed: None,
+            })),
+        }
+    }
+
+    /// 序号按编辑顺序分配（可从 0 开始），而不是按后台任务的启动顺序。
+    /// 失败允许同序号重试，但不接受更早的快照或重复提交。
+    pub fn save(&self, sequence: u64, snapshot: &Project) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Book("恢复会话锁已损坏".into()))?;
+        if sequence < state.highest_seen || state.committed == Some(sequence) {
+            return Err(Error::Edit(format!("恢复快照序号 {sequence} 已过期或重复")));
+        }
+        state.highest_seen = sequence;
+        let first = state.committed.is_none();
+        let path = state
+            .path
+            .as_mut()
+            .ok_or_else(|| Error::Book("无法确定恢复存档配置目录".into()))?;
+        if first {
+            // PID 可能被系统复用。首次发布必须原子地拒绝覆盖，不能先 exists 再改名。
+            let mut temp = snapshot.write_temp(path)?;
+            loop {
+                match temp.persist_noclobber(&*path) {
+                    Ok(_) => break,
+                    Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                        path.set_file_name(recovery_name());
+                        temp = e.file;
+                    }
+                    Err(e) => return Err(e.error.into()),
+                }
+            }
+        } else {
+            snapshot.save(path)?;
+        }
+        state.committed = Some(sequence);
+        Ok(())
+    }
+}
+
+/// 从新到旧列出恢复候选（含旧版），不读取正文、不跟随符号链接，也不清理文件。
+/// 由调用方显式 [`Project::load`]，以便将损坏的存档及错误展示给用户。
+pub fn recoveries() -> Vec<PathBuf> {
+    let Some(dir) = config_dir() else {
+        eprintln!("无法确定恢复存档配置目录");
+        return Vec::new();
+    };
+    recoveries_in(&dir)
+}
+
+fn recoveries_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != ErrorKind::NotFound {
+                eprintln!("无法枚举恢复存档 {}: {e}", dir.display());
+            }
+            return Vec::new();
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("无法读取恢复目录项: {e}");
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != "recovery.ngproj"
+            && !(name.starts_with("recovery-") && name.ends_with(".ngproj"))
+        {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(meta) if meta.is_file() => files.push((meta.modified().ok(), entry.path())),
+            Ok(_) => (),
+            Err(e) => eprintln!("无法读取恢复存档属性 {name}: {e}"),
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.into_iter().map(|(_, path)| path).collect()
 }
 
 /// 最近文件列表路径。
@@ -295,6 +465,133 @@ mod tests {
         project.book.title = "新书名".into();
         project.save(&path).unwrap();
         assert_eq!(Project::load(&path).unwrap().book.title, "新书名");
+    }
+
+    #[test]
+    fn recovery_preserves_manual_book_plan_rules_and_source_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("不存在.txt");
+        let mut book = OwnedBook::split_by_length("甲\n乙\n丙\n", "书", None, 2).unwrap();
+        book.chapters[0].title = "手工目录名".into();
+        book.chapters[0].level = 0;
+        book.chapters[1].body.clear(); // 允许个别空正文，不能丢掉手工边界。
+        let rules = sample().rules;
+        let plan = Plan::standard();
+        let meta = EncodingMeta {
+            encoding: Encoding::Utf16Be,
+            has_bom: true,
+        };
+        let project = Project::from_book(
+            book.clone(),
+            rules.clone(),
+            plan.clone(),
+            meta,
+            Newline::Cr,
+            Some(&source),
+        );
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        recovery.save(0, &project).unwrap();
+        let paths = recoveries_in(dir.path());
+        assert_eq!(paths.len(), 1);
+        let back = Project::load(&paths[0]).unwrap();
+        assert_eq!(back.book, book);
+        assert_eq!(back.rules.to_json().unwrap(), rules.to_json().unwrap());
+        assert_eq!(back.plan, plan);
+        assert_eq!(back.encoding_meta().unwrap(), meta);
+        assert_eq!(back.source_text().unwrap(), "甲\r丙\r");
+        assert_eq!(back.source_path.as_deref(), source.to_str());
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn legacy_and_colliding_recoveries_survive_multiple_sessions() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let legacy = dir.join("recovery.ngproj");
+        let mut old = serde_json::to_value(sample()).unwrap();
+        old.as_object_mut().unwrap().remove("plan");
+        fs::write(&legacy, old.to_string()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&legacy)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        fs::write(dir.join("other.ngproj"), "非恢复项目").unwrap();
+        fs::create_dir(dir.join("recovery-dir.ngproj")).unwrap();
+        let first = Recovery::in_dir(Some(dir.to_owned()));
+        let second = Recovery::in_dir(Some(dir.to_owned()));
+        assert_eq!(recoveries_in(dir), std::slice::from_ref(&legacy));
+        // 模拟旧进程占用了相同的 PID 和会话序号；即使损坏也不能覆盖或隐藏。
+        let collision = first.state.lock().unwrap().path.clone().unwrap();
+        fs::write(&collision, "{").unwrap();
+        let mut p = sample();
+        first.save(1, &p).unwrap();
+        p.book.title = "另一本书".into();
+        second.save(1, &p).unwrap();
+        p.book.title = "第一本的后续编辑".into();
+        first.save(2, &p).unwrap();
+        let paths = recoveries_in(dir);
+        assert_eq!(paths.len(), 4);
+        assert_eq!(paths.last(), Some(&legacy));
+        assert_eq!(Project::load(&legacy).unwrap().plan, Plan::default());
+        assert!(paths.contains(&collision));
+        assert!(Project::load(&collision).is_err());
+        assert_eq!(fs::read_to_string(&collision).unwrap(), "{");
+        let titles: Vec<_> = paths
+            .iter()
+            .filter_map(|path| Project::load(path).ok().map(|p| p.book.title))
+            .collect();
+        assert!(titles.contains(&"第一本的后续编辑".to_string()));
+        assert!(titles.contains(&"另一本书".to_string()));
+    }
+
+    #[test]
+    fn recovery_clones_serialize_and_reject_late_or_duplicate_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        let p = sample();
+        std::thread::scope(|scope| {
+            for sequence in 1..=8 {
+                let handle = recovery.clone();
+                let mut snapshot = p.clone();
+                snapshot.book.title = sequence.to_string();
+                scope.spawn(move || match handle.save(sequence, &snapshot) {
+                    Ok(()) => (),
+                    Err(Error::Edit(_)) if sequence < 8 => (),
+                    Err(e) => panic!("{e}"),
+                });
+            }
+        });
+        assert!(recovery.save(7, &p).is_err());
+        assert!(recovery.clone().save(8, &p).is_err());
+        let paths = recoveries_in(dir.path());
+        assert_eq!(paths.len(), 1);
+        assert_eq!(Project::load(&paths[0]).unwrap().book.title, "8");
+    }
+
+    #[test]
+    fn invalid_project_or_io_failure_never_replaces_last_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        let p = sample();
+        recovery.save(0, &p).unwrap();
+        let path = recoveries_in(dir.path()).pop().unwrap();
+        let mut invalid = p.clone();
+        invalid.book.chapters.clear();
+        assert!(Project::from_json(&serde_json::to_string(&invalid).unwrap()).is_err());
+        assert!(invalid.save(&path).is_err());
+        assert!(recovery.save(2, &invalid).is_err());
+        assert!(recovery.save(1, &p).is_err());
+        invalid = p.clone();
+        invalid.plan.blank_lines = Some(17);
+        assert!(recovery.save(2, &invalid).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), p.to_json().unwrap());
+        recovery.save(2, &p).unwrap();
+        assert!(Recovery::in_dir(None).save(0, &p).is_err());
+        assert!(Recovery::in_dir(Some(path)).save(0, &p).is_err());
     }
 
     #[test]

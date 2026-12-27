@@ -2,9 +2,10 @@
 use crate::diff::{apply_edits, Edit, UndoStack};
 use crate::{Error, Result};
 use regex::Regex;
-use std::sync::LazyLock;
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, sync::LazyLock};
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Punctuation {
     #[default]
     Keep,
@@ -12,7 +13,7 @@ pub enum Punctuation {
     Ascii,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions<'s> {
     pub trim_trailing: bool,
     pub split_sentences: bool,
@@ -23,8 +24,12 @@ pub struct FormatOptions<'s> {
     pub join_after: Option<usize>,
     /// 只展开以分号结束的十进制汉字实体，不还原控制符或 HTML 标签。
     pub decode_han: bool,
-    /// 还原简单屏蔽码/防和谐间隔符：删除两个汉字之间的单个干扰字符（* | ^ ~ - _ / \ 等）。
+    /// 高风险，需确认：只删汉字间的单个星号、竖线或尖号，不删人名间隔符和连接号。
     pub restore_mask: bool,
+    /// 中文语境中的连续点号或省略号统一为“……”。
+    pub normalize_ellipsis: bool,
+    /// 中文语境中的连续横线统一为“——”，保留单个连接号。
+    pub normalize_dash: bool,
     /// None 保持原样，Some("") 顶格，其他值仅允许半角、全角空格或 Tab。
     pub indent: Option<&'s str>,
 }
@@ -40,6 +45,9 @@ impl FormatPreview<'_> {
     pub fn text(&self) -> &str {
         &self.output
     }
+    pub(crate) fn into_text(self) -> String {
+        self.output
+    }
     pub fn edits(&self) -> &[Edit] {
         &self.edits
     }
@@ -53,17 +61,48 @@ impl FormatPreview<'_> {
 
 const SPACE: [char; 3] = [' ', '　', '\t'];
 /// 防和谐间隔符/简单屏蔽码中夹在两个汉字之间的单个干扰字符。
-const MASK: [char; 24] = [
-    '*', '＊', '|', '｜', '‖', '^', '＾', '~', '～', '-', '－', '—', '_', '＿', '/', '／', '\\',
-    '＼', '·', '•', '‰', '‵', '′', '″',
-];
+const MASK: [char; 6] = ['*', '＊', '|', '｜', '^', '＾'];
+const DOTS: [char; 3] = ['.', '．', '…'];
+const DASHES: [char; 3] = ['-', '－', '—'];
 static TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)^(?:第[一二两三四五六七八九十百千万零〇○0-9０-９]+[章节節回集卷部篇]|卷[一二三四五六七八九十0-9０-９]+|chapter[ \t]+[0-9]+|序章?|序言|前言|楔子|后记|尾声|附录)"
 ).unwrap()
 });
+/// 标题候选也保护：原有的卷、序、附录等宽松前缀不能因正式切分更严格而失效。
+pub(crate) fn protected(line: &str) -> bool {
+    TITLE.is_match(line) || crate::heading::is_heading(line)
+}
+
+// URL 优先，避免把锚点里的 #28783; 解成汉字。
 static ENTITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[&＆]?[#＃]([0-9]{1,7})[;；]").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i:https?:)[!-~]*|[&＆]?[#＃]([0-9]{1,7})[;；]").unwrap());
+
+fn decode(body: &str) -> Cow<'_, str> {
+    if !body.contains(['#', '＃']) {
+        return Cow::Borrowed(body);
+    }
+    let mut out = String::new();
+    let mut start = 0;
+    for cap in ENTITY.captures_iter(body) {
+        if let Some(ch) = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .and_then(char::from_u32)
+            .filter(|&c| han(c))
+        {
+            let m = cap.get(0).unwrap();
+            out.push_str(&body[start..m.start()]);
+            out.push(ch);
+            start = m.end();
+        }
+    }
+    if start == 0 {
+        return Cow::Borrowed(body);
+    }
+    out.push_str(&body[start..]);
+    Cow::Owned(out)
+}
 
 fn han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{2a6df}' | '\u{30000}'..='\u{3134f}')
@@ -89,6 +128,11 @@ fn convert(c: char, before: Option<char>, after: Option<char>, style: Punctuatio
     let left = before.is_some_and(|v| v.is_ascii_alphanumeric());
     let right = after.is_some_and(|v| v.is_ascii_alphanumeric());
     if (left && right)
+        || (style == Punctuation::Chinese
+            && c == ascii
+            && (left || right)
+            && !before.is_some_and(han)
+            && !after.is_some_and(han))
         || (left && matches!(ascii, ';' | ':'))
         || ((left || right) && matches!(ascii, '.' | '?'))
         || (ascii == '.' && (before == Some(c) || after == Some(c)))
@@ -103,14 +147,24 @@ fn convert(c: char, before: Option<char>, after: Option<char>, style: Punctuatio
 }
 
 impl FormatOptions<'_> {
-    /// 支持 LF 和 CRLF，原有行尾不改写；孤立 CR 请先在导入时规范化。
-    pub fn preview<'a>(&self, source: &'a str) -> Result<FormatPreview<'a>> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self
             .indent
-            .is_some_and(|s| !s.chars().all(|c| SPACE.contains(&c)))
+            .is_some_and(|s| s.chars().count() > 32 || !s.chars().all(|c| SPACE.contains(&c)))
         {
-            return Err(Error::Edit("缩进只能使用空格或制表符".into()));
+            return Err(Error::Edit(
+                "缩进只能使用半角、全角空格或 Tab，最多 32 个字符".into(),
+            ));
         }
+        if self.join_after == Some(0) {
+            return Err(Error::Edit("续行阈值必须大于 0".into()));
+        }
+        Ok(())
+    }
+
+    /// 支持 LF 和 CRLF，原有行尾不改写；孤立 CR 请先在导入时规范化。
+    pub fn preview<'a>(&self, source: &'a str) -> Result<FormatPreview<'a>> {
+        self.validate()?;
         if source
             .match_indices('\r')
             .any(|(i, _)| source.as_bytes().get(i + 1) != Some(&b'\n'))
@@ -129,24 +183,61 @@ impl FormatOptions<'_> {
             let trimmed = line.trim_end_matches(SPACE);
             let body = trimmed.trim_start_matches(SPACE);
             let offset = start + trimmed.len() - body.len();
-            let prose = !body.is_empty() && !TITLE.is_match(body);
-            if prose {
-                if let Some(prev) = join_from.filter(|_| body.starts_with(han)) {
+            let previous = join_from.take();
+            if !body.is_empty() && !protected(body) {
+                let decoded = if self.decode_han {
+                    decode(body)
+                } else {
+                    Cow::Borrowed(body)
+                };
+                let joined = previous.filter(|_| decoded.starts_with(han));
+                if let Some(prev) = joined {
                     edits.push(Edit::new(prev, offset, ""));
                 } else if let Some(indent) = self.indent {
                     if &source[start..offset] != indent {
                         edits.push(Edit::new(start, offset, indent));
                     }
                 }
-                self.inline(body, offset, nl, &mut edits);
+                // 实体展开后行内坐标已改变；仅这些行合并成原文坐标的一次替换。
+                let mut rendered = decoded;
+                if matches!(rendered, Cow::Owned(_)) || self.join_after.is_some() {
+                    let mut local = Vec::new();
+                    self.inline(&rendered, 0, nl, &mut local);
+                    if !local.is_empty() {
+                        rendered = Cow::Owned(apply_edits(&rendered, &local)?);
+                    }
+                    if rendered != body {
+                        edits.push(Edit::new(offset, offset + body.len(), rendered.as_ref()));
+                    }
+                } else {
+                    self.inline(body, offset, nl, &mut edits);
+                }
+                if let Some(limit) = self.join_after {
+                    // 只看分句后的末段。已接入长行的短片段可继续接，避免第二次再吞一行。
+                    let last = rendered
+                        .rsplit('\n')
+                        .next()
+                        .unwrap()
+                        .trim_start_matches(SPACE);
+                    let continued = joined.is_some() && !rendered.contains('\n');
+                    if last.ends_with(han)
+                        && !last.contains(['“', '「', '『', '"'])
+                        && (continued || last.chars().count() > limit)
+                    {
+                        join_from = Some(
+                            start
+                                + if self.trim_trailing {
+                                    line.len()
+                                } else {
+                                    trimmed.len()
+                                },
+                        );
+                    }
+                }
             }
             if self.trim_trailing && trimmed.len() < line.len() {
                 edits.push(Edit::new(start + trimmed.len(), start + line.len(), ""));
             }
-            join_from = (prose
-                && body.ends_with(han)
-                && self.join_after.is_some_and(|n| body.chars().count() > n))
-            .then_some(start + line.len());
             start += raw.len();
         }
         let output = apply_edits(source, &edits)?;
@@ -159,7 +250,8 @@ impl FormatOptions<'_> {
 
     fn inline(&self, body: &str, base: usize, nl: &str, edits: &mut Vec<Edit>) {
         if !self.compact_han
-            && !self.decode_han
+            && !self.normalize_ellipsis
+            && !self.normalize_dash
             && !self.split_sentences
             && !self.restore_mask
             && self.punctuation == Punctuation::Keep
@@ -185,20 +277,29 @@ impl FormatOptions<'_> {
                     .unwrap_or(rest.len());
                 continue;
             }
-            if matches!(c, '&' | '＆' | '#' | '＃') {
-                if let Some(cap) = ENTITY.captures(rest) {
-                    end = i + cap[0].len();
-                    if self.decode_han {
-                        if let Some(ch) = cap[1]
-                            .parse()
-                            .ok()
-                            .and_then(char::from_u32)
-                            .filter(|&ch| han(ch))
-                        {
-                            edits.push(Edit::new(base + i, base + end, ch.to_string()));
-                        }
+            let dots = self.normalize_ellipsis && DOTS.contains(&c);
+            if dots || (self.normalize_dash && DASHES.contains(&c)) {
+                let symbols = if dots { DOTS } else { DASHES };
+                let stop = body.len() - rest.trim_start_matches(symbols).len();
+                let run = &body[i..stop];
+                let enough = if dots {
+                    run.contains('…') || run.chars().count() >= 3
+                } else {
+                    stop > end
+                };
+                if enough {
+                    let next = body[stop..].chars().next();
+                    let target = if dots { "……" } else { "——" };
+                    if run != target
+                        && (before.is_some_and(han) || next.is_some_and(han))
+                        && ![before, next]
+                            .into_iter()
+                            .flatten()
+                            .any(|ch| ch.is_ascii_alphanumeric())
+                    {
+                        edits.push(Edit::new(base + i, base + stop, target));
                     }
-                    i = end;
+                    i = stop;
                     continue;
                 }
             }
@@ -217,7 +318,13 @@ impl FormatOptions<'_> {
                     edits.push(Edit::new(base + i, base + end, ""));
                 }
             } else {
-                let new = convert(c, before, after, self.punctuation);
+                // “甲。ABC”分句后右侧不再是字母；按分句后的上下文转换，避免下次才变成半角。
+                let right = if self.split_sentences && c == '。' && after != Some('。') {
+                    None
+                } else {
+                    after
+                };
+                let new = convert(c, before, right, self.punctuation);
                 if new != c {
                     edits.push(Edit::new(base + i, base + end, new.to_string()));
                 }

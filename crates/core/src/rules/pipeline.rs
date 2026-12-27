@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rayon::prelude::*;
 
-use super::engine::{CompiledRule, Mode, RuleInput};
+use super::engine::{ByteRange, CompiledRule, Mode, RuleInput};
 use super::literal::LiteralRemover;
 use crate::diff::{edit::apply_edit_refs, Edit, UndoStack};
 use crate::{Error, Result};
@@ -15,9 +15,25 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PipelineStats {
     pub literal_hits: usize,
+    /// 仅计编辑候选，不含高亮。
     pub candidates: usize,
     pub applied: usize,
     pub conflicts: usize,
+    /// 包括超过预览取样上限的全部只读命中。
+    pub highlights: usize,
+    /// 已接受的正则编辑中，实际替换结果为空的数量。
+    pub deletions: usize,
+}
+
+const MAX_HIGHLIGHTS: usize = 256;
+const MAX_EXAMPLES: usize = 32;
+
+/// 只读命中。坐标相对字面删除后的正则阶段输入，而非最终结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Highlight<'a> {
+    pub index: usize,
+    pub name: &'a str,
+    pub range: ByteRange,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +102,8 @@ pub struct PipelinePreview<'a> {
     result: PipelineResult,
     candidates: Vec<Candidate<'a>>,
     regex_order: Vec<usize>,
+    highlights: Vec<Highlight<'a>>,
+    examples: Vec<String>,
 }
 
 impl<'a> PipelinePreview<'a> {
@@ -102,11 +120,34 @@ impl<'a> PipelinePreview<'a> {
         &self.candidates
     }
 
-    /// 显式确认：只回放预览选定的编辑，不重新扫描规则。过期或失败时栈不变。
-    pub fn confirm_apply(&self, current: &str, stack: &mut UndoStack) -> Result<String> {
-        if current != self.original {
-            return Err(Error::Edit("预览已过期，请基于当前文本重新预览".into()));
+    /// 按规则及匹配顺序保留前 256 个区间，总数见 `stats().highlights`。
+    pub fn highlights(&self) -> &[Highlight<'a>] {
+        &self.highlights
+    }
+
+    pub fn summary(&self) -> String {
+        let s = self.stats();
+        let mut summary = format!(
+            "字面删除 {} 处，正则替换 {} 处，正则删除 {} 处，高亮 {} 处，冲突 {} 处",
+            s.literal_hits,
+            s.applied - s.deletions,
+            s.deletions,
+            s.highlights,
+            s.conflicts
+        );
+        if self.candidates.is_empty() || self.original == self.text() {
+            summary.push_str("（正文无修改）");
         }
+        summary
+    }
+
+    /// 交错展示字面编辑、正则候选及只读命中，最多 32 条。位置为各阶段 UTF-8 字节区间。
+    pub fn examples(&self, limit: usize) -> Vec<String> {
+        self.examples[..limit.min(self.examples.len())].to_vec()
+    }
+
+    /// 两组编辑依次回放，各自按该阶段输入坐标升序排列，空阶段也保留。
+    pub fn stages(&self) -> Vec<Vec<Edit>> {
         let literals = self.candidates[..self.stats().literal_hits]
             .iter()
             .map(|c| c.edit.clone());
@@ -114,8 +155,82 @@ impl<'a> PipelinePreview<'a> {
             .regex_order
             .iter()
             .map(|&i| self.candidates[i].edit.clone());
-        stack.apply_stages(current, [literals.collect(), regex.collect()])
+        vec![literals.collect(), regex.collect()]
     }
+
+    /// 显式确认：只回放预览选定的编辑，不重新扫描规则。过期或失败时栈不变。
+    pub fn confirm_apply(&self, current: &str, stack: &mut UndoStack) -> Result<String> {
+        if current != self.original {
+            return Err(Error::Edit("预览已过期，请基于当前文本重新预览".into()));
+        }
+        if self.candidates.is_empty() {
+            return Ok(current.to_owned());
+        }
+        stack.apply_stages(current, self.stages())
+    }
+}
+
+// 在释放正则阶段输入前截取短样例，不为 UI 保留另一份全书或复制整个长匹配。
+fn collect_examples(
+    original: &str,
+    subject: &str,
+    literals: &[Candidate<'_>],
+    regex: &[Candidate<'_>],
+    highlights: &[Highlight<'_>],
+) -> Vec<String> {
+    fn clip(text: &str) -> String {
+        let mut chars = text.chars();
+        let mut short: String = chars.by_ref().take(24).collect();
+        if chars.next().is_some() {
+            short.push('…');
+        }
+        short.replace('\r', "\\r").replace('\n', "\\n")
+    }
+
+    let describe = |c: &Candidate<'_>| {
+        let (start, end) = (c.edit.start, c.edit.end);
+        let (input, label) = match c.source {
+            CandidateSource::Literal { .. } => (original, "字面删除".to_owned()),
+            CandidateSource::Regex { name, .. } => {
+                let action = if c.edit.new.is_empty() {
+                    "正则删除"
+                } else {
+                    "正则替换"
+                };
+                (subject, format!("{action}「{}」", clip(name)))
+            }
+        };
+        let status = if c.conflict_with.is_some() {
+            "（冲突未应用）"
+        } else {
+            ""
+        };
+        format!(
+            "{label} {start}..{end}{status}：「{}」→「{}」",
+            clip(&input[start..end]),
+            clip(&c.edit.new)
+        )
+    };
+    let mut literal = literals.iter().map(describe);
+    let mut edits = regex.iter().map(describe);
+    let mut hits = highlights.iter().map(|h| {
+        let ByteRange { start, end } = h.range;
+        format!(
+            "高亮「{}」 {start}..{end}：「{}」",
+            clip(h.name),
+            clip(&subject[start..end])
+        )
+    });
+    let mut examples = Vec::new();
+    while examples.len() < MAX_EXAMPLES {
+        let batch = [literal.next(), edits.next(), hits.next()];
+        if batch.iter().all(Option::is_none) {
+            break;
+        }
+        let remaining = MAX_EXAMPLES - examples.len();
+        examples.extend(batch.into_iter().flatten().take(remaining));
+    }
+    examples
 }
 
 /// 已接受区间互不重叠，只需检查邻居。零宽占据所在点：同起点、区间内部冲突，
@@ -207,24 +322,45 @@ impl Pipeline {
         };
         let subject = phase1.as_deref().unwrap_or(text);
         check()?;
-        let per_rule: Vec<Vec<Edit>> = {
+        let mut highlights = Vec::new();
+        let mut highlight_count = 0;
+        let edits_by_rule: Vec<(usize, Vec<Edit>)> = {
             // 共享按需构建的 CRLF 视图；扫描完成即释放。
             let input = RuleInput::new(subject);
-            self.rules
-                .par_iter()
-                .map(|rule| {
-                    let deadline = per_rule
-                        .and_then(|duration| std::time::Instant::now().checked_add(duration));
-                    rule.collect_until(&input, cancelled, deadline)
+            let deadline = || per_rule.and_then(|d| std::time::Instant::now().checked_add(d));
+            // 高亮串行流式取样，整个预览共用一个上限，不为每条规则启动全书并行扫描。
+            let mut editing = Vec::new();
+            for (index, rule) in self.rules.iter().enumerate() {
+                if rule.mode != Mode::Highlight {
+                    editing.push((index, rule));
+                    continue;
+                }
+                rule.scan_ranges_until(&input, cancelled, deadline(), |range| {
+                    highlight_count += 1;
+                    if highlights.len() < MAX_HIGHLIGHTS {
+                        highlights.push(Highlight {
+                            index,
+                            name: &rule.name,
+                            range,
+                        });
+                    }
+                })?;
+            }
+            editing
+                .into_par_iter()
+                .map(|(index, rule)| {
+                    let edits = rule.collect_until(&input, cancelled, deadline())?;
+                    Ok((index, edits))
                 })
                 .collect::<Result<_>>()?
         };
         check()?;
-        candidates.reserve(per_rule.iter().map(Vec::len).sum());
+        candidates.reserve(edits_by_rule.iter().map(|(_, edits)| edits.len()).sum());
 
         // 按优先级决定去留，而非按起点；被拒的候选不阻挡后续规则。
         let mut accepted = BTreeMap::new();
-        for (index, edits) in per_rule.into_iter().enumerate() {
+        let mut deletions = 0;
+        for (index, edits) in edits_by_rule {
             let rule = &self.rules[index];
             let source = CandidateSource::Regex {
                 index,
@@ -239,6 +375,9 @@ impl Pipeline {
                 let mut candidate = Candidate::new(source, edit, matched, hits);
                 candidate.conflict_with = conflict(&accepted, &candidates, &candidate.edit);
                 if candidate.conflict_with.is_none() {
+                    if candidate.edit.new.is_empty() {
+                        deletions += 1;
+                    }
                     accepted.insert(candidate.edit.start, candidates.len());
                 }
                 candidates.push(candidate);
@@ -251,7 +390,11 @@ impl Pipeline {
             candidates: total,
             applied: regex_order.len(),
             conflicts: total - regex_order.len(),
+            highlights: highlight_count,
+            deletions,
         };
+        let (literals, regex) = candidates.split_at(literal_hits);
+        let examples = collect_examples(text, subject, literals, regex, &highlights);
         let output = if regex_order.is_empty() {
             phase1.unwrap_or_else(|| text.to_owned())
         } else {
@@ -266,6 +409,8 @@ impl Pipeline {
             },
             candidates,
             regex_order,
+            highlights,
+            examples,
         })
     }
 }
@@ -324,6 +469,141 @@ mod tests {
         assert_eq!(stack.undo_len(), 1);
         assert_eq!(stack.undo(&applied).unwrap().unwrap(), src);
         assert_eq!(stack.redo(src).unwrap().unwrap(), applied);
+    }
+
+    #[test]
+    fn highlights_use_regex_input_and_never_compete_with_edits() {
+        let pipe = Pipeline::new()
+            .with_literal(LiteralRemover::new(&["广".into()]))
+            .push(cr("跨区", "甲乙", None))
+            .push(Rule::delete("删除", "乙").compile().unwrap())
+            .push(cr("重叠", "乙", None))
+            .push(cr("替换", "甲", Some("新字")))
+            .push(Rule::delete("被拒", "甲").compile().unwrap())
+            .push(cr("空替换", "丙", Some("")));
+        let src = "广甲乙丙";
+        let preview = pipe.preview(src).unwrap();
+        assert_eq!(preview.text(), "新字");
+        assert_eq!(
+            preview.highlights(),
+            &[
+                Highlight {
+                    index: 0,
+                    name: "跨区",
+                    range: ByteRange { start: 0, end: 6 }
+                },
+                Highlight {
+                    index: 2,
+                    name: "重叠",
+                    range: ByteRange { start: 3, end: 6 }
+                },
+            ]
+        );
+        assert_eq!(
+            preview.stats(),
+            PipelineStats {
+                literal_hits: 1,
+                candidates: 4,
+                applied: 3,
+                conflicts: 1,
+                highlights: 2,
+                deletions: 2,
+            }
+        );
+        assert_eq!(
+            preview.summary(),
+            "字面删除 1 处，正则替换 1 处，正则删除 2 处，高亮 2 处，冲突 1 处"
+        );
+        assert_eq!(
+            preview.stages(),
+            vec![
+                vec![Edit::new(0, 3, "")],
+                vec![
+                    Edit::new(0, 3, "新字"),
+                    Edit::new(3, 6, ""),
+                    Edit::new(6, 9, "")
+                ],
+            ]
+        );
+        assert!(preview.examples(0).is_empty());
+        let samples = preview.examples(3);
+        assert_eq!(samples.len(), 3);
+        assert!(samples[0].contains('广'));
+        assert!(
+            samples[2].contains("跨区")
+                && samples[2].contains("0..6")
+                && samples[2].contains("甲乙")
+        );
+        let all = preview.examples(usize::MAX).join("\n");
+        assert!(all.contains("「甲」→「新字」") && all.contains("冲突未应用"));
+        let mut stack = UndoStack::new();
+        let applied = preview.confirm_apply(src, &mut stack).unwrap();
+        assert_eq!(applied, preview.text());
+        assert_eq!(stack.undo(&applied).unwrap().unwrap(), src);
+    }
+
+    #[test]
+    fn highlight_only_maps_legacy_and_zero_width_without_undo() {
+        let mut legacy = Rule::highlight("旧式", r"乙\r\n");
+        legacy.dialect = crate::rules::Dialect::TxtFormat;
+        let pipe = Pipeline::new()
+            .push(legacy.compile().unwrap())
+            .push(cr("定位", "(?=乙)", None));
+        let src = "甲\n乙\n";
+        let preview = pipe.preview(src).unwrap();
+        assert_eq!(preview.text(), src);
+        assert_eq!(
+            preview.highlights()[0].range,
+            ByteRange { start: 4, end: 8 }
+        );
+        assert_eq!(
+            preview.highlights()[1].range,
+            ByteRange { start: 4, end: 4 }
+        );
+        assert_eq!(
+            preview.stats(),
+            PipelineStats {
+                highlights: 2,
+                ..Default::default()
+            }
+        );
+        assert!(preview.summary().contains("无修改"));
+        assert!(preview.candidates().is_empty());
+        assert_eq!(preview.stages(), vec![Vec::<Edit>::new(), vec![]]);
+        let mut stack = UndoStack::new();
+        assert!(preview.confirm_apply("过期", &mut stack).is_err());
+        assert_eq!(preview.confirm_apply(src, &mut stack).unwrap(), src);
+        assert!(!stack.can_undo());
+    }
+
+    #[test]
+    fn highlight_sampling_is_global_but_counts_are_complete() {
+        let pipe = Pipeline::new()
+            .push(cr("整段", "甲+", None))
+            .push(cr("逐字", "甲", None))
+            .push(cr("再次", "甲", None));
+        let src = "甲".repeat(10_000);
+        let preview = pipe.preview(&src).unwrap();
+        assert_eq!(preview.stats().highlights, 20_001);
+        assert_eq!(preview.highlights().len(), MAX_HIGHLIGHTS);
+        let examples = preview.examples(usize::MAX);
+        assert_eq!(examples.len(), MAX_EXAMPLES);
+        assert!(examples[0].contains('…') && examples[0].len() < 256);
+    }
+
+    #[test]
+    fn highlights_obey_scan_limits() {
+        let pipe = Pipeline::new().push(cr("检查", ".", None));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(pipe
+            .preview_with_limits("甲", Some(&cancelled), None)
+            .is_err());
+        let err = pipe
+            .preview_with_limits("甲", None, Some(std::time::Duration::ZERO))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::RegexRun { rule, message } if rule == "检查" && message.contains("超时"))
+        );
     }
 
     #[test]

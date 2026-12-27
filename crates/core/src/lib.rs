@@ -21,11 +21,14 @@
 //! - 光标/选区/高亮一律 **UTF-8 字节偏移**，仅在最外层与 IME/平台交互做 UTF-16 换算。
 //! - 法律边界：只复用事实性规则/格式/行为规格，全部代码 Rust 重写，不搬运反编译代码。
 
+pub mod automation;
 pub mod batch;
 pub mod chapter;
 pub mod diff;
+pub mod document;
 pub mod epub;
 pub mod epub_style;
+pub mod heading;
 pub mod kindle;
 pub mod legacy_import;
 pub mod model;

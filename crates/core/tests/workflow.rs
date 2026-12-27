@@ -51,8 +51,8 @@ fn full_workflow_self_made() {
         include_ncx: true,
     };
     let out = tmp.path().join("export");
-    let b = chapter::split(&text, "测试书", Some("测试甲"), None).unwrap();
-    publication::export_with_options(&b, &out, &[], None, &opts).unwrap();
+    // 手工合并的章体仍含原始标题行；导出不能重新分章。
+    publication::export_with_options(&book.as_book(), &out, &[], None, &opts).unwrap();
     let epub = std::fs::read(out.join("book.epub")).unwrap();
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(epub)).unwrap();
     let mut opf = String::new();
@@ -64,20 +64,40 @@ fn full_workflow_self_made() {
     assert!(opf.contains("cover-image"));
     let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
     assert!(names.iter().any(|n| n == "OEBPS/nav.xhtml"));
-    assert!(names.iter().any(|n| n.starts_with("OEBPS/cover.")));
+    assert!(names.iter().any(|n| n == "OEBPS/cover.png"));
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.starts_with("OEBPS/chapter"))
+            .count(),
+        n0 - 1
+    );
+    let mut nav = String::new();
+    zip.by_name("OEBPS/nav.xhtml")
+        .unwrap()
+        .read_to_string(&mut nav)
+        .unwrap();
+    assert!(nav.contains("第一卷 合集"));
+    assert!(!nav.contains("第1章 起"));
 
     // 4. 项目存档/恢复
     let meta = EncodingMeta {
         encoding: text::Encoding::Utf8,
         has_bom: false,
     };
-    let proj =
-        Project::from_source_text(&text, "测试书", Some("测试甲"), rules.clone(), meta, None)
-            .unwrap();
+    let proj = Project::from_book(
+        book.clone(),
+        rules.clone(),
+        Default::default(),
+        meta,
+        text::Newline::Lf,
+        None,
+    );
     let pp = tmp.path().join("book.ngproj");
     proj.save(&pp).unwrap();
     let loaded = Project::load(&pp).unwrap();
     assert_eq!(loaded.book.to_text(), text);
+    assert_eq!(loaded.book, book);
     assert_eq!(loaded.rules.rules.len(), rules.rules.len());
 
     // 5. 批处理（EPUB-only）
@@ -104,8 +124,8 @@ fn txt_export_renumber_nested_toc() {
     // 重编号
     let mut book = OwnedBook::from_text("第1章 起\n甲\n第2章 承\n乙\n", "书", None, None).unwrap();
     book.renumber("第", "章");
-    assert_eq!(book.chapters[0].title, "第1章");
-    assert_eq!(book.chapters[1].title, "第2章");
+    assert_eq!(book.chapters[0].title, "第1章 起");
+    assert_eq!(book.chapters[1].title, "第2章 承");
     // 导出 TXT（GB18030 + CRLF）
     let p = tmp.path().join("out.txt");
     let meta = EncodingMeta {

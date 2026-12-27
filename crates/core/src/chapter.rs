@@ -20,8 +20,6 @@ pub struct Chapter<'a> {
     pub heading: Option<&'a str>,
 }
 
-const DEFAULT_PATTERN: &str = r"^(?:第\s*[0-9０-９零〇一二三四五六七八九十百千万两兩]+\s*[章节節卷回篇部集]|(?i:chapter)\s*[0-9０-９]+\b)";
-
 /// 默认和自定义正则都在去掉首尾空白的非空行上从行首匹配，不要求匹配整行。
 /// 自定义规则完全替代默认规则。首个标题前只要有字节（即使仅空行）就保留为“序”。
 pub fn split<'a>(
@@ -37,23 +35,15 @@ pub fn split<'a>(
     if text.trim().is_empty() {
         return Err(Error::Book("文本不能为空".into()));
     }
-    let regex = Regex::new(pattern.unwrap_or(DEFAULT_PATTERN))
+    let custom = pattern
+        .map(Regex::new)
+        .transpose()
         .map_err(|e| Error::Book(format!("分章正则编译失败: {e}")))?;
-    if regex.is_match("") {
+    if custom.as_ref().is_some_and(|re| re.is_match("")) {
         return Err(Error::Book(
             "分章正则不能匹配空串，请提供明确的标题条件".into(),
         ));
     }
-    let is_heading = |line: &str| {
-        let Some(m) = regex.find(line) else {
-            return false;
-        };
-        // 默认排除以章号起头的陈述句，但保留用冒号明确分隔的标题。
-        m.start() == 0
-            && (pattern.is_some()
-                || !line.ends_with('。')
-                || line[m.end()..].trim_start().starts_with(['：', ':']))
-    };
 
     let mut chapters = Vec::new();
     let mut heading: Option<&str> = None;
@@ -62,8 +52,11 @@ pub fn split<'a>(
     for raw in text.split_inclusive('\n') {
         let start = offset;
         offset += raw.len();
-        let line = raw.trim();
-        if line.is_empty() || !is_heading(line) {
+        let is_heading = match &custom {
+            Some(re) => re.find(raw.trim()).is_some_and(|m| m.start() == 0),
+            None => crate::heading::parse(raw).is_some_and(|h| h.split),
+        };
+        if !is_heading {
             continue;
         }
         if start > 0 {

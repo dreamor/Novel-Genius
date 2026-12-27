@@ -16,6 +16,7 @@ novel-genius-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 regex.workspace = true
+serde_json.workspace = true
 rfd = "0.15"
 
 # macOS 后端需 font-kit 才会启用 CoreText 文字渲染（与 gpui-probe 一致）。

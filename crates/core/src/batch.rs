@@ -1,13 +1,13 @@
 //! 批量校对 + 导出：逐文件 读取 → 严格解码 → LF 归一 → 保守元数据建议 →
-//! （规则库非空时）流水线校对 → 分章 → 导出到 `out_dir/<主名>/`。
+//! 分章 → 已授权规则（校验编辑边界）→ 按章排版 → 按选定样式导出到 `out_dir/<主名>/`。
 //!
 //! 输入只读，绝不写回；输出目录已存在时自动改用 `<主名>-2`、`<主名>-3`…
 //! 的新子目录，不覆盖旧结果。单个文件失败只记入报告，不中断整批。
 //! `formats` 为空且 `export_epub` 为 true 时只导出 EPUB，不依赖 Calibre。
 
 use crate::{
-    kindle::KindleFormat, model::OwnedBook, publication, rulelib::RuleLibrary, rules::Pipeline,
-    text, Result,
+    automation::Plan, document, epub::ExportOptions, kindle::KindleFormat, model::OwnedBook,
+    publication, rulelib::RuleLibrary, rules::Pipeline, text, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,35 +44,49 @@ pub struct BatchReport {
 pub fn run(
     job: &BatchJob,
     converter: Option<&Path>,
+    progress: impl FnMut(usize, usize, &str),
+) -> Vec<BatchReport> {
+    run_with_plan(
+        job,
+        converter,
+        &Plan::default(),
+        &ExportOptions::default(),
+        progress,
+    )
+}
+
+/// 与单本共用排版方案和 EPUB 样式；规则只编译一次，不隐式开启字典或导入规则。
+pub fn run_with_plan(
+    job: &BatchJob,
+    converter: Option<&Path>,
+    plan: &Plan,
+    options: &ExportOptions,
     mut progress: impl FnMut(usize, usize, &str),
 ) -> Vec<BatchReport> {
     let total = job.inputs.len();
     let mut reports = Vec::with_capacity(total);
-    // 规则只编译一次；编译失败时每个文件都得到同样的失败报告。
-    let pipeline = if !job.rules.rules.is_empty() || !job.rules.literals.is_empty() {
-        let (pipe, errs) = job.rules.to_pipeline();
-        if !errs.is_empty() {
-            let message = format!("规则编译失败: {}", errs.join("; "));
-            for (i, input) in job.inputs.iter().enumerate() {
-                let file = input.display().to_string();
-                progress(i, total, &file);
-                reports.push(BatchReport {
-                    file,
-                    ok: false,
-                    message: message.clone(),
-                    chapters: 0,
-                });
-            }
-            return reports;
-        }
-        Some(pipe)
+    let (pipe, errors) = job.rules.to_pipeline();
+    let pipeline = (pipe.rules_len() != 0
+        || (job.rules.literals_enabled && !job.rules.literals.is_empty()))
+    .then_some(pipe);
+    let invalid = if errors.is_empty() {
+        plan.validate().err().map(|e| e.to_string())
     } else {
-        None
+        Some(format!("规则编译失败: {}", errors.join("; ")))
     };
     for (i, input) in job.inputs.iter().enumerate() {
         let file = input.display().to_string();
         progress(i, total, &file);
-        match process_one(input, job, pipeline.as_ref(), converter) {
+        if let Some(message) = &invalid {
+            reports.push(BatchReport {
+                file,
+                ok: false,
+                message: message.clone(),
+                chapters: 0,
+            });
+            continue;
+        }
+        match process_one(input, job, pipeline.as_ref(), converter, plan, options) {
             Ok((chapters, message)) => reports.push(BatchReport {
                 file,
                 ok: true,
@@ -96,6 +110,8 @@ fn process_one(
     job: &BatchJob,
     pipeline: Option<&Pipeline>,
     converter: Option<&Path>,
+    plan: &Plan,
+    options: &ExportOptions,
 ) -> Result<(usize, String)> {
     let bytes = fs::read(input)?;
     let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
@@ -105,17 +121,19 @@ fn process_one(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "book".to_owned());
     let (title, author) = publication::suggest_metadata(&stem, &normalized);
-    let cleaned = match pipeline {
-        Some(pipe) => pipe.run(&normalized)?.text,
-        None => normalized,
-    };
-    let owned = OwnedBook::from_text(&cleaned, &title, author.as_deref(), None)?;
+    let mut owned = OwnedBook::from_text(&normalized, &title, author.as_deref(), None)?;
+    if let Some(pipe) = pipeline {
+        // 坐标相对各阶段输入；与单本预览一样拒绝跨标题、正文或章节边界的编辑。
+        let preview = pipe.preview(&normalized)?;
+        owned = document::apply_stages(&owned, &preview.stages())?;
+    }
+    plan.apply(&mut owned)?;
     let chapters = owned.chapters.len();
     if !job.export_epub && job.formats.is_empty() {
         return Ok((chapters, format!("校对完成（未导出），{chapters} 章")));
     }
     let dir = fresh_output_dir(&job.out_dir, &stem);
-    publication::export(&owned.as_book(), &dir, &job.formats, converter)?;
+    publication::export_with_options(&owned.as_book(), &dir, &job.formats, converter, options)?;
     Ok((chapters, format!("已导出到 {}", dir.display())))
 }
 
@@ -150,7 +168,10 @@ mod tests {
     }
 
     fn proofread_rules() -> RuleLibrary {
-        let mut rules = RuleLibrary::default();
+        let mut rules = RuleLibrary {
+            literals_enabled: true,
+            ..RuleLibrary::default()
+        };
         rules.literals.push("广告".into());
         rules.rules.push(RuleEntry {
             name: "问候".into(),

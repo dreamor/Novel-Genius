@@ -169,15 +169,32 @@ impl CompiledRule {
 
     pub fn find_ranges(&self, text: &str) -> Result<Vec<ByteRange>> {
         let mut ranges = Vec::new();
+        self.scan_ranges_until(&RuleInput::new(text), None, None, |range| {
+            ranges.push(range)
+        })?;
+        Ok(ranges)
+    }
+
+    /// 逐个交付原文区间，供流水线共享 CRLF 视图并在取样上限后只计数。
+    pub(crate) fn scan_ranges_until(
+        &self,
+        input: &RuleInput<'_>,
+        cancelled: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        mut emit: impl FnMut(ByteRange),
+    ) -> Result<()> {
         self.scan(
-            &RuleInput::new(text),
-            ScanOptions::default(),
+            input,
+            ScanOptions {
+                cancelled,
+                deadline,
+                scope: None,
+            },
             |range, _, _, _| {
-                ranges.push(range);
+                emit(range);
                 Ok(())
             },
-        )?;
-        Ok(ranges)
+        )
     }
 
     pub fn is_match(&self, text: &str) -> Result<bool> {

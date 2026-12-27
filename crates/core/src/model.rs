@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedChapter {
     pub title: String,
     pub heading: Option<String>,
@@ -21,7 +21,7 @@ fn default_level() -> u8 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedBook {
     pub title: String,
     pub author: Option<String>,
@@ -30,22 +30,7 @@ pub struct OwnedBook {
 
 /// 由标题文本推断层级。
 pub fn detect_level(title: &str) -> u8 {
-    let t = title.trim();
-    if regex::Regex::new(
-        r"^(第\s*[0-9０-９零〇一二三四五六七八九十百千]+\s*[卷部篇集]|(?i:volume|part)\s*[0-9]+)",
-    )
-    .unwrap()
-    .is_match(t)
-    {
-        0
-    } else if regex::Regex::new(r"^第\s*[0-9０-９零〇一二三四五六七八九十百千]+\s*[节節]")
-        .unwrap()
-        .is_match(t)
-    {
-        2
-    } else {
-        1
-    }
+    crate::heading::parse(title).map_or(1, |h| h.level())
 }
 
 impl OwnedBook {
@@ -177,8 +162,44 @@ impl OwnedBook {
         if from >= self.chapters.len() || to >= self.chapters.len() {
             return Err(Error::Book("章节索引越界".into()));
         }
+        if from == to {
+            return Ok(());
+        }
         let c = self.chapters.remove(from);
         self.chapters.insert(to, c);
+        // 原末章进入书中时，补齐新边界（包括只有标题、无正文的末章）。
+        let last = self.chapters.len() - 1;
+        let displaced = if from == last {
+            to
+        } else if to == last {
+            last - 1
+        } else {
+            return Ok(());
+        };
+        let next = &self.chapters[displaced + 1];
+        let next_crlf = next
+            .heading
+            .as_deref()
+            .unwrap_or(&next.body)
+            .contains("\r\n");
+        let c = &mut self.chapters[displaced];
+        let eol = if c.heading.as_deref().is_some_and(|h| h.ends_with("\r\n"))
+            || c.body.contains("\r\n")
+            || (c.body.is_empty() && next_crlf)
+        {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if c.body.is_empty() {
+            if let Some(h) = &mut c.heading {
+                if !h.ends_with('\n') {
+                    h.push_str(eol);
+                }
+            }
+        } else if !c.body.ends_with('\n') {
+            c.body.push_str(eol);
+        }
         Ok(())
     }
 
@@ -187,8 +208,19 @@ impl OwnedBook {
             .chapters
             .get_mut(i)
             .ok_or_else(|| Error::Book("章节索引越界".into()))?;
-        c.title = title.trim().to_owned();
-        c.level = detect_level(&c.title);
+        if title.trim().is_empty() || title.contains(['\r', '\n']) {
+            return Err(Error::Book("章节标题须为非空单行".into()));
+        }
+        let title = title.trim();
+        // 显式改名也可为原先没有物理标题的手工边界创建标题，绝不替换正文首行。
+        let eol = match &c.heading {
+            Some(raw) => crate::heading::ending(raw),
+            None if c.body.contains("\r\n") => "\r\n",
+            None => "\n",
+        };
+        c.heading = Some(format!("{title}{eol}"));
+        c.title = title.to_owned();
+        c.level = detect_level(title);
         Ok(())
     }
 
@@ -236,40 +268,17 @@ impl OwnedBook {
         Ok(())
     }
 
-    /// 批量重编号：对 level==1 的章按顺序重写标题为 `prefix+n+suffix`，并同步标题行。
+    /// 兼容原入口：从 1 开始连续编号，保留副标题和章/回类型。非法多行参数不修改原书。
     pub fn renumber(&mut self, prefix: &str, suffix: &str) {
-        let mut n = 1usize;
-        for c in &mut self.chapters {
-            if c.level == 1 {
-                c.title = format!("{prefix}{n}{suffix}");
-                if c.heading.is_some() {
-                    c.heading = Some(format!("{}\n", c.title));
-                }
-                n += 1;
-            }
-        }
+        let _ = crate::heading::renumber_with(self, 1, false, prefix, suffix);
     }
 
-    /// 校验告警：重复标题、空章、过长/过短。
+    /// 旧入口保留字符串返回值；需要位置及类别时使用 `heading::analyze`。
     pub fn warnings(&self) -> Vec<String> {
-        let mut w = Vec::new();
-        let mut seen = std::collections::HashMap::new();
-        for (i, c) in self.chapters.iter().enumerate() {
-            *seen.entry(c.title.clone()).or_insert(0usize) += 1;
-            if c.body.trim().is_empty() {
-                w.push(format!("第 {} 章「{}」为空章", i + 1, c.title));
-            }
-            let n = c.body.chars().count();
-            if n > 20000 {
-                w.push(format!("第 {} 章「{}」过长（{n} 字）", i + 1, c.title));
-            }
-        }
-        for (t, n) in seen {
-            if n > 1 {
-                w.push(format!("标题「{t}」重复 {n} 次"));
-            }
-        }
-        w
+        crate::heading::analyze(self)
+            .into_iter()
+            .map(|issue| issue.message)
+            .collect()
     }
 }
 

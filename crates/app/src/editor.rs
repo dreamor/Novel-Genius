@@ -169,10 +169,13 @@ impl MultiEditor {
     pub fn value(&self) -> &str {
         &self.content
     }
+    pub fn composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
+    /// 每次绑定都重置草稿历史；同文的两章也不能共用撤销记录。
     pub fn set_value(&mut self, text: String, cx: &mut Context<Self>) {
-        if text == self.content {
-            return;
-        }
+        self.scroll = ScrollHandle::new();
         self.content = text;
         self.marked_range = None;
         let len = self.content.len();
