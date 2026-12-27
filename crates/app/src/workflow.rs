@@ -378,6 +378,16 @@ impl AppView {
         let reset = self.reset_volume;
         self.chapter_op(|b| heading::renumber(b, start, reset), cx);
     }
+    pub(super) fn reorder_chapters(&mut self, cx: &mut Context<Self>) {
+        // 只按已解析章号稳定重排卷内章/回；卷、序/番外与手工边界不动，正文一个字不改。
+        self.chapter_op(
+            |b| {
+                heading::reorder(b)?;
+                Ok(())
+            },
+            cx,
+        );
+    }
     pub(super) fn resplit_pattern(&mut self, cx: &mut Context<Self>) {
         let p = self.chapter_pattern.read(cx).value().trim().to_owned();
         let a = self.chapter_additional.read(cx).value().trim().to_owned();
@@ -422,9 +432,17 @@ impl AppView {
         );
     }
     pub(super) fn resplit_length(&mut self, cx: &mut Context<Self>) {
+        let Ok(n) = self.split_size.read(cx).value().trim().parse::<usize>() else {
+            self.report("请输入每章字数（正整数）", cx);
+            return;
+        };
+        if n == 0 {
+            self.report("每章字数必须大于 0", cx);
+            return;
+        }
         self.chapter_op(
             |b| {
-                *b = OwnedBook::split_by_length(&b.to_text(), &b.title, b.author.as_deref(), 3000)?;
+                *b = OwnedBook::split_by_length(&b.to_text(), &b.title, b.author.as_deref(), n)?;
                 Ok(())
             },
             cx,

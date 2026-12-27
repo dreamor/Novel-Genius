@@ -1,4 +1,6 @@
 //! 桌面工作区：唯一已确认文档、只读预览与章内草稿互相隔离。
+#![windows_subsystem = "windows"]
+
 mod editor;
 mod field;
 mod panels;
@@ -132,12 +134,15 @@ struct AppView {
     sandbox_sample: Entity<Field>,
     sandbox_out: String,
     split_line: Entity<Field>,
+    split_size: Entity<Field>,
     rename_field: Entity<Field>,
     renumber_start: Entity<Field>,
     reset_volume: bool,
     chapter_pattern: Entity<Field>,
     chapter_additional: Entity<Field>,
     issues: Vec<heading::Issue>,
+    chapter_chars: Vec<usize>,
+    flagged: std::collections::BTreeSet<usize>,
     stats: String,
     issue_page: usize,
     rule_page: usize,
@@ -173,6 +178,7 @@ impl AppView {
             replace_field: field("", "替换为（留空为删除）"),
             sandbox_sample: field("甲你好乙", "沙盒样本"),
             split_line: field("2", "拆分行号"),
+            split_size: field("3000", "每章字数"),
             rename_field: field("", "新章标题"),
             renumber_start: field("1", "起始章号"),
             chapter_pattern: field("", "自定义行首正则（可选）"),
@@ -200,6 +206,8 @@ impl AppView {
             sandbox_out: String::new(),
             reset_volume: false,
             issues: Vec::new(),
+            chapter_chars: Vec::new(),
+            flagged: std::collections::BTreeSet::new(),
             stats: String::new(),
             issue_page: 0,
             rule_page: 0,
@@ -311,12 +319,11 @@ impl AppView {
             return;
         };
         let book = l.doc.book();
-        self.issues = heading::analyze(book);
-        self.issue_page = 0;
-        self.match_count = None;
-        self.review_count = None;
+        let issues = heading::analyze(book);
+        let mut chapter_chars = Vec::with_capacity(book.chapters.len());
         let (mut chars, mut han, mut lines) = (0usize, 0usize, 0usize);
         for c in &book.chapters {
+            chapter_chars.push(c.body.chars().filter(|ch| !ch.is_whitespace()).count());
             for s in [c.heading.as_deref().unwrap_or_default(), &c.body] {
                 lines += s.lines().count();
                 for ch in s.chars() {
@@ -325,6 +332,33 @@ impl AppView {
                 }
             }
         }
+        use heading::IssueKind::*;
+        let mut flagged: std::collections::BTreeSet<usize> = issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    DuplicateNumber
+                        | DuplicateTitle
+                        | OutOfOrder
+                        | MissingNumber
+                        | Empty
+                        | TooShort
+                        | TooLong
+                        | NonStandard
+                )
+            })
+            .map(|i| i.index)
+            .collect();
+        for group in heading::duplicate_exact(book) {
+            flagged.extend(group);
+        }
+        self.issues = issues;
+        self.issue_page = 0;
+        self.chapter_chars = chapter_chars;
+        self.flagged = flagged;
+        self.match_count = None;
+        self.review_count = None;
         self.stats = format!(
             "{} 章 · {lines} 行 · {chars} 字符 · {han} 汉字",
             book.chapters.len()
@@ -414,25 +448,38 @@ impl AppView {
         if self.preview.is_some() {
             return base.child(self.preview_panel(cx));
         }
-        base.child(div().flex().flex_wrap().gap_1().flex_shrink_0().children(
-            Panel::ALL.into_iter().map(|p| {
-                let active = p == self.panel;
-                div()
-                    .id(p.label())
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(if active { 0x18342f } else { 0xeef2f0 }))
-                    .text_color(rgb(if active { 0xffffff } else { 0x21362e }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.panel = p;
-                        cx.notify();
-                    }))
-                    .child(p.label())
-            }),
-        ))
-        .child(self.render_panel(cx))
+        base.child(
+            div()
+                .id("tools_scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().flex().flex_wrap().gap_1().flex_shrink_0().children(
+                            Panel::ALL.into_iter().map(|p| {
+                                let active = p == self.panel;
+                                div()
+                                    .id(p.label())
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(if active { 0x18342f } else { 0xeef2f0 }))
+                                    .text_color(rgb(if active { 0xffffff } else { 0x21362e }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.panel = p;
+                                        cx.notify();
+                                    }))
+                                    .child(p.label())
+                            }),
+                        ))
+                        .child(self.render_panel(cx)),
+                ),
+        )
     }
     fn chapters(&self, cx: &mut Context<Self>) -> gpui::Div {
         let total = self.active().map_or(0, |b| b.chapters.len());
@@ -471,6 +518,8 @@ impl AppView {
                                     .preview
                                     .as_ref()
                                     .is_some_and(|p| p.changed.binary_search(&i).is_ok());
+                                let flagged = view.flagged.contains(&i);
+                                let chars = view.chapter_chars.get(i).copied().unwrap_or(0);
                                 let locked = view.edit_mode || view.busy;
                                 let mut row = div()
                                     .id(("chapter", i))
@@ -506,9 +555,21 @@ impl AppView {
                                             })),
                                     );
                                 }
-                                row = row.child(div().truncate().flex_1().min_w_0().child(
-                                    format!("{}{}", if changed { "● " } else { "" }, c.title),
-                                ));
+                                row = row
+                                    .child(div().truncate().flex_1().min_w_0().child(format!(
+                                        "{}{}{}",
+                                        if changed { "● " } else { "" },
+                                        if flagged { "??? " } else { "" },
+                                        c.title
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .pl_2()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(0x7b8f88))
+                                            .child(format!("{chars}")),
+                                    );
                                 rows.push(if locked {
                                     row
                                 } else {

@@ -248,3 +248,80 @@ fn pinyin_is_review_only_and_ignores_plain_english() {
     heading::normalize(&mut b, heading::NumberStyle::Keep).unwrap();
     assert_eq!(b.to_text(), before);
 }
+
+#[test]
+fn reorder_fixes_out_of_order_without_losing_any_body() {
+    let text = "第40章 甲\n四十\n第41章 乙\n四十一\n第42章 丙\n四十二\n第43章 丁\n四十三\n第42章 戊\n四十二下\n第43章 己\n四十三下\n";
+    let mut b = book(text);
+    assert_eq!(
+        heading::analyze(&b)
+            .iter()
+            .filter(|i| i.kind == OutOfOrder)
+            .count(),
+        1
+    );
+    let mut bodies_before: Vec<String> = b.chapters.iter().map(|c| c.body.clone()).collect();
+    bodies_before.sort();
+    let moved = heading::reorder(&mut b).unwrap();
+    assert!(moved > 0);
+    let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.trim()).collect();
+    assert_eq!(
+        titles,
+        [
+            "第40章 甲",
+            "第41章 乙",
+            "第42章 丙",
+            "第42章 戊",
+            "第43章 丁",
+            "第43章 己",
+        ]
+    );
+    let mut bodies_after: Vec<String> = b.chapters.iter().map(|c| c.body.clone()).collect();
+    bodies_after.sort();
+    assert_eq!(bodies_before, bodies_after);
+    assert_eq!(
+        heading::analyze(&b)
+            .iter()
+            .filter(|i| i.kind == OutOfOrder)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn reorder_keeps_anchors_and_sections_with_their_chapter() {
+    let text = "卷一 风\n序 引子\n引\n第2章 乙\n乙正文\n第二节 小\n小正文\n第1章 甲\n甲正文\n番外 春\n春正文\n";
+    let mut b = book(text);
+    let before: Vec<(String, String)> = b
+        .chapters
+        .iter()
+        .map(|c| (c.title.clone(), c.body.clone()))
+        .collect();
+    heading::reorder(&mut b).unwrap();
+    let after: Vec<(String, String)> = b
+        .chapters
+        .iter()
+        .map(|c| (c.title.clone(), c.body.clone()))
+        .collect();
+    assert_eq!(before.len(), after.len());
+    let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.trim()).collect();
+    assert_eq!(titles[0], "卷一 风");
+    assert_eq!(titles[1], "序 引子");
+    assert_eq!(titles[2], "第1章 甲");
+    assert_eq!(titles[3], "第2章 乙");
+    assert_eq!(titles[4], "第二节 小");
+    assert_eq!(titles[5], "番外 春");
+    assert_eq!(before.iter().filter(|s| s.1.contains("小正文")).count(), 1);
+}
+
+#[test]
+fn export_list_marks_suspicious_and_detects_exact_duplicates_only() {
+    let text = "第1章 甲\n正文甲\n第2章 乙\n正文乙\n第2章 乙\n正文乙\n第4章 丁\n\n";
+    let b = book(text);
+    assert_eq!(heading::duplicate_exact(&b), vec![vec![1, 2]]);
+    let list = heading::export_list(&b);
+    assert!(list.starts_with("顺序\t标题\t字数\t检查\n"));
+    assert!(list.contains("???"));
+    assert!(list.contains("完全重复的章（第 2、3 项）"));
+    assert!(list.contains("缺号：3"));
+}

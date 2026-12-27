@@ -1,5 +1,8 @@
 //! 分章、正文保护、标题整理和校验共享的行解析器。候选不等于切点，切点也不等于修改许可。
-use crate::{model::OwnedBook, Error, Result};
+use crate::{
+    model::{OwnedBook, OwnedChapter},
+    Error, Result,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -699,4 +702,150 @@ pub fn set_spacing(book: &mut OwnedBook, before: usize, after: usize) -> Result<
         book.chapters[i].body = out;
     }
     Ok(())
+}
+
+fn emit_sorted(
+    units: &[(Option<u64>, Vec<usize>)],
+    book: &OwnedBook,
+    out: &mut Vec<OwnedChapter>,
+    moved: &mut usize,
+) {
+    if units.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    // 章号升序；重号保持原相对顺序（sort_by_key 稳定）。
+    order.sort_by_key(|&k| (units[k].0.unwrap_or(u64::MAX), k));
+    for (pos, &k) in order.iter().enumerate() {
+        if pos != k {
+            *moved += 1;
+        }
+        for &idx in &units[k].1 {
+            out.push(book.chapters[idx].clone());
+        }
+    }
+}
+
+/// 按解析出的章号稳定重排卷内章/回（对应 txtFormat「重排章节顺序」）。
+/// 卷、序/番外/手工边界等无编号章作为锚点不移动；节随所属章移动；重号保持原相对顺序。
+/// 只移动整章（标题+正文），不改写任何正文；返回发生位移的单元数。
+pub fn reorder(book: &mut OwnedBook) -> Result<usize> {
+    let n = book.chapters.len();
+    let mut out = Vec::with_capacity(n);
+    let mut moved = 0;
+    let mut i = 0;
+    while i < n {
+        if book.chapters[i].level == 0 {
+            out.push(book.chapters[i].clone());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && book.chapters[i].level != 0 {
+            i += 1;
+        }
+        let seg = &book.chapters[start..i];
+        let mut units: Vec<(Option<u64>, Vec<usize>)> = Vec::new();
+        let mut anchor: Option<Vec<usize>> = None;
+        for (k, c) in seg.iter().enumerate() {
+            let idx = start + k;
+            if c.level == 2 && !units.is_empty() && anchor.is_none() {
+                units.last_mut().unwrap().1.push(idx);
+                continue;
+            }
+            let num = c
+                .heading
+                .as_deref()
+                .and_then(parse)
+                .filter(|h| h.kind == Kind::Chapter)
+                .and_then(|h| h.number);
+            if num.is_some() {
+                if let Some(a) = anchor.take() {
+                    out.extend(a.iter().map(|&j| book.chapters[j].clone()));
+                }
+                units.push((num, vec![idx]));
+            } else {
+                emit_sorted(&units, book, &mut out, &mut moved);
+                units.clear();
+                anchor.get_or_insert_with(Vec::new).push(idx);
+            }
+        }
+        emit_sorted(&units, book, &mut out, &mut moved);
+        if let Some(a) = anchor {
+            out.extend(a.iter().map(|&j| book.chapters[j].clone()));
+        }
+    }
+    book.chapters = out;
+    Ok(moved)
+}
+
+/// 找出标题与正文完全相同的重复章下标组（仅建议，不自动删除）。
+pub fn duplicate_exact(book: &OwnedBook) -> Vec<Vec<usize>> {
+    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, c) in book.chapters.iter().enumerate() {
+        groups
+            .entry((c.title.trim(), c.body.as_str()))
+            .or_default()
+            .push(i);
+    }
+    let mut out: Vec<Vec<usize>> = groups
+        .into_values()
+        .filter(|v| v.len() > 1)
+        .map(|mut v| {
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// 导出章节标题列表（对应 txtFormat「导出章节标题列表」与顺序列 `???` 告警）。
+/// 每行：`顺序<TAB>标题<TAB>字数<TAB>检查`，有重复/缺号/倒序/空章/过短过长/不规范时标记 `???`。
+pub fn export_list(book: &OwnedBook) -> String {
+    let issues = analyze(book);
+    let mut flagged: HashMap<usize, Vec<String>> = HashMap::new();
+    for issue in &issues {
+        use IssueKind::*;
+        let risky = matches!(
+            issue.kind,
+            DuplicateNumber
+                | DuplicateTitle
+                | OutOfOrder
+                | MissingNumber
+                | Empty
+                | TooShort
+                | TooLong
+                | NonStandard
+        );
+        if risky {
+            flagged
+                .entry(issue.index)
+                .or_default()
+                .push(issue.message.clone());
+        }
+    }
+    let mut out = String::from("顺序\t标题\t字数\t检查\n");
+    for entry in entries(book) {
+        let ord = entry
+            .heading
+            .as_ref()
+            .and_then(|h| h.number)
+            .map_or_else(String::new, |n| n.to_string());
+        let title = book.chapters[entry.index].title.replace(['\r', '\n'], " ");
+        let mark = match flagged.get(&entry.index) {
+            Some(v) => format!("??? {}", v.join("；").replace(['\r', '\n'], " ")),
+            None => String::new(),
+        };
+        out.push_str(&format!("{}\t{}\t{}\t{}\n", ord, title, entry.chars, mark));
+    }
+    for group in duplicate_exact(book) {
+        let list = group
+            .iter()
+            .map(|i| (i + 1).to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        out.push_str(&format!("\n完全重复的章（第 {list} 项）：仅建议人工核对\n"));
+    }
+    out
 }

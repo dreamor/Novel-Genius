@@ -302,6 +302,25 @@ impl AppView {
             },
         );
     }
+    /// 导出章节标题列表（顺序/标题/字数/检查标记），对应 txtFormat 的「导出章节标题列表」。
+    pub(super) fn export_chapter_list(&mut self, cx: &mut Context<Self>) {
+        self.choose(
+            rfd::AsyncFileDialog::new()
+                .add_filter("文本", &["txt"])
+                .set_file_name("章节标题列表.txt"),
+            true,
+            cx,
+            |v, path, cx| {
+                let Some(book) = v.current_book(cx) else {
+                    return;
+                };
+                match fs::write(&path, heading::export_list(&book).as_bytes()) {
+                    Ok(()) => v.report(format!("已导出章节标题列表：{}", path.display()), cx),
+                    Err(e) => v.report(format!("导出章节列表失败：{e}"), cx),
+                }
+            },
+        );
+    }
     pub(super) fn export_txt(&mut self, cx: &mut Context<Self>) {
         self.choose(
             rfd::AsyncFileDialog::new()

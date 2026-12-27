@@ -569,6 +569,17 @@ impl AppView {
         let ready = selected.is_some();
         let next = ready && i + 1 < count;
         column()
+            .child(heading("章节整理"))
+            .child(note(
+                "按章号稳定重排卷内章序（正文不变）；导出带 ??? 告警的章节清单。",
+            ))
+            .child(row().child(button(cx, "按章号重排", ready, Self::reorder_chapters)))
+            .child(row().child(button(
+                cx,
+                "导出章节标题列表",
+                ready,
+                Self::export_chapter_list,
+            )))
             .child(heading("章节检查"))
             .when_some(selected, |d, chapter| {
                 d.child(note(format!(
@@ -643,11 +654,10 @@ impl AppView {
             .child(self.chapter_pattern.clone())
             .child(note("附加分章表达式（EasyPub 风格），与主规则取并集。"))
             .child(self.chapter_additional.clone())
-            .child(
-                row()
-                    .child(button(cx, "按标题重分", ready, Self::resplit_pattern))
-                    .child(button(cx, "按长度均分", ready, Self::resplit_length)),
-            )
+            .child(row().child(button(cx, "按标题重分", ready, Self::resplit_pattern)))
+            .child(note("按指定字数均分（会重建手工边界）。"))
+            .child(self.split_size.clone())
+            .child(row().child(button(cx, "按长度均分", ready, Self::resplit_length)))
     }
 
     fn issue_list(&self, cx: &Context<Self>) -> gpui::Div {
