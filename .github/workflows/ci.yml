@@ -12,18 +12,20 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # 门控 ignored 测试（实书/Calibre/EPUBCheck）不在 CI 跑：无实物与外部工具，缺件不计为通过。
-  # 本仓库为 SHA-256 对象格式；checkout 前须令 git init 用 sha256，否则与远端算法不匹配。
+  # 本仓库为 SHA-256 对象格式；actions/checkout 默认以 sha1 init 会算法不匹配，
+  # 故改用手动 git clone（自动协商 sha256）。
 
 jobs:
   # macOS 桌面全量：格式 + clippy（含 app）+ 全部默认测试 + 打包冒烟。
   desktop-macos:
     runs-on: macos-latest
     steps:
-      - name: Configure git for SHA-256 repo
-        run: git config --global init.objectFormat sha256
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout (SHA-256 repo)
+        shell: bash
+        run: |
+          git config --global init.objectFormat sha256
+          git clone --depth 1 "https://github.com/${{ github.repository }}.git" .
+          git checkout --detach "${{ github.sha }}"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,11 +47,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Configure git for SHA-256 repo
-        run: git config --global init.objectFormat sha256
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout (SHA-256 repo)
+        shell: bash
+        run: |
+          git config --global init.objectFormat sha256
+          git clone --depth 1 "https://github.com/${{ github.repository }}.git" .
+          git checkout --detach "${{ github.sha }}"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -64,11 +67,12 @@ jobs:
     runs-on: windows-latest
     continue-on-error: true
     steps:
-      - name: Configure git for SHA-256 repo
-        run: git config --global init.objectFormat sha256
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout (SHA-256 repo)
+        shell: bash
+        run: |
+          git config --global init.objectFormat sha256
+          git clone --depth 1 "https://github.com/${{ github.repository }}.git" .
+          git checkout --detach "${{ github.sha }}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: build app (experimental)
