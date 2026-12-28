@@ -772,6 +772,11 @@ impl AppView {
         self.batch_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = self.batch_cancel.clone();
         self.batch_running = true;
+        let control = core::batch::BatchControl {
+            pinyin,
+            cancel,
+            retries: retry,
+        };
         self.work(
             "正在批量处理…",
             cx,
@@ -782,9 +787,7 @@ impl AppView {
                     &plan,
                     &options,
                     pairs,
-                    &pinyin,
-                    &cancel,
-                    retry,
+                    &control,
                     |_, _, _| {},
                 ))
             },
@@ -816,6 +819,17 @@ impl AppView {
         self.batch_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.report("已请求取消批处理（当前文件完成后停止）", cx);
+    }
+    /// 文件拖入窗口打开：仅接受 .txt / .ngproj，其余提示不支持。
+    pub(super) fn drop_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let ok = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("ngproj"));
+        if !ok {
+            self.report("拖入文件须为 .txt 或 .ngproj", cx);
+            return;
+        }
+        self.open(path, cx);
     }
     /// 在平台文件管理器中打开输出目录（macOS Finder / Windows 资源管理器）。
     pub(super) fn open_output_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {

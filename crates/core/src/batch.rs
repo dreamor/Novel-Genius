@@ -82,35 +82,50 @@ pub fn run_with_pairs(
         plan,
         options,
         pairs,
-        &[],
-        &AtomicBool::new(false),
-        0,
+        &BatchControl::default(),
         progress,
     )
 }
 
-/// 完整批处理：在 [`run_with_pairs`] 基础上支持用户拼音词表、协作取消与失败重试。
-/// - `pinyin`：用户确认的拼音→汉字词表（与单本/桌面同一 `Workflow::with_pinyin`）。
-/// - `cancel`：置 true 后不再开始新文件，剩余文件记为「已取消」；正在处理的当前文件不中断。
-/// - `retries`：单个文件失败后的额外重试次数（0 表示不重试）；重试期间仍响应取消。
-/// 规则只编译一次；输入只读；单文件失败/取消只记入报告，不 panic、不中断整批。
+/// 批处理控制项：用户拼音词表、协作取消标志、失败重试次数。
+#[derive(Clone)]
+pub struct BatchControl {
+    /// 用户确认的拼音→汉字词表（与单本/桌面同一 `Workflow::with_pinyin`）。
+    pub pinyin: Vec<(String, String)>,
+    /// 置 true 后不再开始新文件，剩余文件记为「已取消」；正在处理的当前文件不中断。
+    pub cancel: std::sync::Arc<AtomicBool>,
+    /// 单个文件失败后的额外重试次数（0 表示不重试）；重试期间仍响应取消。
+    pub retries: usize,
+}
+
+impl Default for BatchControl {
+    fn default() -> Self {
+        Self {
+            pinyin: Vec::new(),
+            cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            retries: 0,
+        }
+    }
+}
+
+/// 完整批处理：在 [`run_with_pairs`] 基础上支持用户拼音词表、协作取消与失败重试
+/// （见 [`BatchControl`]）。规则只编译一次；输入只读；单文件失败/取消只记入报告，
+/// 不 panic、不中断整批。
 pub fn run_controlled(
     job: &BatchJob,
     converter: Option<&Path>,
     plan: &Plan,
     options: &ExportOptions,
     pairs: Vec<(String, String)>,
-    pinyin: &[(String, String)],
-    cancel: &AtomicBool,
-    retries: usize,
+    control: &BatchControl,
     mut progress: impl FnMut(usize, usize, &str),
 ) -> Vec<BatchReport> {
     let total = job.inputs.len();
     let mut reports = Vec::with_capacity(total);
     let workflow =
-        Workflow::new(plan, &job.rules, pairs).map(|flow| flow.with_pinyin(pinyin.to_vec()));
+        Workflow::new(plan, &job.rules, pairs).map(|flow| flow.with_pinyin(control.pinyin.clone()));
     for (i, input) in job.inputs.iter().enumerate() {
-        if cancel.load(AtomicOrdering::Relaxed) {
+        if control.cancel.load(AtomicOrdering::Relaxed) {
             for remaining in &job.inputs[i..] {
                 reports.push(BatchReport {
                     file: remaining.display().to_string(),
@@ -129,7 +144,10 @@ pub fn run_controlled(
         };
         let mut result = run_once();
         let mut attempt = 0;
-        while result.is_err() && attempt < retries && !cancel.load(AtomicOrdering::Relaxed) {
+        while result.is_err()
+            && attempt < control.retries
+            && !control.cancel.load(AtomicOrdering::Relaxed)
+        {
             attempt += 1;
             result = run_once();
         }
@@ -493,12 +511,12 @@ mod tests {
         fs::write(sub.join("第1章.txt"), "x").unwrap();
         fs::write(root.join("忽略.epub"), "x").unwrap();
         // 非递归：仅顶层 TXT
-        let flat = collect_inputs(&[root.clone()], false).unwrap();
+        let flat = collect_inputs(std::slice::from_ref(&root), false).unwrap();
         assert_eq!(flat.len(), 2);
         assert_eq!(flat[0].file_name().unwrap(), "第2章.txt");
         assert_eq!(flat[1].file_name().unwrap(), "第10章.txt");
         // 递归：含子目录，自然排序
-        let deep = collect_inputs(&[root.clone()], true).unwrap();
+        let deep = collect_inputs(std::slice::from_ref(&root), true).unwrap();
         assert_eq!(deep.len(), 3);
         assert_eq!(deep[0].file_name().unwrap(), "第1章.txt");
         assert_eq!(deep[2].file_name().unwrap(), "第10章.txt");
@@ -528,9 +546,10 @@ mod tests {
             &Plan::default(),
             &ExportOptions::default(),
             vec![],
-            &pinyin,
-            &AtomicBool::new(false),
-            0,
+            &BatchControl {
+                pinyin: pinyin.clone(),
+                ..BatchControl::default()
+            },
             |_, _, _| {},
         );
         assert_eq!(reports.len(), 2);
@@ -542,9 +561,11 @@ mod tests {
             &Plan::default(),
             &ExportOptions::default(),
             vec![],
-            &pinyin,
-            &AtomicBool::new(true),
-            0,
+            &BatchControl {
+                pinyin,
+                cancel: std::sync::Arc::new(AtomicBool::new(true)),
+                ..BatchControl::default()
+            },
             |_, _, _| {},
         );
         assert_eq!(cancelled.len(), 2);

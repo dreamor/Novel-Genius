@@ -215,7 +215,7 @@ impl AppView {
         let p = &self.plan;
         let mut flags = row();
         type Flag = fn(&mut Plan) -> &mut bool;
-        let switches: [(&str, bool, Flag); 9] = [
+        let switches: [(&str, bool, Flag); 10] = [
             ("按章号安全重排", p.reorder, |p| &mut p.reorder),
             ("去行尾空白", p.trim_trailing, |p| &mut p.trim_trailing),
             ("解码汉字实体", p.decode_han, |p| &mut p.decode_han),
@@ -233,6 +233,9 @@ impl AppView {
             }),
             ("直引号转弯引号", p.normalize_quotes, |p| {
                 &mut p.normalize_quotes
+            }),
+            ("标点连击归一", p.normalize_punct_runs, |p| {
+                &mut p.normalize_punct_runs
             }),
             ("去屏蔽码 · 高风险", p.restore_mask, |p| {
                 &mut p.restore_mask
@@ -264,6 +267,17 @@ impl AppView {
                         })
                     }),
                 ),
+            )
+            .child(heading("方案预设 · 一键日常"))
+            .child(note(
+                "智能整理（推荐）：清洗+排版+标题规范化+章节整理；保守整理：仅修明确格式、不动版式；网文精校：智能+屏蔽码/句号分段（配合已授权规则）；Kindle成书：智能整理后导出。",
+            ))
+            .child(
+                row()
+                    .child(button(cx, "智能整理", true, |v, cx| v.apply_preset("智能整理", cx)))
+                    .child(button(cx, "保守整理", true, |v, cx| v.apply_preset("保守整理", cx)))
+                    .child(button(cx, "网文精校", true, |v, cx| v.apply_preset("网文精校", cx)))
+                    .child(button(cx, "Kindle成书", true, |v, cx| v.apply_preset("Kindle成书", cx))),
             )
             .child(heading("当前方案 · 自动整理与批处理共用"))
             .child(note(format!(
@@ -843,6 +857,14 @@ impl AppView {
             )
             .child(self.rename_field.clone())
             .child(row().child(button(cx, "改名", ready, Self::rename_chapter)))
+            .child(note("树编辑：设置选中项层级（卷/章/节），或在选中项前插入空卷（标题用上方框）。"))
+            .child(
+                row()
+                    .child(button(cx, "升为卷", ready, |v, cx| v.set_chapter_level(0, cx)))
+                    .child(button(cx, "设为章", ready, |v, cx| v.set_chapter_level(1, cx)))
+                    .child(button(cx, "设为节", ready, |v, cx| v.set_chapter_level(2, cx)))
+                    .child(button(cx, "插入卷", ready, Self::insert_volume)),
+            )
             .child(note("在本章正文第 N 行前拆分"))
             .child(self.split_line.clone())
             .child(row().child(button(cx, "拆分本章", ready, Self::split_chapter)))

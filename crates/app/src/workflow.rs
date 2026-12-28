@@ -399,6 +399,17 @@ impl AppView {
         let i = self.selected;
         self.chapter_op(|b| b.rename(i, &name), cx);
     }
+    /// 树编辑：设置选中章层级（0 卷/1 章/2 节），结构预览确认。
+    pub(super) fn set_chapter_level(&mut self, level: u8, cx: &mut Context<Self>) {
+        let i = self.selected;
+        self.chapter_op(move |b| b.set_level(i, level), cx);
+    }
+    /// 树编辑：在选中章前插入空卷节点（标题取「新章标题」框），结构预览确认。
+    pub(super) fn insert_volume(&mut self, cx: &mut Context<Self>) {
+        let name = self.rename_field.read(cx).value().to_owned();
+        let i = self.selected;
+        self.chapter_op(move |b| b.insert_volume(i, &name), cx);
+    }
     /// 行内多标题辅助拆分：把本章拼接的明确标题断为独立行后按标题重分本章，
     /// 仅插入换行（无字符损失），生成结构预览供确认；未检测到则提示。
     pub(super) fn split_inline_titles(&mut self, cx: &mut Context<Self>) {
@@ -673,6 +684,14 @@ impl AppView {
     }
     pub(super) fn proof_preview(&mut self, cx: &mut Context<Self>) {
         self.organize(Action::PlanOnly, cx);
+    }
+    /// 应用命名方案预设（智能/保守/网文精校/Kindle），替换当前方案并触发自动保存。
+    pub(super) fn apply_preset(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        if let Some(plan) = core::automation::preset_plan(name) {
+            self.plan = plan;
+            self.settings_changed(cx);
+            self.report(format!("已切换到「{name}」方案"), cx);
+        }
     }
     pub(super) fn auto_preview(&mut self, cx: &mut Context<Self>) {
         self.organize(Action::Preview, cx);

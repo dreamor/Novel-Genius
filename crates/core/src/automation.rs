@@ -34,6 +34,8 @@ pub struct Plan {
     pub normalize_dash: bool,
     /// 同一行内成对的直引号转弯曲引号（“”‘’）；落单、URL 内、英文单词内部不动，幂等。
     pub normalize_quotes: bool,
+    /// 连续重复全角终止标点保守归一（。。。→。），默认关、预览确认；语义待老工具差分。
+    pub normalize_punct_runs: bool,
     /// 相邻正文段之间，0–16 行；不跨手工切点。
     pub paragraph_blank_lines: Option<usize>,
     /// 简繁转换（M6 可选末步）。None 不转换；字级映射，一简多繁需人工复核。
@@ -70,6 +72,7 @@ impl Plan {
             normalize_ellipsis: self.normalize_ellipsis,
             normalize_dash: self.normalize_dash,
             normalize_quotes: self.normalize_quotes,
+            normalize_punct_runs: self.normalize_punct_runs,
         }
     }
 
@@ -122,6 +125,8 @@ impl Plan {
                 stats.dash_delta += counts.dash_delta;
                 stats.quotes += counts.quotes;
                 stats.masks += counts.masks;
+                stats.punct_runs += counts.punct_runs;
+                stats.punct_runs_delta += counts.punct_runs_delta;
                 stats.indents += counts.indents;
                 stats.joined += counts.joined;
                 c.body = preview.into_text();
@@ -244,6 +249,8 @@ pub struct Changes {
     pub masks: usize,
     pub joined: usize,
     pub indents: usize,
+    pub punct_runs: usize,
+    pub punct_runs_delta: i64,
 }
 
 // 仅连接至少三条连续等宽、无句末标点的汉字行及其短尾行。缩进、引语、
@@ -314,4 +321,38 @@ pub fn auto_plan() -> Plan {
 pub fn auto_organize(book: &mut OwnedBook) -> Result<(usize, usize)> {
     let stats = auto_plan().apply_counted(book)?;
     Ok((stats.changed, stats.moved))
+}
+
+/// 保守整理：仅修复明确的格式问题（清洗/标点/标题间距规范化/按章号重排），
+/// 不改正文缩进、不续行硬回车、不重编号、不删章。适合怕动版式的用户。
+pub fn conservative_plan() -> Plan {
+    Plan {
+        normalize_ellipsis: true,
+        normalize_dash: true,
+        normalize_quotes: true,
+        numbers: Some(NumberStyle::Keep),
+        reorder: true,
+        ..Plan::standard()
+    }
+}
+
+/// 网文精校：在智能整理基础上额外开启屏蔽码还原与句号分段，
+/// 配合已授权的广告/错字规则与拼音词表（由调用方授权）做更深度清理。
+pub fn webnovel_plan() -> Plan {
+    Plan {
+        restore_mask: true,
+        split_sentences: true,
+        ..auto_plan()
+    }
+}
+
+/// 命名方案预设（供桌面/CLI 选择）。`自定义` 不在此列（保留用户当前方案）。
+pub fn preset_plan(name: &str) -> Option<Plan> {
+    match name {
+        "智能整理" => Some(auto_plan()),
+        "保守整理" => Some(conservative_plan()),
+        "网文精校" => Some(webnovel_plan()),
+        "Kindle成书" => Some(auto_plan()),
+        _ => None,
+    }
 }

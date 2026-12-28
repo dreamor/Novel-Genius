@@ -66,18 +66,44 @@ fn counts_explain_merged_edits_and_non_whitespace_delta() {
             masks: 1,
             indents: 2,
             joined: 1,
+            punct_runs: 0,
             entity_delta: -7,
             ellipsis_delta: 0,
             dash_delta: -1,
+            punct_runs_delta: 0,
         }
     );
     let len = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count() as i64;
     assert_eq!(
         len(preview.text()) - len(src),
-        counts.entity_delta + counts.ellipsis_delta + counts.dash_delta - counts.masks as i64
+        counts.entity_delta + counts.ellipsis_delta + counts.dash_delta + counts.punct_runs_delta
+            - counts.masks as i64
     );
     assert_eq!(
         options.preview(preview.text()).unwrap().counts,
         FormatCounts::default()
     );
+}
+
+#[test]
+fn punct_runs_opt_in_collapses_fullwidth_terminal_runs_only_near_han() {
+    let src = "甲。。。乙！！！丙？？？\n丁。。戊\n";
+    // 默认关闭：原样不动。
+    let off = FormatOptions::default();
+    assert_eq!(off.preview(src).unwrap().text(), src);
+    // 开启：汉字邻接的连续全角终止标点归一为单个。
+    let on = FormatOptions {
+        normalize_punct_runs: true,
+        ..FormatOptions::default()
+    };
+    let preview = on.preview(src).unwrap();
+    let out = preview.text();
+    assert!(out.contains("甲。乙"), "{out}");
+    assert!(out.contains("乙！丙"), "{out}");
+    assert!(out.contains("丙？"), "{out}");
+    assert!(out.contains("丁。戊"), "{out}");
+    assert!(preview.counts.punct_runs >= 3);
+    assert!(preview.counts.punct_runs_delta < 0);
+    // 幂等：再跑一次无变化。
+    assert_eq!(on.preview(out).unwrap().counts.punct_runs, 0);
 }

@@ -129,6 +129,10 @@ impl Report {
             format!("直引号转弯　{} 处", f.quotes),
             format!("屏蔽码还原　{} 处", f.masks),
             format!(
+                "标点连击归一　{} 处（{:+} 字）",
+                f.punct_runs, f.punct_runs_delta
+            ),
+            format!(
                 "删除重复章　{} 章（{:+} 字）",
                 self.deleted, self.deleted_delta
             ),

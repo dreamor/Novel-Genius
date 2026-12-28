@@ -36,6 +36,9 @@ pub struct FormatOptions<'s> {
     /// 同一行内成对的直引号转弯曲引号（“”‘’）。落单、跨行、URL 内和英文单词内部不动；
     /// 单引号还需外侧至少一侧邻接汉字。已是弯引号不重复处理，幂等。
     pub normalize_quotes: bool,
+    /// 保守归一连续重复的全角终止标点（。。。→。、！！！→！），仅汉字邻接处；
+    /// 默认关闭、预览确认。语义须老工具差分裁定（docs/05），可能改变强调语气。
+    pub normalize_punct_runs: bool,
     /// None 保持原样，Some("") 顶格，其他值仅允许半角、全角空格或 Tab。
     pub indent: Option<&'s str>,
 }
@@ -51,9 +54,11 @@ pub struct FormatCounts {
     pub masks: usize,
     pub indents: usize,
     pub joined: usize,
+    pub punct_runs: usize,
     pub entity_delta: i64,
     pub ellipsis_delta: i64,
     pub dash_delta: i64,
+    pub punct_runs_delta: i64,
 }
 
 #[derive(Debug)]
@@ -87,6 +92,8 @@ const SPACE: [char; 3] = [' ', '　', '\t'];
 const MASK: [char; 6] = ['*', '＊', '|', '｜', '^', '＾'];
 const DOTS: [char; 3] = ['.', '．', '…'];
 const DASHES: [char; 3] = ['-', '－', '—'];
+/// 全角终止标点：连续重复时保守归一为单个（normalize_punct_runs，默认关）。
+const FULL_TERMINAL: [char; 6] = ['，', '。', '；', '：', '！', '？'];
 static TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)^(?:第[一二两三四五六七八九十百千万零〇○0-9０-９]+[章节節回集卷部篇]|卷[一二三四五六七八九十0-9０-９]+|chapter[ \t]+[0-9]+|序章?|序言|前言|楔子|后记|尾声|附录)"
@@ -373,6 +380,7 @@ impl FormatOptions<'_> {
             && !self.normalize_ellipsis
             && !self.normalize_dash
             && !self.normalize_quotes
+            && !self.normalize_punct_runs
             && !self.split_sentences
             && !self.restore_mask
             && self.punctuation == Punctuation::Keep
@@ -457,6 +465,21 @@ impl FormatOptions<'_> {
                 edits.push(Edit::new(base + i, base + end, ""));
                 i = end;
                 continue;
+            }
+            // 连续重复的全角终止标点保守归一为单个（默认关，仅汉字邻接处）。
+            if self.normalize_punct_runs && FULL_TERMINAL.contains(&c) {
+                let stop = body.len() - rest.trim_start_matches(c).len();
+                let run = &body[i..stop];
+                if run.chars().count() >= 2 {
+                    let next = body[stop..].chars().next();
+                    if before.is_some_and(han) || next.is_some_and(han) {
+                        counts.punct_runs += 1;
+                        counts.punct_runs_delta += 1 - run.chars().count() as i64;
+                        edits.push(Edit::new(base + i, base + stop, c.to_string()));
+                        i = stop;
+                        continue;
+                    }
+                }
             }
             if self.compact_han && SPACE.contains(&c) {
                 end = body.len() - rest.trim_start_matches(SPACE).len();

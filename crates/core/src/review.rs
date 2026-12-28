@@ -288,10 +288,13 @@ pub fn audit_fixes(findings: &[AuditFinding]) -> Vec<AuditFix> {
             "中文间空格" => plan_fix(f.label, "压缩汉字间空格（compact_han）", |p| {
                 p.compact_han = true
             }),
-            "不规则标点" => plan_fix(f.label, "规范省略号与破折号", |p| {
-                p.normalize_ellipsis = true;
-                p.normalize_dash = true;
-            }),
+            "不规则标点" => {
+                plan_fix(f.label, "规范省略号/破折号与标点连击", |p| {
+                    p.normalize_ellipsis = true;
+                    p.normalize_dash = true;
+                    p.normalize_punct_runs = true;
+                })
+            }
             "引号不匹配" => plan_fix(
                 f.label,
                 "直引号转弯引号（normalize_quotes）",

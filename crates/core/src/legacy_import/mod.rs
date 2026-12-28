@@ -11,6 +11,7 @@ pub mod easypub;
 pub mod txtformat;
 
 pub use easypub::{
-    parse_config as parse_easypub_config, parse_ereaders, EasyPubConfig, EreaderModel,
+    device_fonts, font_mapping_report, parse_config as parse_easypub_config, parse_ereaders,
+    EasyPubConfig, EreaderModel,
 };
 pub use txtformat::{parse_custerr, parse_custreg, parse_remove, parse_replace, parse_review_list};

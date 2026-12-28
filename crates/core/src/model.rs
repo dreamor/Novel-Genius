@@ -274,6 +274,49 @@ impl OwnedBook {
         let _ = crate::heading::renumber_with(self, 1, false, prefix, suffix);
     }
 
+    /// 显式设置章节层级（0=卷/部/篇，1=章/回，2=节），用于树编辑重父级。
+    /// 只改 `level`（影响目录嵌套），不动标题/正文一个字；越界或非法层级报错。
+    pub fn set_level(&mut self, i: usize, level: u8) -> Result<()> {
+        if level > 2 {
+            return Err(Error::Book("层级须为 0（卷）/1（章）/2（节）".into()));
+        }
+        let c = self
+            .chapters
+            .get_mut(i)
+            .ok_or_else(|| Error::Book("章节索引越界".into()))?;
+        c.level = level;
+        Ok(())
+    }
+
+    /// 在第 i 个位置（0..=len）插入一个空卷节点（level 0），用于树编辑插入卷。
+    /// 标题须为非空单行；只新增标题行，不改动既有章节正文。
+    pub fn insert_volume(&mut self, i: usize, title: &str) -> Result<()> {
+        if i > self.chapters.len() {
+            return Err(Error::Book("插入位置越界".into()));
+        }
+        if title.trim().is_empty() || title.contains(['\r', '\n']) {
+            return Err(Error::Book("卷标题须为非空单行".into()));
+        }
+        let title = title.trim();
+        let eol = self
+            .chapters
+            .get(i)
+            .and_then(|c| c.heading.as_deref())
+            .map(crate::heading::ending)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("\n");
+        self.chapters.insert(
+            i,
+            OwnedChapter {
+                title: title.to_owned(),
+                heading: Some(format!("{title}{eol}")),
+                body: String::new(),
+                level: 0,
+            },
+        );
+        Ok(())
+    }
+
     /// 旧入口保留字符串返回值；需要位置及类别时使用 `heading::analyze`。
     pub fn warnings(&self) -> Vec<String> {
         crate::heading::analyze(self)

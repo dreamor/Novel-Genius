@@ -116,6 +116,30 @@ pub fn parse_ereaders(xml: &str) -> Result<Vec<EreaderModel>> {
     Ok(out)
 }
 
+/// 按设备名查字体清单（大小写不敏感、去首尾空白匹配）。供导出参考设备用字。
+/// 注意：本项目导出按用户选定字体子集化嵌入；设备专属字体映射的完整应用
+/// 须 EasyPub 行为差分确认语义（见 docs/05），此处仅提供只读查询。
+pub fn device_fonts<'a>(models: &'a [EreaderModel], name: &str) -> Option<&'a [String]> {
+    let key = name.trim();
+    models
+        .iter()
+        .find(|m| m.name.trim().eq_ignore_ascii_case(key))
+        .map(|m| m.fonts.as_slice())
+}
+
+/// 设备→字体映射的只读报告（供 CLI/桌面展示，不应用到导出）。
+pub fn font_mapping_report(models: &[EreaderModel]) -> String {
+    use std::fmt::Write;
+    let mut s = String::from("阅读设备字体映射（只读，未应用到导出）\n");
+    if models.is_empty() {
+        s.push_str("  （无设备型号）\n");
+    }
+    for m in models {
+        let _ = writeln!(s, "  {}：{}", m.name, m.fonts.join("、"));
+    }
+    s
+}
+
 /// 人类可读报告（只读，明确标注未应用）。供 CLI `--easypub-config` 与桌面展示。
 pub fn report(cfg: &EasyPubConfig) -> String {
     use std::fmt::Write;
@@ -254,6 +278,16 @@ mod tests {
         assert_eq!(models[0].fonts.len(), 2);
         assert_eq!(models[1].name, "SONY PRS-505");
         assert_eq!(models[1].fonts.len(), 1);
+        // 设备字体查询（大小写不敏感）。
+        assert_eq!(device_fonts(&models, "nook").map(<[String]>::len), Some(2));
+        assert_eq!(
+            device_fonts(&models, "SONY PRS-505").map(<[String]>::len),
+            Some(1)
+        );
+        assert!(device_fonts(&models, "不存在").is_none());
+        let r = font_mapping_report(&models);
+        assert!(r.contains("未应用"));
+        assert!(r.contains("Nook"));
     }
 
     #[test]

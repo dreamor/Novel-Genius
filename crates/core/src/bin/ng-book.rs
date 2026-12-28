@@ -573,16 +573,19 @@ fn run_batch(opts: Options) -> Result<()> {
         formats: opts.formats.to_vec(),
         export_epub: !opts.check_only,
     };
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control = batch::BatchControl {
+        pinyin: load_pinyin(&opts)?,
+        cancel,
+        retries: opts.retry,
+    };
     let reports = batch::run_controlled(
         &job,
         opts.converter.as_deref(),
         &plan,
         &options,
         load_pairs(&opts)?,
-        &load_pinyin(&opts)?,
-        &cancel,
-        opts.retry,
+        &control,
         |i, total, file| {
             println!("[{}/{total}] {file}", i + 1);
         },

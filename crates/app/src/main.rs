@@ -188,6 +188,8 @@ struct AppView {
     /// 批处理协作取消标志：置 true 后不再开始新文件。
     batch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     batch_retry_field: Entity<Field>,
+    /// 平台「打开方式」(Finder Open With) 投递的文件 URL 队列；render 时排空打开。
+    pending_open: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl AppView {
@@ -267,6 +269,7 @@ impl AppView {
             batch_recursive: false,
             batch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             batch_retry_field: cx.new(|cx| Field::new("0".to_owned(), "失败重试次数", cx)),
+            pending_open: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         // 编辑器光标、选区和输入法组字都会通知。只对已上屏的内容变化安排恢复存档。
         cx.observe(&view.editor, |this, editor, cx| {
@@ -490,6 +493,46 @@ impl AppView {
         })
         .detach();
     }
+}
+
+/// 把平台「打开方式」投递的 URL/路径转成本地路径：剥离 file://  scheme 与主机，
+/// 百分号解码；非 URL 直接当路径。仅接受 .txt/.ngproj 由调用方校验。
+fn url_to_path(raw: &str) -> Option<PathBuf> {
+    let s = raw.trim();
+    let path_str = if let Some(rest) = s.strip_prefix("file://") {
+        // file:///path 或 file://localhost/path
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        rest.to_owned()
+    } else if s.contains("://") {
+        return None; // 非 file scheme 不支持
+    } else {
+        s.to_owned()
+    };
+    let decoded = percent_decode(&path_str);
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn action(
@@ -730,6 +773,15 @@ impl Render for DragGhost {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 排空平台「打开方式」投递的文件（Finder Open With），延迟到下一 tick 打开，
+        // 避免在渲染期间改动文档状态。
+        let pending: Vec<String> = self.pending_open.lock().unwrap().drain(..).collect();
+        if let Some(path) = pending.first().and_then(|u| url_to_path(u)) {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |v, cx| v.drop_open(path, cx));
+            })
+            .detach();
+        }
         let width = (window.bounds().size.width - px(620.)).max(px(140.));
         let idle = self.idle();
         let chapter = self.active().and_then(|b| b.chapters.get(self.selected));
@@ -774,12 +826,18 @@ impl Render for AppView {
                 center.child("点击「打开小说」选择 TXT 或项目文件。可在「校对」页指定 TXT 编码。");
         }
         div()
+            .id("root")
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(0xf4f6f5))
             .text_color(rgb(0x22302c))
             .font_family(UI_FONT)
+            .on_drop(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
+                if let Some(path) = paths.paths().first() {
+                    v.drop_open(path.clone(), cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -831,7 +889,17 @@ impl Render for AppView {
     }
 }
 fn main() {
-    application().run(|cx: &mut App| {
+    // macOS「打开方式」/Finder 投递文件 URL：入共享队列，由视图 render 排空打开。
+    let open_queue: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = application();
+    let queue = open_queue.clone();
+    app.on_open_urls(move |urls| {
+        if let Ok(mut q) = queue.lock() {
+            q.extend(urls);
+        }
+    });
+    app.run(move |cx: &mut App| {
         field::bind_keys(cx);
         editor::bind_keys(cx);
         let bounds = Bounds::centered(None, gpui::size(px(1280.), px(820.)), cx);
@@ -853,10 +921,49 @@ fn main() {
                 window.on_window_should_close(cx, move |_, cx| {
                     weak.update(cx, AppView::prepare_to_close).unwrap_or(true)
                 });
+                // 注入平台「打开方式」共享队列（在 App 层注册回调）。
+                view.update(cx, |v, _| v.pending_open = open_queue.clone());
                 view
             },
         )
         .expect("打开窗口失败");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{percent_decode, url_to_path};
+    use std::path::PathBuf;
+
+    #[test]
+    fn url_to_path_handles_file_urls_and_plain_paths() {
+        assert_eq!(
+            url_to_path("file:///Users/a/书.txt"),
+            Some(PathBuf::from("/Users/a/书.txt"))
+        );
+        assert_eq!(
+            url_to_path("file://localhost/Users/a/b.txt"),
+            Some(PathBuf::from("/Users/a/b.txt"))
+        );
+        // 百分号编码（空格 %20）。
+        assert_eq!(
+            url_to_path("file:///Users/a/my%20book.txt"),
+            Some(PathBuf::from("/Users/a/my book.txt"))
+        );
+        assert_eq!(
+            url_to_path("/ plain /书.txt"),
+            Some(PathBuf::from("/ plain /书.txt"))
+        );
+        // 非 file scheme 不支持。
+        assert_eq!(url_to_path("https://example.com/x.txt"), None);
+        assert_eq!(url_to_path("file://"), None);
+    }
+
+    #[test]
+    fn percent_decode_keeps_invalid_sequences() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
 }

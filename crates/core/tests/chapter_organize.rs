@@ -55,3 +55,31 @@ fn chapter_organize_pipeline_prints_results() {
         println!("  {t}");
     }
 }
+
+#[test]
+fn tree_edit_set_level_and_insert_volume_preserve_text() {
+    let text = "第1章 起\n甲内容\n第2章 承\n乙内容\n";
+    let mut b = OwnedBook::from_text(text, "测试", None, None).unwrap();
+    let before = b.to_text();
+    // 重父级：把第1章升为卷（level 0），只改层级，不动文本。
+    b.set_level(0, 0).unwrap();
+    assert_eq!(b.chapters[0].level, 0);
+    assert_eq!(b.to_text(), before);
+    // 非法层级/越界报错。
+    assert!(b.set_level(0, 3).is_err());
+    assert!(b.set_level(99, 1).is_err());
+    // 插入卷节点：新增标题行，既有正文逐字保留。
+    b.insert_volume(0, "第一卷").unwrap();
+    assert_eq!(b.chapters[0].level, 0);
+    assert_eq!(b.chapters[0].title, "第一卷");
+    assert!(b.chapters[0].body.is_empty());
+    assert_eq!(b.chapters.len(), 3);
+    // 去掉新增卷标题行后，原正文仍在。
+    assert!(b.to_text().contains("甲内容"));
+    assert!(b.to_text().contains("乙内容"));
+    assert!(b.to_text().starts_with("第一卷\n"));
+    // 非法卷标题报错。
+    assert!(b.insert_volume(0, "").is_err());
+    assert!(b.insert_volume(0, "多\n行").is_err());
+    assert!(b.insert_volume(99, "卷").is_err());
+}

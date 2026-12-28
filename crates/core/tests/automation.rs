@@ -394,3 +394,34 @@ fn plan_convert_phrases_opt_in() {
     assert_eq!(t1.to_text(), t2.to_text());
     assert!(t1.chapters[0].body.contains("皇后"));
 }
+
+#[test]
+fn plan_presets_differ_conservatively() {
+    use novel_genius_core::automation::{auto_plan, conservative_plan, preset_plan, webnovel_plan};
+    let smart = auto_plan();
+    let conservative = conservative_plan();
+    let webnovel = webnovel_plan();
+    // 保守：不改缩进/不续行/不重编号，但修标点与标题间距、按章号重排。
+    assert!(conservative.indent.is_none());
+    assert!(!conservative.detect_wrap);
+    assert!(conservative.reorder);
+    assert!(conservative.normalize_quotes);
+    assert!(conservative.numbers.is_some());
+    // 智能：含缩进与续行。
+    assert!(smart.indent.is_some());
+    assert!(smart.detect_wrap);
+    // 网文精校：智能基础上加屏蔽码还原与句号分段。
+    assert!(webnovel.restore_mask);
+    assert!(webnovel.split_sentences);
+    assert!(webnovel.detect_wrap);
+    // 命名映射。
+    assert!(preset_plan("智能整理").is_some());
+    assert!(preset_plan("保守整理").is_some());
+    assert!(preset_plan("网文精校").is_some());
+    assert!(preset_plan("Kindle成书").is_some());
+    assert!(preset_plan("不存在").is_none());
+    // 预设均通过校验。
+    for p in [smart, conservative, webnovel] {
+        assert!(p.validate().is_ok());
+    }
+}
