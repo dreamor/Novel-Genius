@@ -753,6 +753,7 @@ impl AppView {
             Action::Export(path) => Some((path, self.format.kinds(), self.export_options())),
             _ => None,
         };
+        let converter = self.converter_path(cx);
         self.work(
             "按当前方案整理中…",
             cx,
@@ -766,7 +767,7 @@ impl AppView {
                 }
                 let output = export.as_ref().map(|(p, _, _)| p.clone());
                 if let Some((path, formats, options)) = export {
-                    result.publish(&path, formats, None, &options)?;
+                    result.publish(&path, formats, converter.as_deref(), &options)?;
                     summary = format!("已导出：{}\n{summary}", path.display());
                 }
                 Ok((result, summary, output))

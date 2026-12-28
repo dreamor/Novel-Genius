@@ -1016,6 +1016,10 @@ impl AppView {
             .child(note(
                 "制作电子书只导出当前已确认内容，不重复整理。两种导出均另存 UTF-8 TXT 和报告。Kindle 格式需本机安装 Calibre。",
             ))
+            .child(heading("Calibre 转换器 · MOBI/AZW3 需要"))
+            .child(self.converter_field.clone())
+            .child(row().child(button(cx, "选择程序", true, Self::pick_converter)))
+            .child(note(self.converter_status(cx)))
             .child(heading("嵌入字体 · 可选"))
             .child(note(&self.font_label))
             .child(

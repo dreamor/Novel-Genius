@@ -512,6 +512,13 @@ impl AppView {
                 .map(std::path::Path::to_path_buf),
         }
     }
+    pub(super) fn pick_converter(&mut self, cx: &mut Context<Self>) {
+        self.choose(rfd::AsyncFileDialog::new(), false, cx, |v, path, cx| {
+            v.converter_field
+                .update(cx, |f, cx| f.set_value(path.display().to_string(), cx));
+            v.report(format!("已指定 Calibre：{}", path.display()), cx);
+        });
+    }
     pub(super) fn pick_font(&mut self, cx: &mut Context<Self>) {
         self.choose(
             rfd::AsyncFileDialog::new().add_filter("字体", &["ttf", "ttc", "otf"]),
@@ -579,6 +586,7 @@ impl AppView {
         };
         let opts = self.export_options();
         let formats = self.format.kinds();
+        let converter = self.converter_path(cx);
         self.work(
             "正在制作电子书…",
             cx,
@@ -586,7 +594,7 @@ impl AppView {
                 // 只发布已确认的书籍，不再次运行当前方案或已授权的规则。
                 core::workflow::Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])?
                     .run(book)?
-                    .publish(&dir, formats, None, &opts)?;
+                    .publish(&dir, formats, converter.as_deref(), &opts)?;
                 Ok(dir)
             },
             |v, dir, cx| v.report(format!("完成：{}", dir.display()), cx),

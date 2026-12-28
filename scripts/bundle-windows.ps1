@@ -2,7 +2,7 @@
 # 用法（Windows PowerShell）：pwsh -File scripts/bundle-windows.ps1 [-NoBuild]
 # 产物：target/NovelGenius-windows/（便携目录）、target/NovelGenius-windows-portable.zip
 #       若安装 makensis 且存在 scripts/windows/installer.nsi，另生成 target/NovelGenius-Setup.exe
-# 注意：本脚本在 Windows 上运行；gpui Windows 后端（DirectX 11/DirectWrite）实机尚待验证。
+# 注意：本脚本在 Windows 上运行；gpui Windows 后端（DirectX 11/DirectWrite）已在实机验证。
 param([switch]$NoBuild)
 
 $ErrorActionPreference = "Stop"

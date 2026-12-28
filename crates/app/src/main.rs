@@ -138,6 +138,8 @@ struct AppView {
     pinyin_pairs: Vec<(String, String)>,
     pinyin_enabled: bool,
     export_base: Option<PathBuf>,
+    /// 用户指定的 Calibre ebook-convert 路径；留空时自动探测。
+    converter_field: Entity<Field>,
     audit_findings: Vec<(String, usize, Vec<String>)>,
     /// 审核项对应的修复建议（检测→修复闭环）。
     audit_fixes: Vec<core::review::AuditFix>,
@@ -232,6 +234,8 @@ impl AppView {
             pinyin_pairs: Vec::new(),
             pinyin_enabled: false,
             export_base: None,
+            converter_field: cx
+                .new(|cx| Field::new(String::new(), "Calibre 转换器路径（可选）", cx)),
             audit_findings: Vec::new(),
             audit_fixes: Vec::new(),
             sandbox_out: String::new(),
@@ -328,6 +332,23 @@ impl AppView {
             view.open(path.into(), cx);
         }
         view
+    }
+    /// 用户显式指定的转换器路径；留空时由核心自动探测。
+    pub(crate) fn converter_path(&self, cx: &App) -> Option<PathBuf> {
+        let raw = self.converter_field.read(cx).value().trim();
+        (!raw.is_empty()).then(|| PathBuf::from(raw))
+    }
+    pub(crate) fn converter_status(&self, cx: &App) -> String {
+        match self.converter_path(cx) {
+            Some(p) => match core::kindle::calibre::locate(Some(&p)) {
+                Some(found) => format!("已指定 Calibre：{}", found.display()),
+                None => format!("指定的 Calibre 路径不存在：{}", p.display()),
+            },
+            None => match core::kindle::calibre::locate(None) {
+                Some(found) => format!("自动找到 Calibre：{}", found.display()),
+                None => "未找到 Calibre；MOBI/AZW3 需安装 Calibre 或点「选择程序」".into(),
+            },
+        }
     }
     fn idle(&self) -> bool {
         !self.busy && !self.edit_mode && self.preview.is_none()
