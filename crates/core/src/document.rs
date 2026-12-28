@@ -192,6 +192,17 @@ impl Document {
         Ok(self.record(patches))
     }
 
+    /// 元数据输入只交换书名和作者，不复制、扫描正文；与正文操作共用同一份历史。
+    pub fn replace_metadata(&mut self, title: &str, author: Option<&str>) -> bool {
+        if self.book.title == title && self.book.author.as_deref() == author {
+            return false;
+        }
+        self.record(vec![Patch::BookInfo(
+            title.into(),
+            author.map(str::to_owned),
+        )])
+    }
+
     /// 仅访问当前章。非末章的非空正文必须与后章隔行；空正文不额外造空行。
     pub fn replace_body(&mut self, index: usize, value: &str) -> Result<bool> {
         let chapter = self
@@ -379,6 +390,28 @@ mod tests {
 
     fn book(text: &str) -> OwnedBook {
         OwnedBook::from_text(text, "原书", Some("作者"), None).unwrap()
+    }
+
+    #[test]
+    fn metadata_uses_one_patch_and_invalidates_preview_without_touching_body() {
+        let original = book("正文");
+        let mut doc = Document::new(original.clone());
+        let body = doc.book().chapters[0].body.as_ptr();
+        let old = doc.revision();
+        assert!(doc.replace_metadata("新书名", None));
+        assert!(!doc.replace_metadata("新书名", None));
+        assert_eq!(doc.revision(), old + 1);
+        assert!(matches!(
+            doc.history[0].patches.as_slice(),
+            [Patch::BookInfo(..)]
+        ));
+        assert!(doc.commit(old, original.clone()).is_err());
+        assert!(doc.undo());
+        assert_eq!(doc.book(), &original);
+        assert!(doc.redo());
+        assert_eq!(doc.book().title, "新书名");
+        assert!(doc.book().author.is_none());
+        assert_eq!(doc.book().chapters[0].body.as_ptr(), body);
     }
 
     #[test]

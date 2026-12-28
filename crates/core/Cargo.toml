@@ -21,8 +21,6 @@ thiserror.workspace = true
 zip.workspace = true
 tempfile.workspace = true
 allsorts.workspace = true
-
-[dev-dependencies]
 roxmltree.workspace = true
 
 # M1 期间 ropey/serde/regex 等供后续模块（text 缓冲/project/chapter）使用，

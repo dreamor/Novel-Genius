@@ -203,3 +203,30 @@ fn real_novel_epub3_and_project() {
     let loaded = Project::load(&pp).unwrap();
     assert_eq!(loaded.book.chapters.len(), book.chapters.len());
 }
+
+#[test]
+fn workflow_pinyin_restore_user_pairs() {
+    use novel_genius_core::{automation::Plan, workflow::Workflow};
+    let src = "第1章 拼音\ndēng 光了，xìngfú 生活，hello。\n";
+    let book = OwnedBook::from_text(src, "拼音书", None, None).unwrap();
+    let pairs = vec![
+        ("dēng".to_string(), "灯".to_string()),
+        ("xìngfú".to_string(), "幸福".to_string()),
+    ];
+    // 无词表：不还原。
+    let wf = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![]).unwrap();
+    let out = wf.run(book.clone()).unwrap();
+    assert!(out.book.chapters[0].body.contains("dēng"));
+    assert_eq!(out.report.corrections, 0);
+    // 用户确认词表：整段还原，计入 corrections，英文保留。
+    let wf = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .with_pinyin(pairs);
+    let out = wf.run(book).unwrap();
+    let body = &out.book.chapters[0].body;
+    assert!(body.contains("灯 光了"));
+    assert!(body.contains("幸福 生活"));
+    assert!(body.contains("hello"));
+    assert!(!body.contains("dēng"));
+    assert_eq!(out.report.corrections, 2);
+}

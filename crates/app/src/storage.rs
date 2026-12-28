@@ -7,14 +7,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-fn load(path: &Path) -> core::Result<Project> {
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ngproj"))
-    {
-        return Project::load(path);
-    }
-    let (decoded, meta) = text::decode_strict_with_meta(&fs::read(path)?)?;
+fn parse_txt(path: &Path, bytes: &[u8], encoding: Option<Encoding>) -> core::Result<Project> {
+    let (decoded, meta) = match encoding {
+        Some(enc) => text::decode_with_encoding(bytes, enc)?,
+        None => text::decode_strict_with_meta(bytes)?,
+    };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("小说");
     let (title, author) = publication::suggest_metadata(stem, &decoded);
     let mut p = Project::from_source_text(
@@ -25,7 +22,7 @@ fn load(path: &Path) -> core::Result<Project> {
         meta,
         Some(path),
     )?;
-    p.plan = Plan::standard();
+    p.plan = core::automation::auto_plan();
     Ok(p)
 }
 
@@ -124,20 +121,33 @@ impl AppView {
         if !self.idle() {
             return;
         }
-        // 若上一会话还有防抖草稿任务，立即转交保存，不能让旧任务在新书中取快照。
-        if self.edit_timer.is_some() {
-            self.save_recovery(cx);
+        // 换书后旧会话不再有机会重试，不能只把最后一份快照交给后台。
+        if !self.prepare_to_close(cx) {
+            return;
         }
+        let project_file = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"));
+        // 只在真正发起 TXT 读取时消费本次选择；取消选文件或打开项目均保留。
+        let encoding = if project_file {
+            None
+        } else {
+            self.input_encoding.take()
+        };
         self.work(
             "正在打开…",
             cx,
             move || {
-                let p = load(&path)?;
+                let p = if project_file {
+                    Project::load(&path)?
+                } else {
+                    parse_txt(&path, &fs::read(&path)?, encoding)?
+                };
                 let meta = p.encoding_meta()?;
                 let nl = p.newline_kind()?;
                 Ok((path, p, meta, nl))
             },
-            |v, (path, p, meta, nl), cx| {
+            move |v, (path, p, meta, nl), cx| {
                 v.edit_timer = None;
                 v.save_sequence += 1;
                 v.edit_mode = false;
@@ -145,9 +155,6 @@ impl AppView {
                 v.show_original = false;
                 v.draft.clear();
                 v.editor.update(cx, |e, cx| e.set_value(String::new(), cx));
-                let project_file = path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"));
                 v.project_label = if project_file {
                     path.display().to_string()
                 } else {
@@ -178,6 +185,9 @@ impl AppView {
                 v.font_bytes = None;
                 v.font_label = "未选择字体".into();
                 v.review_pairs.clear();
+                v.pairs_enabled = false;
+                v.pinyin_pairs.clear();
+                v.pinyin_enabled = false;
                 v.audit_findings.clear();
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
@@ -190,7 +200,7 @@ impl AppView {
                 v.loaded = Some(Loaded {
                     doc: Document::new(p.book),
                     source: p.source_path.map(PathBuf::from),
-                    path,
+                    from_project: project_file,
                     meta,
                     newline: nl,
                     recovery: Recovery::new(),
@@ -203,21 +213,24 @@ impl AppView {
             },
         );
     }
-    fn current_book(&self, cx: &App) -> Option<OwnedBook> {
-        let mut b = self.loaded.as_ref()?.doc.book().clone();
-        b.title = self.title_field.read(cx).value().trim().into();
-        let author = self.author_field.read(cx).value().trim();
-        b.author = (!author.is_empty()).then(|| author.into());
-        Some(b)
+    fn current_book(&self, _cx: &App) -> Option<OwnedBook> {
+        // 输入框的已上屏编辑已进入 Document；导出和快照绝不混入 IME 组字或预览值。
+        Some(self.loaded.as_ref()?.doc.book().clone())
     }
     fn snapshot(&self, cx: &App) -> Option<Project> {
         let l = self.loaded.as_ref()?;
         let mut book = self.current_book(cx)?;
         if self.edit_mode {
             // 只保存稳定的、非 IME 组字状态的草稿，不提交工作区历史。
+            let editor = self.editor.read(cx);
+            let stable = if editor.composing() {
+                &self.draft
+            } else {
+                editor.value()
+            };
             let mut draft = Document::new(book);
             draft
-                .replace_body(self.selected, &text::normalize_to_lf(&self.draft))
+                .replace_body(self.selected, &text::normalize_to_lf(stable))
                 .ok()?;
             book = draft.book().clone();
         }
@@ -230,7 +243,42 @@ impl AppView {
             l.source.as_deref(),
         ))
     }
+    /// 关闭/换书不能依赖下一帧或异步回调。用同一会话的更高序号同步提交，
+    /// 即使先前的后台任务迟到，也不能把最终快照覆盖回去。
+    pub(super) fn flush_recovery(&mut self, cx: &App) -> core::Result<()> {
+        let Some(l) = &self.loaded else {
+            return Ok(());
+        };
+        let editor = self.editor.read(cx);
+        let unobserved = self.edit_mode && !editor.composing() && editor.value() != self.draft;
+        if !self.recovery_pending && !unobserved {
+            return Ok(());
+        }
+        self.edit_timer = None;
+        self.recovery_pending = true;
+        self.save_sequence += 1;
+        let snapshot = self
+            .snapshot(cx)
+            .ok_or_else(|| core::Error::Book("无法创建恢复快照".into()))?;
+        l.recovery.save(self.save_sequence, &snapshot)?;
+        self.recovery_pending = false;
+        Ok(())
+    }
+    pub(super) fn prepare_to_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.edit_mode && self.editor.read(cx).composing() {
+            self.report("请先确认输入法组字，再关闭窗口", cx);
+            return false;
+        }
+        if let Err(e) = self.flush_recovery(cx) {
+            self.report(format!("恢复存档失败，操作已取消：{e}"), cx);
+            return false;
+        }
+        true
+    }
     pub(super) fn defer_save(&mut self, cx: &mut Context<Self>) {
+        // 不能等到防抖期结束才使上一个后台保存的回调失效。
+        self.save_sequence += 1;
+        self.recovery_pending = true;
         let timer = cx.background_executor().timer(Duration::from_millis(800));
         self.edit_timer = Some(cx.spawn(async move |this, cx| {
             timer.await;
@@ -249,10 +297,12 @@ impl AppView {
             return;
         };
         let session = l.recovery.clone();
+        self.recovery_pending = true;
+        self.save_sequence += 1;
         let Some(p) = self.snapshot(cx) else {
+            self.report("自动保存失败：无法创建恢复快照", cx);
             return;
         };
-        self.save_sequence += 1;
         let seq = self.save_sequence;
         let job = cx
             .background_executor()
@@ -264,6 +314,7 @@ impl AppView {
                     if let Err(e) = saved {
                         v.report(format!("自动保存失败：{e}"), cx);
                     } else {
+                        v.recovery_pending = false;
                         v.recoveries = project::recoveries();
                         cx.notify();
                     }
@@ -317,7 +368,7 @@ impl AppView {
                 let Some(book) = v.current_book(cx) else {
                     return;
                 };
-                match fs::write(&path, heading::export_list(&book).as_bytes()) {
+                match core::workflow::write_new(&path, heading::export_list(&book).as_bytes()) {
                     Ok(()) => v.report(format!("已导出章节标题列表：{}", path.display()), cx),
                     Err(e) => v.report(format!("导出章节列表失败：{e}"), cx),
                 }
@@ -400,7 +451,40 @@ impl AppView {
             },
         );
     }
-    fn export_options(&self) -> ExportOptions {
+    pub(super) fn output_dir(&self) -> Option<PathBuf> {
+        let l = self.loaded.as_ref()?;
+        let base = self.export_base.as_deref().or_else(|| {
+            // 恢复存档不是小说所在目录；缺少来源时要求明确选择。
+            if l.from_project {
+                return None;
+            }
+            let source = l.source.as_deref()?;
+            source.parent().filter(|p| p.is_dir())
+        })?;
+        Some(base.join(format!(
+            "novel-genius-export-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        )))
+    }
+    pub(super) fn pick_output(&mut self, cx: &mut Context<Self>) {
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                if let Some(f) = out {
+                    v.export_base = Some(f.path().to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn export_options(&self) -> ExportOptions {
         let style = match self.theme {
             Theme::Webnovel => StyleOptions::webnovel(),
             Theme::Classic => StyleOptions::classic(),
@@ -447,8 +531,24 @@ impl AppView {
         self.import(
             "txt",
             |v, s| {
+                v.pairs_enabled = false;
                 v.review_pairs = core::review::parse_pairs(s);
                 Ok(format!("导入 {} 对错字/敏感词替换", v.review_pairs.len()))
+            },
+            cx,
+        );
+    }
+    /// 导入用户确认的拼音→汉字词表（无内置词典）；默认停用，须预览确认。
+    pub(super) fn import_pinyin(&mut self, cx: &mut Context<Self>) {
+        self.import(
+            "txt",
+            |v, s| {
+                v.pinyin_enabled = false;
+                v.pinyin_pairs = core::review::parse_pairs(s);
+                Ok(format!(
+                    "导入 {} 对拼音还原词（仅用户确认）",
+                    v.pinyin_pairs.len()
+                ))
             },
             cx,
         );
@@ -464,37 +564,20 @@ impl AppView {
             self.report("请填写书名", cx);
             return;
         }
-        let base = self
-            .loaded
-            .as_ref()
-            .unwrap()
-            .path
-            .parent()
-            .unwrap_or(Path::new("."));
-        let dir = base.join(format!(
-            "novel-genius-export-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        ));
+        let Some(dir) = self.output_dir() else {
+            self.report("请先选择输出目录", cx);
+            return;
+        };
         let opts = self.export_options();
         let formats = self.format.kinds();
         self.work(
             "正在制作电子书…",
             cx,
             move || {
-                if let Err(e) =
-                    publication::export_with_options(&book.as_book(), &dir, formats, None, &opts)
-                {
-                    if dir.join("book.epub").is_file() {
-                        return Err(core::Error::Book(format!(
-                            "EPUB 已保留在 {}，{e}",
-                            dir.display()
-                        )));
-                    }
-                    return Err(e);
-                }
+                // 只发布已确认的书籍，不再次运行当前方案或已授权的规则。
+                core::workflow::Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])?
+                    .run(book)?
+                    .publish(&dir, formats, None, &opts)?;
                 Ok(dir)
             },
             |v, dir, cx| v.report(format!("完成：{}", dir.display()), cx),
@@ -663,16 +746,18 @@ impl AppView {
         };
         let plan = self.plan.clone();
         let options = self.export_options();
+        let pairs = self.authorized_pairs();
         self.batch_running = true;
         self.work(
             "正在批量处理…",
             cx,
             move || {
-                Ok(core::batch::run_with_plan(
+                Ok(core::batch::run_with_pairs(
                     &job,
                     None,
                     &plan,
                     &options,
+                    pairs,
                     |_, _, _| {},
                 ))
             },
@@ -682,5 +767,35 @@ impl AppView {
                 v.batch_reports = reports;
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_txt_encoding_is_strict_and_preserves_source_metadata() {
+        let path = Path::new("示例.txt");
+        let src = "第1章 開始\n中文";
+        for encoding in [
+            Encoding::Utf8,
+            Encoding::Gb18030,
+            Encoding::Big5,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            let meta = EncodingMeta {
+                encoding,
+                has_bom: false,
+            };
+            let bytes = text::encode(src, meta).unwrap();
+            let project = parse_txt(path, &bytes, Some(encoding)).unwrap();
+            assert_eq!(project.book.to_text(), src);
+            assert_eq!(project.encoding_meta().unwrap(), meta);
+        }
+        let bytes = b"\xEF\xBB\xBFtxt";
+        assert!(parse_txt(path, bytes, Some(Encoding::Big5)).is_err());
+        assert_eq!(parse_txt(path, bytes, None).unwrap().book.to_text(), "txt");
     }
 }

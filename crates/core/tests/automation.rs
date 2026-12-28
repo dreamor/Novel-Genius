@@ -326,3 +326,71 @@ fn plan_convert_traditional_and_simplified_roundtrip() {
     assert_eq!(Plan::default().apply(&mut c).unwrap(), 0);
     assert!(c.chapters[0].title.contains("风起云涌"));
 }
+
+#[test]
+fn plan_convert_phrases_opt_in() {
+    use novel_genius_core::convert::Variant;
+    let src = "第1章 头发\n他的头发很长，皇后走进山谷，饼干干燥。\n";
+    // 默认字级：头发→頭發（取错义），皇后→皇後。
+    let mut b = book(src);
+    Plan {
+        convert: Some(Variant::Traditional),
+        ..Plan::default()
+    }
+    .apply(&mut b)
+    .unwrap();
+    assert!(b.chapters[0].body.contains("頭發"));
+    assert!(b.chapters[0].body.contains("皇後"));
+    // 开启词组消歧：纠正高频词。
+    let mut b = book(src);
+    Plan {
+        convert: Some(Variant::Traditional),
+        convert_phrases: true,
+        ..Plan::default()
+    }
+    .apply(&mut b)
+    .unwrap();
+    let body = &b.chapters[0].body;
+    assert!(body.contains("頭髮"));
+    assert!(body.contains("皇后"));
+    assert!(body.contains("山谷"));
+    assert!(body.contains("餅乾"));
+    assert!(!body.contains("頭發"));
+    // 关闭时与字级字节级一致（向后兼容）。
+    let mut a = book(src);
+    let mut c = book(src);
+    Plan {
+        convert: Some(Variant::Traditional),
+        convert_phrases: false,
+        ..Plan::default()
+    }
+    .apply(&mut a)
+    .unwrap();
+    Plan {
+        convert: Some(Variant::Traditional),
+        ..Plan::default()
+    }
+    .apply(&mut c)
+    .unwrap();
+    assert_eq!(a.to_text(), c.to_text());
+    // 繁→简不受词组开关影响（多对一无歧义）：开启与关闭输出字节级一致。
+    let trad_src = "第1章 頭髮\n他的頭髮很長，皇后走進山谷。\n";
+    let mut t1 = book(trad_src);
+    let mut t2 = book(trad_src);
+    Plan {
+        convert: Some(Variant::Simplified),
+        convert_phrases: true,
+        ..Plan::default()
+    }
+    .apply(&mut t1)
+    .unwrap();
+    Plan {
+        convert: Some(Variant::Simplified),
+        convert_phrases: false,
+        ..Plan::default()
+    }
+    .apply(&mut t2)
+    .unwrap();
+    assert_eq!(t1.to_text(), t2.to_text());
+    assert!(t1.chapters[0].body.contains("皇后"));
+}

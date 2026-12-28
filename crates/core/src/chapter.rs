@@ -18,6 +18,8 @@ pub struct Chapter<'a> {
     pub body: &'a str,
     /// 原始标题行，含缩进、尾空白及行末 LF（如有）。
     pub heading: Option<&'a str>,
+    /// 分章时推断，编辑后以已确认的层级为准；导出不再解析展示标题。
+    pub level: u8,
 }
 
 /// 默认和自定义正则都在去掉首尾空白的非空行上从行首匹配，不要求匹配整行。
@@ -79,7 +81,9 @@ pub fn split_with_additional<'a>(
         let line = raw.trim();
         let is_heading = match &custom {
             Some(re) => re.find(line).is_some_and(|m| m.start() == 0),
-            None => crate::heading::parse(raw).is_some_and(|h| h.split),
+            None => crate::heading::parse(raw).is_some_and(|h| {
+                h.split && !(h.echoes_chapter(heading) && text[body_start..start].trim().is_empty())
+            }),
         } || extra
             .as_ref()
             .is_some_and(|re| re.find(line).is_some_and(|m| m.start() == 0));
@@ -89,6 +93,7 @@ pub fn split_with_additional<'a>(
         if start > 0 {
             chapters.push(Chapter {
                 title: heading.map_or("序", str::trim).to_owned(),
+                level: heading.map_or(1, crate::model::detect_level),
                 body: &text[body_start..start],
                 heading,
             });
@@ -98,6 +103,7 @@ pub fn split_with_additional<'a>(
     }
     chapters.push(Chapter {
         title: heading.map_or("正文", str::trim).to_owned(),
+        level: heading.map_or(1, crate::model::detect_level),
         body: &text[body_start..],
         heading,
     });

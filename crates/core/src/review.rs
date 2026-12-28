@@ -174,6 +174,41 @@ pub fn pinyin_suggestions(text: &str) -> Vec<(Range<usize>, String)> {
         .collect()
 }
 
+/// 用户确认词表的拼音还原（**需预览确认后调用，可撤销**）。
+///
+/// 与 [`pinyin_suggestions`] 的只读建议不同：本函数按用户导入并确认的
+/// `拼音→汉字` 词表实际替换，但**仅当带声调整段与词表键逐字相等**时才替换。
+/// 未命中音节、普通英文、未收录词、多候选一律原样保留；绝不使用内置词典
+/// （[`PINYIN_MAP`] 只用于建议）。调用方应只传正文，不传标题，以保护标题。
+///
+/// `pairs` 宜来自 [`parse_pairs`]（已去重、首见优先）。返回 `(新文本, 替换段数)`。
+/// 受 [`toned_spans`] 约束：键须为含声调、≤12 字节的音节/词，否则不会被命中。
+pub fn pinyin_restore(text: &str, pairs: &[(String, String)]) -> (String, usize) {
+    if pairs.is_empty() {
+        return (text.to_owned(), 0);
+    }
+    let map: HashMap<&str, &str> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut count = 0;
+    for range in toned_spans(text) {
+        if let Some(&han) = map.get(&text[range.clone()]) {
+            out.push_str(&text[last..range.start]);
+            out.push_str(han);
+            last = range.end;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return (text.to_owned(), 0);
+    }
+    out.push_str(&text[last..]);
+    (out, count)
+}
+
 // ---------------------------------------------------------------------------
 // 快速审核（txtFormat「快速审核」对话框，docs/03 §5.3，18 项）。
 // 全部为保守启发式、只读提示：命中不等于错误，更不构成自动修改许可。
@@ -563,4 +598,46 @@ pub fn quick_audit(text: &str) -> Vec<AuditFinding> {
             samples: std::mem::take(&mut tallies[i].samples),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn pinyin_restore_only_exact_confirmed_spans() {
+        let p = pairs(&[("dēng", "灯"), ("xìngfú", "幸福")]);
+        let (out, n) = pinyin_restore("dēng 光了，xìngfú 生活，hello world，māma", &p);
+        assert_eq!(n, 2);
+        assert!(out.contains("灯 光了"));
+        assert!(out.contains("幸福 生活"));
+        assert!(out.contains("hello world"));
+        assert!(out.contains("māma")); // 未收录，保留
+                                       // 子串不替换：dēnglong 整段 ≠ dēng。
+        let (out, n) = pinyin_restore("dēnglong", &p);
+        assert_eq!(n, 0);
+        assert_eq!(out, "dēnglong");
+        // 空词表无操作。
+        let (out, n) = pinyin_restore("dēng", &[]);
+        assert_eq!(n, 0);
+        assert_eq!(out, "dēng");
+        // 无拼音文本原样。
+        let (out, n) = pinyin_restore("普通正文 abc", &p);
+        assert_eq!(n, 0);
+        assert_eq!(out, "普通正文 abc");
+    }
+
+    #[test]
+    fn pinyin_restore_preserves_gaps_and_order() {
+        let p = pairs(&[("wǒ", "我"), ("nǐ", "你")]);
+        let (out, n) = pinyin_restore("wǒ 和 nǐ 一起", &p);
+        assert_eq!(n, 2);
+        assert_eq!(out, "我 和 你 一起");
+    }
 }

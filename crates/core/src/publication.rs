@@ -85,15 +85,21 @@ pub fn export_with_options(
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(directory)?;
-    // 嵌入字体按全书用字子集化（单本与批处理逐文件各自裁剪，字形不缺）。
+    write_outputs(book, directory, formats, converter, options)
+}
+
+/// 调用方必须已独占创建本次任务的输出目录。
+pub(crate) fn write_outputs(
+    book: &Book<'_>,
+    directory: &Path,
+    formats: &[KindleFormat],
+    converter: Option<&Path>,
+    options: &epub::ExportOptions,
+) -> Result<()> {
+    // 按最终成书用字裁剪；源字体本身没有的字形仍需阅读器回退。
     let mut opts = options.clone();
     if let Some(raw) = opts.embed_font.take() {
-        let full: String = book
-            .chapters
-            .iter()
-            .map(|c| format!("{}{}", c.heading.unwrap_or(""), c.body))
-            .collect();
-        opts.embed_font = Some(font::subset_ttf(&raw, &full)?);
+        opts.embed_font = Some(font::subset_ttf(&raw, &epub::font_text(book))?);
     }
     let epub_path = directory.join("book.epub");
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
@@ -124,7 +130,7 @@ pub fn export_with_options(
     Ok(())
 }
 
-fn filename(format: KindleFormat) -> &'static str {
+pub(crate) fn filename(format: KindleFormat) -> &'static str {
     match format {
         KindleFormat::Dual => "book.mobi",
         KindleFormat::Mobi7 => "book-legacy.mobi",

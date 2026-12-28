@@ -325,3 +325,97 @@ fn export_list_marks_suspicious_and_detects_exact_duplicates_only() {
     assert!(list.contains("完全重复的章（第 2、3 项）"));
     assert!(list.contains("缺号：3"));
 }
+
+#[test]
+fn inline_titles_detects_two_clear_chapters() {
+    let line = "第1章 起 第2章 承";
+    let spans = heading::detect_inline_titles(line);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(&line[spans[0].clone()], "第1章");
+    assert_eq!(&line[spans[1].clone()], "第2章");
+    assert!(heading::has_inline_titles(line));
+}
+
+#[test]
+fn inline_titles_three_chapters() {
+    let line = "第1章 起 第2章 承 第3章 转";
+    let spans = heading::detect_inline_titles(line);
+    assert_eq!(spans.len(), 3);
+    assert_eq!(&line[spans[2].clone()], "第3章");
+}
+
+#[test]
+fn inline_titles_ignores_prose_references() {
+    assert!(heading::detect_inline_titles("见第1章或第2章").is_empty());
+    assert!(heading::detect_inline_titles("他读了第1章和第2章").is_empty());
+    assert!(!heading::has_inline_titles("见第1章或第2章"));
+}
+
+#[test]
+fn inline_titles_single_heading_not_flagged() {
+    let line = "第1章 这是一个标题";
+    assert_eq!(heading::detect_inline_titles(line).len(), 1);
+    assert!(!heading::has_inline_titles(line));
+}
+
+#[test]
+fn inline_titles_skips_low_confidence_candidates() {
+    // 裸数字候选 clear=false，不参与行内检测，避免误判正文。
+    assert!(heading::detect_inline_titles("1. 甲 2. 乙").is_empty());
+}
+
+#[test]
+fn inline_titles_leading_whitespace_offsets_correct() {
+    let line = "  第1章 起 第2章 承";
+    let spans = heading::detect_inline_titles(line);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(&line[spans[0].clone()], "第1章");
+    assert_eq!(&line[spans[1].clone()], "第2章");
+}
+
+#[test]
+fn analyze_reports_inline_titles_in_body_only() {
+    let text = "第1章 甲\n正文甲\n待续 第2章 乙 第3章 丙\n正文丙\n";
+    let b = book(text);
+    let issues = heading::analyze(&b);
+    let inline = indices(&issues, InlineTitles);
+    assert_eq!(inline, vec![0]);
+    // 仅报告，不改变原文。
+    assert_eq!(b.to_text(), text);
+}
+
+#[test]
+fn break_inline_titles_only_inserts_newlines() {
+    let text = "第1章 甲\n正文甲\n待续 第2章 乙 第3章 丙\n正文丙\n";
+    let broken = heading::break_inline_titles(text);
+    // 去掉所有换行后逐字一致：未删除/替换任何原有字符。
+    assert_eq!(broken.replace('\n', ""), text.replace('\n', ""));
+    assert_ne!(broken, text);
+    // 第2章/第3章 成为独立行首。
+    assert!(broken.contains("\n第2章 乙"));
+    assert!(broken.contains("\n第3章 丙"));
+}
+
+#[test]
+fn break_inline_titles_leaves_normal_lines_untouched() {
+    let text = "第1章 这是一个标题\n正文段落。\n见第1章或第2章\n";
+    assert_eq!(heading::break_inline_titles(text), text);
+}
+
+#[test]
+fn break_inline_titles_no_leading_blank_for_line_start_heading() {
+    let text = "第1章 起 第2章 承\n";
+    let broken = heading::break_inline_titles(text);
+    assert_eq!(broken, "第1章 起 \n第2章 承\n");
+    assert!(!broken.starts_with('\n'));
+}
+
+#[test]
+fn break_inline_titles_then_split_preserves_all_body() {
+    let text = "第1章 甲\n正文甲\n待续 第2章 乙 第3章 丙\n正文丙\n";
+    let broken = heading::break_inline_titles(text);
+    let split = book(&broken);
+    assert_eq!(split.chapters.len(), 3);
+    // 重新合并后去掉换行与原文一致（无字符损失）。
+    assert_eq!(split.to_text().replace('\n', ""), text.replace('\n', ""));
+}

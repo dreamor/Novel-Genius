@@ -91,7 +91,7 @@ fn publication_export_subsets_embed_font_per_book() {
         eprintln!("跳过：未找到系统 CJK 字体");
         return;
     };
-    let book = OwnedBook::from_text("第1章 起\n你好世界\n", "字体书", None, None).unwrap();
+    let book = OwnedBook::split_by_length("你好世界\n", "字体书", Some("李明"), 100).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("export");
     let opts = ExportOptions {
@@ -113,11 +113,11 @@ fn publication_export_subsets_embed_font_per_book() {
         font.len(),
         bytes.len()
     );
-    // 子集字体仍可读取且保留正文用字。
+    // 从产物回读正文、封面、无物理标题的生成章节名及导航文字所需的字形。
     let data = ReadScope::new(&font).read::<FontData<'_>>().unwrap();
     let provider = data.table_provider(0).unwrap();
     let mut face = Font::new(provider).unwrap();
-    for ch in "你好世界".chars() {
+    for ch in "你好世界字体书李明第1段封面目录导航正文".chars() {
         let (gid, _) = face.lookup_glyph_index(ch, MatchingPresentation::NotRequired, None);
         assert_ne!(gid, 0, "字符 {ch} 字形应保留");
     }

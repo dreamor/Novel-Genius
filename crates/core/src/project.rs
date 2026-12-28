@@ -161,7 +161,9 @@ impl Project {
         }
         self.encoding_meta()?;
         self.newline_kind()?;
-        self.plan.validate()
+        // 方案是可编辑的草稿；保存或恢复正文不执行它。步骤冲突由 Plan::apply
+        // 的前置校验拒绝，保留原值才能让用户在恢复后继续调整。
+        Ok(())
     }
 
     fn write_temp(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
@@ -587,13 +589,31 @@ mod tests {
         assert!(invalid.save(&path).is_err());
         assert!(recovery.save(2, &invalid).is_err());
         assert!(recovery.save(1, &p).is_err());
-        invalid = p.clone();
-        invalid.plan.blank_lines = Some(17);
-        assert!(recovery.save(2, &invalid).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), p.to_json().unwrap());
         recovery.save(2, &p).unwrap();
         assert!(Recovery::in_dir(None).save(0, &p).is_err());
         assert!(Recovery::in_dir(Some(path)).save(0, &p).is_err());
+    }
+
+    #[test]
+    fn conflicting_plan_round_trips_without_blocking_new_edits_or_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        let mut p = sample();
+        recovery.save(1, &p).unwrap();
+        p.plan.join_after = Some(40);
+        p.plan.paragraph_blank_lines = Some(0);
+        p.book.chapters[1].body = "最后一次输入".into();
+        let path = dir.path().join("manual.ngproj");
+        p.save(&path).unwrap();
+        recovery.save(3, &p).unwrap();
+        assert!(recovery.save(2, &sample()).is_err());
+        for path in [path, recoveries_in(dir.path()).pop().unwrap()] {
+            let mut restored = Project::load(&path).unwrap();
+            assert_eq!(restored.plan, p.plan);
+            assert!(restored.plan.apply(&mut restored.book).is_err());
+            assert_eq!(restored.book, p.book);
+        }
     }
 
     #[test]

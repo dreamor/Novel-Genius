@@ -99,8 +99,8 @@ impl Panel {
 
 struct Loaded {
     doc: Document,
-    path: PathBuf,
     source: Option<PathBuf>,
+    from_project: bool,
     meta: text::EncodingMeta,
     newline: text::Newline,
     recovery: Recovery,
@@ -108,6 +108,8 @@ struct Loaded {
 struct AppView {
     loaded: Option<Loaded>,
     selected: usize,
+    /// 多选集合（Cmd 切换、Shift 范围）；用于「删除选中」。文档变化后清空。
+    selected_set: std::collections::BTreeSet<usize>,
     /// 折叠的卷（level0）章节下标；其下属章/节在目录树中隐藏。
     collapsed: std::collections::BTreeSet<usize>,
     panel: Panel,
@@ -131,6 +133,11 @@ struct AppView {
     review_terms: Vec<String>,
     review_count: Option<usize>,
     review_pairs: Vec<(String, String)>,
+    pairs_enabled: bool,
+    /// 用户导入的拼音→汉字确认词表（无内置词典）；默认停用，预览确认后提交。
+    pinyin_pairs: Vec<(String, String)>,
+    pinyin_enabled: bool,
+    export_base: Option<PathBuf>,
     audit_findings: Vec<(String, usize, Vec<String>)>,
     sandbox_sample: Entity<Field>,
     sandbox_out: String,
@@ -145,6 +152,8 @@ struct AppView {
     chapter_chars: Vec<usize>,
     flagged: std::collections::BTreeSet<usize>,
     stats: String,
+    /// 统计后台任务序号：每次 refresh 递增，过期任务回传时丢弃，避免阻塞 UI。
+    stats_sequence: u64,
     issue_page: usize,
     rule_page: usize,
     literal_page: usize,
@@ -156,12 +165,15 @@ struct AppView {
     embed_font: bool,
     font_bytes: Option<Vec<u8>>,
     font_label: String,
+    input_encoding: Option<text::Encoding>,
     txt_encoding: usize,
     txt_newline: usize,
     project_label: String,
     recent: Vec<String>,
     recoveries: Vec<PathBuf>,
     save_sequence: u64,
+    // 防抖中、写盘中或上次写入失败；只有最新快照真正落盘后才清除。
+    recovery_pending: bool,
     edit_timer: Option<gpui::Task<()>>,
     batch_inputs: Vec<PathBuf>,
     batch_out: Option<PathBuf>,
@@ -189,6 +201,7 @@ impl AppView {
             edit_mode: false,
             loaded: None,
             selected: 0,
+            selected_set: std::collections::BTreeSet::new(),
             collapsed: std::collections::BTreeSet::new(),
             panel: Panel::Proof,
             busy: false,
@@ -197,13 +210,17 @@ impl AppView {
             content_scroll: gpui::ScrollHandle::new(),
             preview: None,
             show_original: false,
-            plan: Plan::standard(),
+            plan: core::automation::auto_plan(),
             rules: RuleLibrary::with_builtin(),
             use_regex: false,
             match_count: None,
             review_terms: Vec::new(),
             review_count: None,
             review_pairs: Vec::new(),
+            pairs_enabled: false,
+            pinyin_pairs: Vec::new(),
+            pinyin_enabled: false,
+            export_base: None,
             audit_findings: Vec::new(),
             sandbox_out: String::new(),
             reset_volume: false,
@@ -211,10 +228,11 @@ impl AppView {
             chapter_chars: Vec::new(),
             flagged: std::collections::BTreeSet::new(),
             stats: String::new(),
+            stats_sequence: 0,
             issue_page: 0,
             rule_page: 0,
             literal_page: 0,
-            format: Format::Mobi,
+            format: Format::Epub,
             epub_version: EpubVersion::V2,
             theme: Theme::Simple,
             cover: Cover::Text,
@@ -222,12 +240,14 @@ impl AppView {
             embed_font: false,
             font_bytes: None,
             font_label: "未选择字体".into(),
+            input_encoding: None,
             txt_encoding: 0,
             txt_newline: 0,
             project_label: String::new(),
             recent: project::load_recent(),
             recoveries: project::recoveries(),
             save_sequence: 0,
+            recovery_pending: false,
             edit_timer: None,
             batch_inputs: Vec::new(),
             batch_out: None,
@@ -245,6 +265,43 @@ impl AppView {
             }
             this.draft = editor.value().to_owned();
             this.defer_save(cx);
+        })
+        .detach();
+        // 每次仅处理发出通知的字段，另一字段可能还在 IME 组字。
+        for (field, title) in [(&view.title_field, true), (&view.author_field, false)] {
+            cx.observe(field, move |this, field, cx| {
+                let Some(l) = &mut this.loaded else {
+                    return;
+                };
+                let book = l.doc.book();
+                let original = if title {
+                    book.title.as_str()
+                } else {
+                    book.author.as_deref().unwrap_or_default()
+                };
+                let Some(value) = field.read(cx).committed_change(original) else {
+                    return;
+                };
+                let changed = if title {
+                    let author = book.author.clone();
+                    l.doc.replace_metadata(value, author.as_deref())
+                } else {
+                    let name = book.title.clone();
+                    l.doc
+                        .replace_metadata(&name, (!value.is_empty()).then_some(value))
+                };
+                if changed {
+                    this.settings_changed(cx);
+                }
+            })
+            .detach();
+        }
+        // macOS 的退出应用不保证先请求关闭窗口；退出回调已不可取消。
+        cx.on_app_quit(|this, cx| {
+            if let Err(e) = this.flush_recovery(cx) {
+                eprintln!("退出时写入恢复存档失败：{e}");
+            }
+            std::future::ready(())
         })
         .detach();
         if !view.recoveries.is_empty() {
@@ -316,55 +373,77 @@ impl AppView {
         self.status = msg.into();
         cx.notify();
     }
+    /// 目录点击：单击单选；Cmd（platform）切换多选成员；Shift 按可见顺序选范围。
+    fn select_with(&mut self, i: usize, mods: gpui::Modifiers, cx: &mut Context<Self>) {
+        if self.edit_mode {
+            return;
+        }
+        let anchor = self.selected;
+        if mods.shift {
+            let visible = self.visible();
+            let a = visible.iter().position(|&x| x == anchor);
+            let b = visible.iter().position(|&x| x == i);
+            self.selected_set = match (a, b) {
+                (Some(a), Some(b)) => {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    visible[lo..=hi].iter().copied().collect()
+                }
+                _ => std::iter::once(i).collect(),
+            };
+            self.select(i, cx);
+        } else if mods.platform {
+            self.select(i, cx);
+            if !self.selected_set.remove(&i) {
+                self.selected_set.insert(i);
+            }
+        } else {
+            self.select(i, cx);
+            self.selected_set.clear();
+            self.selected_set.insert(i);
+        }
+        cx.notify();
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let Some(l) = &self.loaded else {
+        // 只同步已提交的元数据。预览的简繁转换不能反向写入正式文档。
+        if let Some(l) = &self.loaded {
+            let doc = l.doc.book();
+            self.title_field
+                .update(cx, |f, cx| f.sync_value(&doc.title, cx));
+            self.author_field.update(cx, |f, cx| {
+                f.sync_value(doc.author.as_deref().unwrap_or_default(), cx)
+            });
+        }
+        let Some(book) = self.active() else {
             return;
         };
-        let book = l.doc.book();
-        let issues = heading::analyze(book);
-        let mut chapter_chars = Vec::with_capacity(book.chapters.len());
-        let (mut chars, mut han, mut lines) = (0usize, 0usize, 0usize);
-        for c in &book.chapters {
-            chapter_chars.push(c.body.chars().filter(|ch| !ch.is_whitespace()).count());
-            for s in [c.heading.as_deref().unwrap_or_default(), &c.body] {
-                lines += s.lines().count();
-                for ch in s.chars() {
-                    chars += 1;
-                    han += usize::from(matches!(ch, '\u{4e00}'..='\u{9fff}'));
-                }
-            }
-        }
-        use heading::IssueKind::*;
-        let mut flagged: std::collections::BTreeSet<usize> = issues
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.kind,
-                    DuplicateNumber
-                        | DuplicateTitle
-                        | OutOfOrder
-                        | MissingNumber
-                        | Empty
-                        | TooShort
-                        | TooLong
-                        | NonStandard
-                )
-            })
-            .map(|i| i.index)
-            .collect();
-        for group in heading::duplicate_exact(book) {
-            flagged.extend(group);
-        }
-        self.issues = issues;
+        // 先克隆快照，结束对 self 的借用，再重置计数并后台计算。
+        let snapshot = book.clone();
         self.issue_page = 0;
-        self.chapter_chars = chapter_chars;
-        self.flagged = flagged;
         self.match_count = None;
         self.review_count = None;
-        self.stats = format!(
-            "{} 章 · {lines} 行 · {chars} 字符 · {han} 汉字",
-            book.chapters.len()
-        );
+        self.audit_findings.clear();
+        // 文档变化后章节下标可能位移，清空多选避免误删。
+        self.selected_set.clear();
+        // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，
+        // 导航/编辑不被 O(全书字符) 的统计阻塞。标题/作者字段已在上面同步。
+        self.stats_sequence += 1;
+        let seq = self.stats_sequence;
+        let task = cx
+            .background_executor()
+            .spawn(async move { workflow::compute_stats(&snapshot) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.stats_sequence == seq {
+                    v.issues = result.issues;
+                    v.chapter_chars = result.chapter_chars;
+                    v.flagged = result.flagged;
+                    v.stats = result.stats;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         self.select(self.selected, cx);
     }
 
@@ -516,10 +595,8 @@ impl AppView {
                                 let Some(c) = book.chapters.get(i) else {
                                     continue;
                                 };
-                                let changed = view
-                                    .preview
-                                    .as_ref()
-                                    .is_some_and(|p| p.changed.binary_search(&i).is_ok());
+                                let changed =
+                                    view.preview.as_ref().is_some_and(|p| p.changed_at(i));
                                 let flagged = view.flagged.contains(&i);
                                 let chars = view.chapter_chars.get(i).copied().unwrap_or(0);
                                 let locked = view.edit_mode || view.busy;
@@ -533,6 +610,8 @@ impl AppView {
                                     .items_center()
                                     .bg(rgb(if i == view.selected {
                                         0xdcece5
+                                    } else if view.selected_set.contains(&i) {
+                                        0xeef5f1
                                     } else {
                                         0xffffff
                                     }))
@@ -575,8 +654,33 @@ impl AppView {
                                 rows.push(if locked {
                                     row
                                 } else {
-                                    row.cursor_pointer()
-                                        .on_click(cx.listener(move |v, _, _, cx| v.select(i, cx)))
+                                    let mut clickable = row.cursor_pointer().on_click(cx.listener(
+                                        move |v, ev: &gpui::ClickEvent, _, cx| {
+                                            v.select_with(i, ev.modifiers(), cx)
+                                        },
+                                    ));
+                                    // 仅章/节（level≥1）可拖拽重排；卷不动。落点生成结构预览。
+                                    if c.level >= 1 {
+                                        let title = c.title.clone();
+                                        clickable = clickable
+                                            .on_drag(ChapterDrag(i), move |_, _, _, cx| {
+                                                cx.new(|_| DragGhost {
+                                                    label: title.clone(),
+                                                })
+                                            })
+                                            .on_drop(cx.listener(
+                                                move |v, drag: &ChapterDrag, _, cx| {
+                                                    let from = drag.0;
+                                                    if from != i {
+                                                        v.chapter_op(
+                                                            |b| b.move_chapter(from, i),
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ));
+                                    }
+                                    clickable
                                 });
                             }
                         }
@@ -588,6 +692,27 @@ impl AppView {
             )
     }
 }
+/// 拖拽重排的章节载荷（源下标）。
+struct ChapterDrag(usize);
+
+/// 拖拽时跟随指针的幽灵标签。
+struct DragGhost {
+    label: String,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x167769))
+            .text_color(rgb(0xffffff))
+            .text_size(px(13.))
+            .child(self.label.clone())
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = (window.bounds().size.width - px(620.)).max(px(140.));
@@ -630,7 +755,8 @@ impl Render for AppView {
                         })),
                 );
         } else {
-            center = center.child("点击「打开」选择 TXT 或项目文件");
+            center =
+                center.child("点击「打开小说」选择 TXT 或项目文件。可在「校对」页指定 TXT 编码。");
         }
         div()
             .size_full()
@@ -654,24 +780,18 @@ impl Render for AppView {
                             .text_color(rgb(0xffffff))
                             .child("Novel-Genius"),
                     )
-                    .child(action(cx, "打开", idle, Self::open_dialog))
+                    .child(action(cx, "打开小说", idle, Self::open_dialog))
                     .child(action(
                         cx,
-                        "编辑本章",
-                        idle && self.loaded.is_some(),
-                        Self::begin_edit,
-                    ))
-                    .child(action(
-                        cx,
-                        "一键排版预览",
-                        idle && self.loaded.is_some(),
-                        Self::auto_preview,
-                    ))
-                    .child(action(
-                        cx,
-                        "一键自动整理",
+                        "自动整理",
                         idle && self.loaded.is_some(),
                         Self::auto_organize,
+                    ))
+                    .child(action(
+                        cx,
+                        "自动整理并导出",
+                        idle && self.loaded.is_some(),
+                        Self::auto_export,
                     ))
                     .child(
                         div()
@@ -712,7 +832,14 @@ fn main() {
                 show: true,
                 ..Default::default()
             },
-            |_, cx| cx.new(AppView::new),
+            |window, cx| {
+                let view = cx.new(AppView::new);
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, AppView::prepare_to_close).unwrap_or(true)
+                });
+                view
+            },
         )
         .expect("打开窗口失败");
         cx.activate(true);

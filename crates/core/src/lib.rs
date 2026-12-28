@@ -7,21 +7,22 @@
 //! - [`text`]：编码探测、严格编解码和换行处理。
 //! - [`rules`]：PCRE2（可选 JIT）、字面删除、并行及顺序执行。
 //! - [`rulelib`]：规则库（内置预设 + 导入 custreg/remove），导入默认禁用。
-//! - [`legacy_import`]：txtFormat custreg/remove/审阅词典导入。
+//! - [`legacy_import`]：txtFormat custreg/remove/审阅词典导入、EasyPub config.xml/ereaders.xml 只读解析。
 //! - [`preset`]：按帮助文档整理的原生格式预设及候选名表。
 //! - [`automation`]：可序列化整理方案 [`automation::Plan`]，单本/批处理/CLI 共用。
 //! - [`diff`]：字节区间编辑、事务撤销/重做、行级 diff。
 //! - [`document`]：唯一权威书籍状态，版本化增量撤销，全文编辑映射到章/体。
-//! - [`heading`]：统一标题解析/规范化/重编号/诊断（含拼音审阅）。
+//! - [`heading`]：统一标题解析/规范化/重编号/诊断（含拼音审阅、行内多标题检测与辅助断行）。
 //! - [`chapter`]：按标题行分章、无损书籍模型、附加表达式分章。
 //! - [`model`]：可编辑书籍模型（合并/拆分/排序/改名/重编号/多级目录）。
 //! - [`epub`] / [`epub_style`]：EPUB2/EPUB3、NCX/nav 多级目录、文字/图片封面、样式、字体嵌入。
 //! - [`font`]：按用字子集化 TTF/TTC/OTF（allsorts）。
-//! - [`convert`]：简繁字级转换。
-//! - [`review`]：错字/敏感词替换对解析、拼音建议。
+//! - [`convert`]：简繁字级转换（OnceLock 查表）+ 保守词组消歧（curated，部分覆盖，仅简→繁）。
+//! - [`review`]：错字/敏感词替换对解析、拼音建议、用户词表拼音还原（精确命中）。
 //! - [`kindle`]：Calibre 桥接及独立的 Kindle 容器结构检查。
 //! - [`publication`]：本地保守元数据建议与无 UI 成书导出（桌面与 CLI 共享）。
 //! - [`project`] / [`batch`]：工程序列化/自动恢复、批处理调度。
+//! - [`workflow`]：单本/批处理/桌面共用的整理流水线（规则→词对→拼音→方案→去重/重排/重编号）。
 //!
 //! ## 关键兼容约定
 //! - 内部文本以 **LF** 为规范换行；txtFormat 规则在共享 CRLF 视图中执行，
@@ -49,6 +50,8 @@ pub mod review;
 pub mod rulelib;
 pub mod rules;
 pub mod text;
+pub mod verify;
+pub mod workflow;
 
 /// 核心库统一错误类型。
 #[derive(Debug, thiserror::Error)]

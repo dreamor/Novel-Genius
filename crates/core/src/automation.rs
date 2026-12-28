@@ -17,6 +17,12 @@ pub struct Plan {
     pub split_sentences: bool,
     pub restore_mask: bool,
     pub punctuation: Punctuation,
+    pub digits: Punctuation,
+    pub letters: Punctuation,
+    /// 仅重排同一父节点下连续的高置信度章节。
+    pub reorder: bool,
+    /// 仅在连续等宽行提供断行证据时启用续行；显式阈值优先。
+    pub detect_wrap: bool,
     /// None 保留，Some("") 顶格，或最多 32 个半角/全角空格、Tab。
     pub indent: Option<String>,
     pub join_after: Option<usize>,
@@ -32,6 +38,10 @@ pub struct Plan {
     pub paragraph_blank_lines: Option<usize>,
     /// 简繁转换（M6 可选末步）。None 不转换；字级映射，一简多繁需人工复核。
     pub convert: Option<crate::convert::Variant>,
+    /// 简→繁保守词组消歧（默认关闭）。仅对 [`Variant::Traditional`] 生效，
+    /// 在字级映射前按 curated 高频词组纠正一简多繁；**部分覆盖，非 OpenCC 质量**，
+    /// 需人工复核。繁→简为多对一无歧义，此开关对其无效。
+    pub convert_phrases: bool,
 }
 
 impl Plan {
@@ -53,6 +63,8 @@ impl Plan {
             split_sentences: self.split_sentences,
             restore_mask: self.restore_mask,
             punctuation: self.punctuation,
+            digits: self.digits,
+            letters: self.letters,
             indent: self.indent.as_deref(),
             join_after: self.join_after,
             normalize_ellipsis: self.normalize_ellipsis,
@@ -71,7 +83,8 @@ impl Plan {
             return Err(Error::Edit("标题和段落空行数须在 0–16 之间".into()));
         }
         // 去掉空行后再次执行续行将丢失原有段落边界。
-        if self.join_after.is_some() && self.paragraph_blank_lines == Some(0) {
+        if (self.join_after.is_some() || self.detect_wrap) && self.paragraph_blank_lines == Some(0)
+        {
             return Err(Error::Edit("硬回车续行不能同时清除段间空行".into()));
         }
         Ok(())
@@ -79,19 +92,50 @@ impl Plan {
 
     /// 原子提交。返回实际发生变化的章节数，同一章内多次修改只计一次。
     pub fn apply(&self, book: &mut OwnedBook) -> Result<usize> {
+        Ok(self.apply_counted(book)?.changed)
+    }
+
+    pub(crate) fn apply_counted(&self, book: &mut OwnedBook) -> Result<Changes> {
         self.validate()?;
+        let mut stats = Changes::default();
         if self == &Self::default() {
-            return Ok(0);
+            return Ok(stats);
         }
         let mut next = book.clone();
+        // 在规范标题之前判断排序资格，按最终顺序计算标题间距。
+        if self.reorder {
+            stats.moved = heading::reorder(&mut next)?;
+        }
         let format = self.format();
-        if format != FormatOptions::default() {
+        if format != FormatOptions::default() || self.detect_wrap {
             for c in &mut next.chapters {
-                c.body = format.preview(&c.body)?.into_text();
+                if self.detect_wrap && self.join_after.is_none() {
+                    stats.joined += join_wrapped(&mut c.body);
+                }
+                let preview = format.preview(&c.body)?;
+                let counts = &preview.counts;
+                stats.decoded += counts.decoded;
+                stats.entity_delta += counts.entity_delta;
+                stats.ellipsis += counts.ellipsis;
+                stats.ellipsis_delta += counts.ellipsis_delta;
+                stats.dash += counts.dash;
+                stats.dash_delta += counts.dash_delta;
+                stats.quotes += counts.quotes;
+                stats.masks += counts.masks;
+                stats.indents += counts.indents;
+                stats.joined += counts.joined;
+                c.body = preview.into_text();
             }
         }
         if let Some(style) = self.numbers {
+            let old: Vec<_> = next.chapters.iter().map(|c| c.heading.clone()).collect();
             heading::normalize(&mut next, style)?;
+            stats.titles = next
+                .chapters
+                .iter()
+                .zip(old)
+                .filter(|(c, h)| c.heading != *h)
+                .count();
         }
         if self.blank_lines.is_some() || self.paragraph_blank_lines.is_some() {
             for i in 0..next.chapters.len() {
@@ -111,13 +155,23 @@ impl Plan {
             }
         }
         if let Some(variant) = self.convert {
-            next.title = variant.apply(&next.title);
-            for c in &mut next.chapters {
-                c.title = variant.apply(&c.title);
-                if let Some(h) = &mut c.heading {
-                    *h = variant.apply(h);
+            // 词组消歧仅简→繁且显式开启时生效；否则保持字级（向后兼容）。
+            let phrased = self.convert_phrases && variant == crate::convert::Variant::Traditional;
+            let conv = |s: &str| -> String {
+                if phrased {
+                    crate::convert::to_traditional_phrased(s)
+                } else {
+                    variant.apply(s)
                 }
-                c.body = variant.apply(&c.body);
+            };
+            next.title = conv(&next.title);
+            next.author = next.author.as_deref().map(conv);
+            for c in &mut next.chapters {
+                c.title = conv(&c.title);
+                if let Some(h) = &mut c.heading {
+                    *h = conv(h);
+                }
+                c.body = conv(&c.body);
             }
         }
         let changed = book
@@ -126,10 +180,11 @@ impl Plan {
             .zip(&next.chapters)
             .filter(|(a, b)| a != b)
             .count();
-        if changed != 0 {
+        if changed != 0 || book.title != next.title || book.author != next.author {
             *book = next;
         }
-        Ok(changed)
+        stats.changed = changed;
+        Ok(stats)
     }
 
     // 内部文本为 LF。空白放在 body 而不是 heading，保证标题始终只有一行。
@@ -174,25 +229,89 @@ impl Plan {
     }
 }
 
-/// 一键自动整理的安全默认方案：基础整理 + 省略号/破折号/直引号规范化。
-/// **不含**广告删除、屏蔽码还原、导入规则、重编号、删章——那些需显式授权。
+#[derive(Debug, Default, Serialize)]
+pub struct Changes {
+    pub changed: usize,
+    pub moved: usize,
+    pub titles: usize,
+    pub decoded: usize,
+    pub entity_delta: i64,
+    pub ellipsis: usize,
+    pub ellipsis_delta: i64,
+    pub dash: usize,
+    pub dash_delta: i64,
+    pub quotes: usize,
+    pub masks: usize,
+    pub joined: usize,
+    pub indents: usize,
+}
+
+// 仅连接至少三条连续等宽、无句末标点的汉字行及其短尾行。缩进、引语、
+// 标题候选和空行均中断推断；不把局部证据推广到全书。
+fn join_wrapped(body: &mut String) -> usize {
+    let han = |ch: char| matches!(ch, '\u{3400}'..='\u{9fff}');
+    let lines = body.split_inclusive('\n');
+    let mut start = 0;
+    let mut width = 0;
+    let mut run = 0;
+    let mut cuts = Vec::new();
+    for line in lines {
+        let raw = line.trim_end();
+        let text = raw.trim_start();
+        let n = text.chars().count();
+        let safe = text.starts_with(han)
+            && !text.contains(['“', '”', '「', '」', '『', '』', '"'])
+            && !protected(text);
+        let full = safe && text.ends_with(han) && (20..=100).contains(&n);
+        let continues = safe && text == raw && run > 0 && n <= width;
+        if continues && ((full && n == width) || run >= 3) {
+            cuts.push(start);
+        }
+        if full && continues && n == width {
+            run += 1;
+        } else {
+            if run > 0 && run < 3 {
+                cuts.truncate(cuts.len() - (run - 1));
+            }
+            run = usize::from(full && !continues);
+            width = n;
+        }
+        start += line.len();
+    }
+    if run > 0 && run < 3 {
+        cuts.truncate(cuts.len() - (run - 1));
+    }
+    if !cuts.is_empty() {
+        let mut result = String::with_capacity(body.len());
+        let mut from = 0;
+        for &end in &cuts {
+            result.push_str(body[from..end].trim_end());
+            from = end;
+        }
+        result.push_str(&body[from..]);
+        *body = result;
+    }
+    cuts.len()
+}
+
+/// 智能整理不自动授权规则，不重编号、不删章。
 pub fn auto_plan() -> Plan {
     Plan {
-        trim_trailing: true,
-        compact_han: true,
-        decode_han: true,
         normalize_ellipsis: true,
         normalize_dash: true,
         normalize_quotes: true,
-        ..Plan::default()
+        numbers: Some(NumberStyle::Keep),
+        reorder: true,
+        detect_wrap: true,
+        indent: Some("　　".into()),
+        blank_lines: Some(1),
+        paragraph_blank_lines: Some(1),
+        ..Plan::standard()
     }
 }
 
-/// 一键自动整理：应用 [`auto_plan`] + 按章号稳定重排（修复倒序）。
-/// 返回 `(排版改变章数, 重排移动章数)`。内容保真、不删章、不改章号、不动原文件；
-/// 调用方把结果作为**一次可撤销事务**提交，无需逐步预览确认。
+/// 兼容仅需默认排版的调用方；完整处理由 workflow::Workflow 组织。
 pub fn auto_organize(book: &mut OwnedBook) -> Result<(usize, usize)> {
-    let formatted = auto_plan().apply(book)?;
-    let moved = heading::reorder(book)?;
-    Ok((formatted, moved))
+    let stats = auto_plan().apply_counted(book)?;
+    Ok((stats.changed, stats.moved))
 }

@@ -6,8 +6,8 @@
 //! `formats` 为空且 `export_epub` 为 true 时只导出 EPUB，不依赖 Calibre。
 
 use crate::{
-    automation::Plan, document, epub::ExportOptions, kindle::KindleFormat, model::OwnedBook,
-    publication, rulelib::RuleLibrary, rules::Pipeline, text, Result,
+    automation::Plan, epub::ExportOptions, kindle::KindleFormat, model::OwnedBook, publication,
+    rulelib::RuleLibrary, text, workflow::Workflow, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -61,32 +61,30 @@ pub fn run_with_plan(
     converter: Option<&Path>,
     plan: &Plan,
     options: &ExportOptions,
+    progress: impl FnMut(usize, usize, &str),
+) -> Vec<BatchReport> {
+    run_with_pairs(job, converter, plan, options, Vec::new(), progress)
+}
+
+pub fn run_with_pairs(
+    job: &BatchJob,
+    converter: Option<&Path>,
+    plan: &Plan,
+    options: &ExportOptions,
+    pairs: Vec<(String, String)>,
     mut progress: impl FnMut(usize, usize, &str),
 ) -> Vec<BatchReport> {
     let total = job.inputs.len();
     let mut reports = Vec::with_capacity(total);
-    let (pipe, errors) = job.rules.to_pipeline();
-    let pipeline = (pipe.rules_len() != 0
-        || (job.rules.literals_enabled && !job.rules.literals.is_empty()))
-    .then_some(pipe);
-    let invalid = if errors.is_empty() {
-        plan.validate().err().map(|e| e.to_string())
-    } else {
-        Some(format!("规则编译失败: {}", errors.join("; ")))
-    };
+    let workflow = Workflow::new(plan, &job.rules, pairs);
     for (i, input) in job.inputs.iter().enumerate() {
         let file = input.display().to_string();
         progress(i, total, &file);
-        if let Some(message) = &invalid {
-            reports.push(BatchReport {
-                file,
-                ok: false,
-                message: message.clone(),
-                chapters: 0,
-            });
-            continue;
-        }
-        match process_one(input, job, pipeline.as_ref(), converter, plan, options) {
+        let result = match &workflow {
+            Ok(flow) => process_one(input, job, flow, converter, options),
+            Err(e) => Err(crate::Error::Edit(e.to_string())),
+        };
+        match result {
             Ok((chapters, message)) => reports.push(BatchReport {
                 file,
                 ok: true,
@@ -108,9 +106,8 @@ pub fn run_with_plan(
 fn process_one(
     input: &Path,
     job: &BatchJob,
-    pipeline: Option<&Pipeline>,
+    flow: &Workflow,
     converter: Option<&Path>,
-    plan: &Plan,
     options: &ExportOptions,
 ) -> Result<(usize, String)> {
     let bytes = fs::read(input)?;
@@ -121,20 +118,16 @@ fn process_one(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "book".to_owned());
     let (title, author) = publication::suggest_metadata(&stem, &normalized);
-    let mut owned = OwnedBook::from_text(&normalized, &title, author.as_deref(), None)?;
-    if let Some(pipe) = pipeline {
-        // 坐标相对各阶段输入；与单本预览一样拒绝跨标题、正文或章节边界的编辑。
-        let preview = pipe.preview(&normalized)?;
-        owned = document::apply_stages(&owned, &preview.stages())?;
-    }
-    plan.apply(&mut owned)?;
-    let chapters = owned.chapters.len();
+    let owned = OwnedBook::from_text(&normalized, &title, author.as_deref(), None)?;
+    let outcome = flow.run(owned)?;
+    let chapters = outcome.book.chapters.len();
+    let summary = outcome.report.summary();
     if !job.export_epub && job.formats.is_empty() {
-        return Ok((chapters, format!("校对完成（未导出），{chapters} 章")));
+        return Ok((chapters, format!("校对完成（未导出），{summary}")));
     }
     let dir = fresh_output_dir(&job.out_dir, &stem);
-    publication::export_with_options(&owned.as_book(), &dir, &job.formats, converter, options)?;
-    Ok((chapters, format!("已导出到 {}", dir.display())))
+    outcome.publish(&dir, &job.formats, converter, options)?;
+    Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
 }
 
 /// 选择不存在的输出子目录：`out_dir/<stem>` 已占用时依次尝试 `-2`、`-3`…

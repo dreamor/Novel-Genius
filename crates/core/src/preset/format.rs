@@ -18,6 +18,9 @@ pub struct FormatOptions<'s> {
     pub trim_trailing: bool,
     pub split_sentences: bool,
     pub punctuation: Punctuation,
+    /// 正文数字和英文字母分别设置宽度：Chinese 全角，Ascii 半角，Keep 保留。
+    pub digits: Punctuation,
+    pub letters: Punctuation,
     /// 仅删除汉字间的空格，保留标题、拉丁词边界和行首缩进。
     pub compact_han: bool,
     /// 上一物理行去除首尾空白后严格超过阈值、两端都是汉字时才建议接行。
@@ -37,8 +40,25 @@ pub struct FormatOptions<'s> {
     pub indent: Option<&'s str>,
 }
 
+/// 统计实际替换处数（引号按单个字符计），而非合并后的编辑条数。
+/// delta 是操作后减操作前的非空白字符数；每个干扰符固定减少一个字符。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatCounts {
+    pub decoded: usize,
+    pub ellipsis: usize,
+    pub dash: usize,
+    pub quotes: usize,
+    pub masks: usize,
+    pub indents: usize,
+    pub joined: usize,
+    pub entity_delta: i64,
+    pub ellipsis_delta: i64,
+    pub dash_delta: i64,
+}
+
 #[derive(Debug)]
 pub struct FormatPreview<'a> {
+    pub counts: FormatCounts,
     original: &'a str,
     edits: Vec<Edit>,
     output: String,
@@ -81,7 +101,7 @@ pub(crate) fn protected(line: &str) -> bool {
 static ENTITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i:https?:)[!-~]*|[&＆]?[#＃]([0-9]{1,7})[;；]").unwrap());
 
-fn decode(body: &str) -> Cow<'_, str> {
+fn decode<'a>(body: &'a str, counts: &mut FormatCounts) -> Cow<'a, str> {
     if !body.contains(['#', '＃']) {
         return Cow::Borrowed(body);
     }
@@ -95,6 +115,8 @@ fn decode(body: &str) -> Cow<'_, str> {
             .filter(|&c| han(c))
         {
             let m = cap.get(0).unwrap();
+            counts.decoded += 1;
+            counts.entity_delta += 1 - m.as_str().chars().count() as i64;
             out.push_str(&body[start..m.start()]);
             out.push(ch);
             start = m.end();
@@ -111,7 +133,28 @@ fn han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{2a6df}' | '\u{30000}'..='\u{3134f}')
 }
 
-fn convert(c: char, before: Option<char>, after: Option<char>, style: Punctuation) -> char {
+// 宽度变化不应让第二次整理把小数点、单词中的引号等误判为中文标点。
+fn alphanumeric(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+}
+
+fn convert(c: char, before: Option<char>, after: Option<char>, opts: &FormatOptions<'_>) -> char {
+    const WIDTH_OFFSET: u32 = '０' as u32 - '0' as u32;
+    let width = match c {
+        '0'..='9' | '０'..='９' => opts.digits,
+        'A'..='Z' | 'a'..='z' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => opts.letters,
+        _ => Punctuation::Keep,
+    };
+    match width {
+        Punctuation::Chinese if c.is_ascii() => {
+            return char::from_u32(c as u32 + WIDTH_OFFSET).unwrap();
+        }
+        Punctuation::Ascii if !c.is_ascii() => {
+            return char::from_u32(c as u32 - WIDTH_OFFSET).unwrap();
+        }
+        _ => {}
+    }
+    let style = opts.punctuation;
     if style == Punctuation::Keep {
         return c;
     }
@@ -128,8 +171,8 @@ fn convert(c: char, before: Option<char>, after: Option<char>, style: Punctuatio
     .find(|&(a, b)| c == a || c == b) else {
         return c;
     };
-    let left = before.is_some_and(|v| v.is_ascii_alphanumeric());
-    let right = after.is_some_and(|v| v.is_ascii_alphanumeric());
+    let left = before.is_some_and(alphanumeric);
+    let right = after.is_some_and(alphanumeric);
     if (left && right)
         || (style == Punctuation::Chinese
             && c == ascii
@@ -164,7 +207,7 @@ fn url_span(rest: &str) -> Option<usize> {
 }
 
 /// 直引号→弯引号的行内配对计划（字节位置 → 替换字符，按位置升序）。
-/// 保守规则：URL 区段与英文单词内部（两侧均为 ASCII 字母数字，如 don't、A"B）不参与配对；
+/// 保守规则：URL 区段与英文单词内部（两侧均为全/半角字母数字，如 don't、A"B）不参与配对；
 /// 双引号按出现顺序交替配对，候选数为奇数时整行不动（无法判定哪一处落单）；
 /// 单引号逐对检查外侧（开引号之前、闭引号之后）至少一侧邻接汉字，纯英文语境不动。
 /// 弯引号不在候选内，重复执行为幂等。
@@ -183,8 +226,7 @@ fn quote_plan(body: &str) -> Vec<(usize, char)> {
         if matches!(c, '"' | '\'') {
             let before = body[..i].chars().next_back();
             let after = body[end..].chars().next();
-            let word_internal = before.is_some_and(|v| v.is_ascii_alphanumeric())
-                && after.is_some_and(|v| v.is_ascii_alphanumeric());
+            let word_internal = before.is_some_and(alphanumeric) && after.is_some_and(alphanumeric);
             if !word_internal {
                 if c == '"' {
                     doubles.push(i);
@@ -239,6 +281,7 @@ impl FormatOptions<'_> {
             return Err(Error::Edit("请先规范化孤立 CR 换行".into()));
         }
         let mut edits = Vec::new();
+        let mut counts = FormatCounts::default();
         let mut start = 0;
         let mut join_from = None;
         let mut nl = "\n";
@@ -253,15 +296,17 @@ impl FormatOptions<'_> {
             let previous = join_from.take();
             if !body.is_empty() && !protected(body) {
                 let decoded = if self.decode_han {
-                    decode(body)
+                    decode(body, &mut counts)
                 } else {
                     Cow::Borrowed(body)
                 };
                 let joined = previous.filter(|_| decoded.starts_with(han));
                 if let Some(prev) = joined {
+                    counts.joined += 1;
                     edits.push(Edit::new(prev, offset, ""));
                 } else if let Some(indent) = self.indent {
                     if &source[start..offset] != indent {
+                        counts.indents += 1;
                         edits.push(Edit::new(start, offset, indent));
                     }
                 }
@@ -269,7 +314,7 @@ impl FormatOptions<'_> {
                 let mut rendered = decoded;
                 if matches!(rendered, Cow::Owned(_)) || self.join_after.is_some() {
                     let mut local = Vec::new();
-                    self.inline(&rendered, 0, nl, &mut local);
+                    self.inline(&rendered, 0, nl, &mut local, &mut counts);
                     if !local.is_empty() {
                         rendered = Cow::Owned(apply_edits(&rendered, &local)?);
                     }
@@ -277,7 +322,7 @@ impl FormatOptions<'_> {
                         edits.push(Edit::new(offset, offset + body.len(), rendered.as_ref()));
                     }
                 } else {
-                    self.inline(body, offset, nl, &mut edits);
+                    self.inline(body, offset, nl, &mut edits, &mut counts);
                 }
                 if let Some(limit) = self.join_after {
                     // 只看分句后的末段。已接入长行的短片段可继续接，避免第二次再吞一行。
@@ -309,13 +354,21 @@ impl FormatOptions<'_> {
         }
         let output = apply_edits(source, &edits)?;
         Ok(FormatPreview {
+            counts,
             original: source,
             edits,
             output,
         })
     }
 
-    fn inline(&self, body: &str, base: usize, nl: &str, edits: &mut Vec<Edit>) {
+    fn inline(
+        &self,
+        body: &str,
+        base: usize,
+        nl: &str,
+        edits: &mut Vec<Edit>,
+        counts: &mut FormatCounts,
+    ) {
         if !self.compact_han
             && !self.normalize_ellipsis
             && !self.normalize_dash
@@ -323,6 +376,8 @@ impl FormatOptions<'_> {
             && !self.split_sentences
             && !self.restore_mask
             && self.punctuation == Punctuation::Keep
+            && self.digits == Punctuation::Keep
+            && self.letters == Punctuation::Keep
         {
             return;
         }
@@ -331,6 +386,7 @@ impl FormatOptions<'_> {
         } else {
             Vec::new()
         };
+        counts.quotes += quotes.len();
         let mut i = 0;
         while i < body.len() {
             let rest = &body[i..];
@@ -342,6 +398,16 @@ impl FormatOptions<'_> {
             if let Some(skip) = url_span(rest) {
                 i += skip;
                 continue;
+            }
+            // 不改写未授权解码或非汉字的十进制实体，避免下一次整理才触发解码。
+            if self.digits != Punctuation::Keep && matches!(c, '#' | '＃') {
+                let tail = body[end..].trim_start_matches(|v| matches!(v, '0'..='9' | '０'..='９'));
+                if tail.len() < body.len() - end {
+                    if let Some(after) = tail.strip_prefix([';', '；']) {
+                        i = body.len() - after.len();
+                        continue;
+                    }
+                }
             }
             // 第 11 项标点规范化：直引号按行内配对计划转弯引号，与省略号/破折号同阶段
             // （normalize_ellipsis/dash 之后、同一 inline 扫描内）。第 3 项 convert 不含
@@ -366,11 +432,16 @@ impl FormatOptions<'_> {
                     let target = if dots { "……" } else { "——" };
                     if run != target
                         && (before.is_some_and(han) || next.is_some_and(han))
-                        && ![before, next]
-                            .into_iter()
-                            .flatten()
-                            .any(|ch| ch.is_ascii_alphanumeric())
+                        && ![before, next].into_iter().flatten().any(alphanumeric)
                     {
+                        let delta = target.chars().count() as i64 - run.chars().count() as i64;
+                        if dots {
+                            counts.ellipsis += 1;
+                            counts.ellipsis_delta += delta;
+                        } else {
+                            counts.dash += 1;
+                            counts.dash_delta += delta;
+                        }
                         edits.push(Edit::new(base + i, base + stop, target));
                     }
                     i = stop;
@@ -382,6 +453,7 @@ impl FormatOptions<'_> {
                 && before.is_some_and(han)
                 && after.is_some_and(han)
             {
+                counts.masks += 1;
                 edits.push(Edit::new(base + i, base + end, ""));
                 i = end;
                 continue;
@@ -398,7 +470,7 @@ impl FormatOptions<'_> {
                 } else {
                     after
                 };
-                let new = convert(c, before, right, self.punctuation);
+                let new = convert(c, before, right, self);
                 if new != c {
                     edits.push(Edit::new(base + i, base + end, new.to_string()));
                 }
@@ -434,6 +506,9 @@ impl FormatOptions<'_> {
                         } else {
                             end
                         };
+                        if self.indent.is_some_and(|s| s != &body[end..next]) {
+                            counts.indents += 1;
+                        }
                         edits.push(Edit::new(
                             base + end,
                             base + next,

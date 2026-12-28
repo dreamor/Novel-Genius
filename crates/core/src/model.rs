@@ -55,7 +55,7 @@ impl OwnedBook {
                     title: c.title.clone(),
                     heading: c.heading.map(|s| s.to_owned()),
                     body: c.body.to_owned(),
-                    level: detect_level(&c.title),
+                    level: c.level,
                 })
                 .collect(),
         }
@@ -85,6 +85,7 @@ impl OwnedBook {
                     title: c.title.clone(),
                     body: &c.body,
                     heading: c.heading.as_deref(),
+                    level: c.level,
                 })
                 .collect(),
         }

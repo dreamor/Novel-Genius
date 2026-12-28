@@ -177,7 +177,14 @@ fn bad_input_is_not_published_and_missing_converter_keeps_epub() {
     let warnings = String::from_utf8_lossy(&res.stderr);
     assert!(warnings.contains("U+200B"));
     assert!(warnings.contains("--author") && warnings.contains("Unknown"));
-    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    assert_eq!(fs::read_to_string(out.join("book.txt")).unwrap(), text);
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].is_string());
+    assert!(report["verified"]["book.epub"].is_string());
+    assert!(!out.join("book.mobi").exists());
     verify(&out.join("book.epub"), text, &["@甲", "@乙"], false);
 }
 

@@ -215,7 +215,8 @@ impl AppView {
         let p = &self.plan;
         let mut flags = row();
         type Flag = fn(&mut Plan) -> &mut bool;
-        let switches: [(&str, bool, Flag); 8] = [
+        let switches: [(&str, bool, Flag); 9] = [
+            ("按章号安全重排", p.reorder, |p| &mut p.reorder),
             ("去行尾空白", p.trim_trailing, |p| &mut p.trim_trailing),
             ("解码汉字实体", p.decode_han, |p| &mut p.decode_han),
             ("压缩汉字间空格", p.compact_han, |p| {
@@ -241,6 +242,50 @@ impl AppView {
             flags = flags.child(toggle(cx, name, on, move |v| *field(&mut v.plan) = !on));
         }
         column()
+            .child(note(&self.status))
+            .child(note("输入编码 · 仅下次打开 TXT 生效，之后恢复自动"))
+            .child(
+                row().id("input-encoding").children(
+                    [
+                        ("自动", None),
+                        ("UTF-8", Some(text::Encoding::Utf8)),
+                        ("GB18030", Some(text::Encoding::Gb18030)),
+                        ("BIG5", Some(text::Encoding::Big5)),
+                        ("UTF-16LE", Some(text::Encoding::Utf16Le)),
+                        ("UTF-16BE", Some(text::Encoding::Utf16Be)),
+                    ]
+                    .into_iter()
+                    .map(|(name, enc)| {
+                        // 一次性打开选项，不触发当前书籍的自动保存。
+                        let chip = pill(name, self.input_encoding == enc);
+                        clickable(cx, name, chip, true, move |v, cx| {
+                            v.input_encoding = enc;
+                            cx.notify();
+                        })
+                    }),
+                ),
+            )
+            .child(heading("当前方案 · 自动整理与批处理共用"))
+            .child(note(format!(
+                "已启用规则 {} 条，删除词 {} 条，错字词对 {} 条。导出：TXT + {} + 报告。",
+                self.rules.rules.iter().filter(|r| r.enabled).count(),
+                if self.rules.literals_enabled {
+                    self.rules.literals.len()
+                } else {
+                    0
+                },
+                if self.pairs_enabled {
+                    self.review_pairs.len()
+                } else {
+                    0
+                },
+                self.format.label()
+            )))
+            .child(
+                row()
+                    .child(button(cx, "整理预览", has_book, Self::auto_preview))
+                    .child(button(cx, "编辑本章", has_book, Self::begin_edit)),
+            )
             .child(heading("查找替换"))
             .child(self.search_field.clone())
             .child(self.replace_field.clone())
@@ -279,14 +324,25 @@ impl AppView {
                     )),
             )
             .child(heading("自动排版方案"))
+            .child(note(
+                "保守排版和全关会停用规则、删除清单与替换对，不删除已导入的内容。",
+            ))
             .child(
                 row()
-                    .child(button(cx, "基础整理", true, |v, cx| {
+                    .child(button(cx, "智能整理", true, |v, cx| {
+                        v.plan = core::automation::auto_plan();
+                        v.settings_changed(cx);
+                    }))
+                    .child(button(cx, "保守排版", true, |v, cx| {
                         v.plan = Plan::standard();
+                        v.rules.disable_all();
+                        v.pairs_enabled = false;
                         v.settings_changed(cx);
                     }))
                     .child(button(cx, "全关", true, |v, cx| {
                         v.plan = Plan::default();
+                        v.rules.disable_all();
+                        v.pairs_enabled = false;
                         v.settings_changed(cx);
                     }))
                     .child(button(cx, "导入方案", true, Self::import_plan))
@@ -312,6 +368,28 @@ impl AppView {
             ))
             .child(choices(
                 cx,
+                "正文数字",
+                p.digits,
+                [
+                    ("保留", Punctuation::Keep),
+                    ("全角", Punctuation::Chinese),
+                    ("半角", Punctuation::Ascii),
+                ],
+                |v, n| v.plan.digits = n,
+            ))
+            .child(choices(
+                cx,
+                "正文英文",
+                p.letters,
+                [
+                    ("保留", Punctuation::Keep),
+                    ("全角", Punctuation::Chinese),
+                    ("半角", Punctuation::Ascii),
+                ],
+                |v, n| v.plan.letters = n,
+            ))
+            .child(choices(
+                cx,
                 "正文缩进",
                 p.indent.clone(),
                 [
@@ -325,17 +403,21 @@ impl AppView {
             ))
             .child(choices(
                 cx,
-                "硬回车续行 · 上行超过指定字数",
-                p.join_after,
+                "硬回车续行 · 智能识别等宽断行，或指定上行字数阈值",
+                (p.detect_wrap && p.join_after.is_none(), p.join_after),
                 [
-                    ("关闭", None),
-                    ("20", Some(20)),
-                    ("30", Some(30)),
-                    ("40", Some(40)),
-                    ("60", Some(60)),
-                    ("80", Some(80)),
+                    ("关闭", (false, None)),
+                    ("智能", (true, None)),
+                    ("20", (false, Some(20))),
+                    ("30", (false, Some(30))),
+                    ("40", (false, Some(40))),
+                    ("60", (false, Some(60))),
+                    ("80", (false, Some(80))),
                 ],
-                |v, n| v.plan.join_after = n,
+                |v, (detect, limit)| {
+                    v.plan.detect_wrap = detect;
+                    v.plan.join_after = limit;
+                },
             ))
             .when_some(p.join_after, |d, n| {
                 d.child(note(format!("阈值 {n} 字，不跨空行或标题续行。")))
@@ -357,6 +439,17 @@ impl AppView {
                 ],
                 |v, n| v.plan.convert = n,
             ))
+            .when(p.convert == Some(Variant::Traditional), |d| {
+                d.child(toggle(
+                    cx,
+                    "词组消歧（保守 curated，部分覆盖，非 OpenCC）",
+                    p.convert_phrases,
+                    |v| v.plan.convert_phrases = !v.plan.convert_phrases,
+                ))
+                .child(note(
+                    "仅简→繁生效：头发/皇后/山谷等按词组纠正；未覆盖词仍走字级映射，需复核。",
+                ))
+            })
             .child(self.title_options(cx))
             .child(self.plan_actions(cx))
             .child(self.audit_panel(cx))
@@ -419,8 +512,8 @@ impl AppView {
             })
             .child(
                 row()
-                    .child(button(cx, "预览排版方案", valid, Self::proof_preview))
-                    .child(button(cx, "预览规则 + 排版", valid, Self::auto_preview)),
+                    .child(button(cx, "仅预览排版", valid, Self::proof_preview))
+                    .child(button(cx, "预览完整整理", valid, Self::auto_preview)),
             )
     }
 
@@ -459,13 +552,14 @@ impl AppView {
                         has_book && enabled,
                         Self::rule_preview,
                     ))
-                    .child(button(cx, "全部停用", enabled, |v, cx| {
+                    .child(button(cx, "全部停用", enabled || self.pairs_enabled, |v, cx| {
                         v.rules.disable_all();
+                        v.pairs_enabled = false;
                         v.settings_changed(cx);
                     })),
             )
             .child(note(
-                "导入默认关闭。仅审阅不改正文；删除和替换请先核对预览。",
+                "导入默认关闭。启用即授权自动整理和批处理直接执行，删除和替换不会再次确认。仅审阅不改正文。",
             ))
             .child(
                 row()
@@ -507,7 +601,7 @@ impl AppView {
             )))
             .child(heading("错字/敏感词替换对"))
             .child(note(
-                "格式：错→正（制表符/等号/空格/两行一组），兼容 txtFormat custerr.txt / replace.txt（推断格式）。替换仅作用于正文，需预览确认。",
+                "格式：错→正（制表符/等号/空格/两行一组），兼容 txtFormat custerr.txt / replace.txt（推断格式）。仅替换正文，默认只供预览确认；授权后自动整理和批处理直接替换。",
             ))
             .child(
                 row()
@@ -520,6 +614,31 @@ impl AppView {
                     )),
             )
             .child(note(format!("已导入 {} 对替换", self.review_pairs.len())))
+            .when(!self.review_pairs.is_empty(), |d| {
+                d.child(toggle(cx, "授权自动整理和批处理使用词对", self.pairs_enabled, |v| {
+                    v.pairs_enabled = !v.pairs_enabled;
+                }))
+            })
+            .child(heading("拼音还原（用户词表）"))
+            .child(note(
+                "无内置词典。导入用户确认的 拼音→汉字 词表（格式同替换对），仅替换正文中带声调的拼音（如 dēng→登）。默认只供预览确认；授权后自动整理直接还原。",
+            ))
+            .child(
+                row()
+                    .child(button(cx, "导入拼音词表", true, Self::import_pinyin))
+                    .child(button(
+                        cx,
+                        "预览还原",
+                        has_book && !self.pinyin_pairs.is_empty(),
+                        Self::apply_pinyin,
+                    )),
+            )
+            .child(note(format!("已导入 {} 对拼音还原词", self.pinyin_pairs.len())))
+            .when(!self.pinyin_pairs.is_empty(), |d| {
+                d.child(toggle(cx, "授权自动整理使用拼音词表", self.pinyin_enabled, |v| {
+                    v.pinyin_enabled = !v.pinyin_enabled;
+                }))
+            })
     }
 
     fn literal_panel(&self, cx: &Context<Self>) -> gpui::Div {
@@ -611,6 +730,19 @@ impl AppView {
                         Self::remove_duplicate_chapters,
                     )),
             )
+            .child(note(
+                "目录中 Cmd 点击切换多选、Shift 点击选范围；「删除选中」逆序移除，预览确认，不可全选。",
+            ))
+            .child(
+                row()
+                    .child(button(
+                        cx,
+                        "删除选中",
+                        ready && !self.selected_set.is_empty(),
+                        Self::delete_selected,
+                    ))
+                    .child(note(format!("已选 {} 项", self.selected_set.len()))),
+            )
             .child(row().child(button(
                 cx,
                 "导出章节标题列表",
@@ -672,6 +804,15 @@ impl AppView {
             .child(note("在本章正文第 N 行前拆分"))
             .child(self.split_line.clone())
             .child(row().child(button(cx, "拆分本章", ready, Self::split_chapter)))
+            .child(note(
+                "行内多标题：把本章拼接的明确标题（如「第1章 起 第2章 承」）断行后重分本章，仅插入换行，预览确认。",
+            ))
+            .child(row().child(button(
+                cx,
+                "行内多标题拆分",
+                ready,
+                Self::split_inline_titles,
+            )))
             .child(self.title_options(cx))
             .child(note("以下预览同时使用「校对」页的正文设置。"))
             .child(self.plan_actions(cx))
@@ -803,8 +944,13 @@ impl AppView {
                 |v, f| v.format = f,
             ))
             .child(row().child(button(cx, "制作电子书", ready, Self::export)))
+            .child(row().child(button(cx, "选择输出位置", true, Self::pick_output)))
+            .child(note(self.export_base.as_ref().map_or_else(
+                || "默认在原始 TXT 旁创建新目录。打开项目请先选择位置。".into(),
+                |p| p.display().to_string(),
+            )))
             .child(note(
-                "输出至源文件旁的新目录，不覆盖原书。Kindle 格式需本机安装 Calibre。",
+                "制作电子书只导出当前已确认内容，不重复整理。两种导出均另存 UTF-8 TXT 和报告。Kindle 格式需本机安装 Calibre。",
             ))
             .child(heading("嵌入字体 · 可选"))
             .child(note(&self.font_label))
@@ -933,7 +1079,7 @@ impl AppView {
             )))
             .child(note(self.rule_summary()))
             .child(note(
-                "批处理直接使用已启用规则和当前排版方案，请先用单本预览复核。",
+                "批处理使用自动探测编码，直接执行当前排版、已启用的规则和已授权的替换对。可先用单本「整理预览」复核。",
             ))
             .when_some(self.plan.validate().err(), |d, e| {
                 d.child(note(e.to_string()).text_color(rgb(0xa34a17)))

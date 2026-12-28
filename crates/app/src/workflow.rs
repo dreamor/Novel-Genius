@@ -9,7 +9,8 @@ pub(super) struct Preview {
     label: String,
     examples: Vec<String>,
     structural: bool,
-    skipped: std::collections::BTreeSet<usize>,
+    skipped: std::collections::BTreeMap<usize, core::model::OwnedChapter>,
+    metadata_changed: bool,
     selected_before: usize,
 }
 
@@ -28,22 +29,44 @@ impl Preview {
             .collect();
         Self {
             version: current.revision(),
+            metadata_changed: current.book().title != next.title
+                || current.book().author != next.author,
+            structural: structural || old.len() != next.chapters.len(),
             next,
             changed,
             label,
             examples,
-            structural,
             selected_before,
             skipped: Default::default(),
         }
     }
-    fn apply(mut self, doc: &mut Document) -> core::Result<bool> {
-        if doc.revision() != self.version {
-            return Err(core::Error::Edit("预览过期，请重新检查".into()));
+    pub(super) fn changed_at(&self, i: usize) -> bool {
+        self.changed.binary_search(&i).is_ok() && !self.skipped.contains_key(&i)
+    }
+    fn next_change(&self, current: usize) -> Option<usize> {
+        let split = self.changed.partition_point(|&i| i <= current);
+        self.changed[split..]
+            .iter()
+            .chain(&self.changed[..split])
+            .copied()
+            .find(|i| !self.skipped.contains_key(i))
+    }
+    fn toggle_skip(&mut self, i: usize, doc: &Document) {
+        if self.structural
+            || self.version != doc.revision()
+            || self.changed.binary_search(&i).is_err()
+        {
+            return;
         }
-        for i in self.skipped {
-            self.next.chapters[i] = doc.book().chapters[i].clone();
+        if let Some(edited) = self.skipped.remove(&i) {
+            self.next.chapters[i] = edited;
+        } else {
+            let edited =
+                std::mem::replace(&mut self.next.chapters[i], doc.book().chapters[i].clone());
+            self.skipped.insert(i, edited);
         }
+    }
+    fn apply(self, doc: &mut Document) -> core::Result<bool> {
         doc.commit(self.version, self.next)
     }
 }
@@ -72,22 +95,14 @@ fn search_rule(query: &str, replacement: Option<&str>, regex: bool) -> core::Res
     })
 }
 
-fn run_pipeline(
-    book: OwnedBook,
-    pipe: Pipeline,
-    plan: Option<Plan>,
-) -> core::Result<(OwnedBook, String, Vec<String>)> {
-    let input = book.to_text();
-    let preview =
-        pipe.preview_with_limits(&input, None, Some(std::time::Duration::from_secs(30)))?;
-    let mut summary = preview.summary();
-    let examples = preview.examples(16);
-    let mut next = core::document::apply_stages(&book, &preview.stages())?;
-    if let Some(plan) = plan {
-        let n = plan.apply(&mut next)?;
-        summary.push_str(&format!("；排版改变 {n} 章"));
-    }
-    Ok((next, summary, examples))
+enum Action {
+    Preview,
+    PlanOnly,
+    RulesOnly,
+    PairsOnly,
+    PinyinOnly,
+    Apply,
+    Export(PathBuf),
 }
 
 fn excerpt(a: &str, b: &str) -> String {
@@ -145,7 +160,8 @@ impl AppView {
         let index = preview.changed.first().copied().unwrap_or(self.selected);
         self.preview = Some(preview);
         self.show_original = false;
-        self.select(index, cx);
+        self.selected = index;
+        self.refresh(cx);
         self.report("预览中 · 确认前不会修改正文", cx);
     }
     fn accept(&mut self, cx: &mut Context<Self>) {
@@ -162,7 +178,8 @@ impl AppView {
     fn discard(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.preview.take() {
             self.show_original = false;
-            self.select(p.selected_before, cx);
+            self.selected = p.selected_before;
+            self.refresh(cx);
             self.report("预览已放弃", cx);
         }
     }
@@ -170,7 +187,7 @@ impl AppView {
         let p = self.preview.as_ref().expect("preview");
         let old = self.loaded.as_ref().unwrap().doc.book();
         let i = self.selected;
-        let skip = p.skipped.contains(&i);
+        let skip = p.skipped.contains_key(&i);
         let mut diff = String::new();
         if let (Some(a), Some(b)) = (old.chapters.get(i), p.next.chapters.get(i)) {
             if a.heading != b.heading || a.title != b.title {
@@ -189,9 +206,18 @@ impl AppView {
                 "{} → {} 章 · {} 项变化",
                 old.chapters.len(),
                 p.next.chapters.len(),
-                p.changed.len()
+                p.changed.len() - p.skipped.len()
             ))
-            .child(p.label.clone())
+            .when(p.metadata_changed, |d| {
+                d.child(format!(
+                    "书名：{} → {}；作者：{} → {}",
+                    old.title,
+                    p.next.title,
+                    old.author.as_deref().unwrap_or("未填写"),
+                    p.next.author.as_deref().unwrap_or("未填写")
+                ))
+            })
+            .when(p.skipped.is_empty(), |d| d.child(p.label.clone()))
             .child(action(
                 cx,
                 if self.show_original {
@@ -202,23 +228,25 @@ impl AppView {
                 true,
                 |v, cx| {
                     v.show_original = !v.show_original;
-                    v.select(v.selected, cx);
+                    v.refresh(cx);
                 },
             ))
             .child(action(
                 cx,
                 "下一处变化",
-                !p.changed.is_empty(),
+                p.changed.len() > p.skipped.len(),
                 |v, cx| {
-                    if let Some(p) = &v.preview {
-                        let n = p
-                            .changed
-                            .iter()
-                            .find(|&&x| x > v.selected)
-                            .copied()
-                            .unwrap_or(p.changed[0]);
-                        v.show_original = n >= p.next.chapters.len();
+                    let Some(p) = &v.preview else { return };
+                    let Some(n) = p.next_change(v.selected) else {
+                        return;
+                    };
+                    let original = n >= p.next.chapters.len();
+                    if original == v.show_original {
                         v.select(n, cx);
+                    } else {
+                        v.show_original = original;
+                        v.selected = n;
+                        v.refresh(cx);
                     }
                 },
             ))
@@ -232,11 +260,10 @@ impl AppView {
                     },
                     p.changed.binary_search(&i).is_ok(),
                     move |v, cx| {
-                        if let Some(p) = &mut v.preview {
-                            if !p.skipped.remove(&i) {
-                                p.skipped.insert(i);
-                            }
-                            cx.notify();
+                        if let (Some(p), Some(l)) = (&mut v.preview, &v.loaded) {
+                            p.toggle_skip(i, &l.doc);
+                            v.show_original = false;
+                            v.refresh(cx);
                         }
                     },
                 ))
@@ -245,15 +272,17 @@ impl AppView {
             .child(action(
                 cx,
                 "确认应用",
-                p.changed.len() > p.skipped.len(),
+                p.metadata_changed || p.changed.len() > p.skipped.len(),
                 Self::accept,
             ))
             .child(action(cx, "放弃 / 返回", true, Self::discard));
         if !diff.is_empty() {
             col = col.child(div().p_2().bg(rgb(0xfaf2de)).child(diff));
         }
-        for s in &p.examples {
-            col = col.child(div().p_2().bg(rgb(0xeaf2ee)).child(s.clone()));
+        if p.skipped.is_empty() {
+            for s in &p.examples {
+                col = col.child(div().p_2().bg(rgb(0xeaf2ee)).child(s.clone()));
+            }
         }
         div().flex_1().min_h_0().child(
             div()
@@ -370,6 +399,32 @@ impl AppView {
         let i = self.selected;
         self.chapter_op(|b| b.rename(i, &name), cx);
     }
+    /// 行内多标题辅助拆分：把本章拼接的明确标题断为独立行后按标题重分本章，
+    /// 仅插入换行（无字符损失），生成结构预览供确认；未检测到则提示。
+    pub(super) fn split_inline_titles(&mut self, cx: &mut Context<Self>) {
+        let i = self.selected;
+        self.chapter_op(
+            |b| {
+                let c = b
+                    .chapters
+                    .get(i)
+                    .ok_or_else(|| core::Error::Book("章节索引越界".into()))?;
+                let mut text = String::new();
+                if let Some(h) = &c.heading {
+                    text.push_str(h);
+                }
+                text.push_str(&c.body);
+                let broken = heading::break_inline_titles(&text);
+                if broken == text {
+                    return Err(core::Error::Book("本章未检测到行内多标题".into()));
+                }
+                let split = OwnedBook::from_text(&broken, &b.title, b.author.as_deref(), None)?;
+                b.chapters.splice(i..=i, split.chapters);
+                Ok(())
+            },
+            cx,
+        );
+    }
     pub(super) fn renumber(&mut self, cx: &mut Context<Self>) {
         let Ok(start) = self.renumber_start.read(cx).value().trim().parse() else {
             self.report("请输入非负整数", cx);
@@ -407,6 +462,28 @@ impl AppView {
             cx,
         );
     }
+    /// 删除多选章节：逆序移除选中下标，预览确认；拒绝空选与全选（不得删空全书）。
+    pub(super) fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let remove: Vec<usize> = self.selected_set.iter().copied().collect();
+        let count = self.active().map_or(0, |b| b.chapters.len());
+        if remove.is_empty() {
+            self.report("请先在目录中多选章节（Cmd 点击切换，Shift 点击选范围）", cx);
+            return;
+        }
+        if remove.len() >= count {
+            self.report("不能删除全部章节", cx);
+            return;
+        }
+        self.chapter_op(
+            move |b| {
+                for i in remove.into_iter().rev() {
+                    b.chapters.remove(i);
+                }
+                Ok(())
+            },
+            cx,
+        );
+    }
     pub(super) fn resplit_pattern(&mut self, cx: &mut Context<Self>) {
         let p = self.chapter_pattern.read(cx).value().trim().to_owned();
         let a = self.chapter_additional.read(cx).value().trim().to_owned();
@@ -428,27 +505,11 @@ impl AppView {
     }
     /// 错字/敏感词替换对：仅替换正文，生成预览供逐章确认，不自动提交。
     pub(super) fn apply_review_pairs(&mut self, cx: &mut Context<Self>) {
-        let pairs = self.review_pairs.clone();
-        if pairs.is_empty() {
-            self.report("请先导入错字/敏感词替换对", cx);
-            return;
-        }
-        self.preview_job(
-            move |mut b| {
-                let mut n = 0;
-                for c in &mut b.chapters {
-                    for (wrong, right) in &pairs {
-                        let count = c.body.matches(wrong.as_str()).count();
-                        if count > 0 {
-                            c.body = c.body.replace(wrong.as_str(), right);
-                            n += count;
-                        }
-                    }
-                }
-                Ok((b, format!("词对替换 {n} 处（仅正文）"), vec![]))
-            },
-            cx,
-        );
+        self.organize(Action::PairsOnly, cx);
+    }
+    /// 拼音还原：仅用用户确认词表替换正文中带声调拼音，生成预览逐章确认。
+    pub(super) fn apply_pinyin(&mut self, cx: &mut Context<Self>) {
+        self.organize(Action::PinyinOnly, cx);
     }
     /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与样例，不改正文。
     pub(super) fn run_audit(&mut self, cx: &mut Context<Self>) {
@@ -525,7 +586,17 @@ impl AppView {
             self.use_regex,
         );
         self.preview_job(
-            move |b| run_pipeline(b, Pipeline::new().push(r?.compile()?), None),
+            move |b| {
+                let pipe = Pipeline::new().push(r?.compile()?);
+                let input = b.to_text();
+                let preview = pipe.preview_with_limits(
+                    &input,
+                    None,
+                    Some(std::time::Duration::from_secs(30)),
+                )?;
+                let next = core::document::apply_stages(&b, &preview.stages())?;
+                Ok((next, preview.summary(), preview.examples(16)))
+            },
             cx,
         );
     }
@@ -582,71 +653,160 @@ impl AppView {
         );
     }
     pub(super) fn proof_preview(&mut self, cx: &mut Context<Self>) {
-        let plan = self.plan.clone();
-        self.preview_job(
-            move |mut b| {
-                let n = plan.apply(&mut b)?;
-                Ok((b, format!("排版改变 {n} 章，未执行规则库"), vec![]))
-            },
-            cx,
-        );
-    }
-    fn rules_with(&mut self, plan: Option<Plan>, cx: &mut Context<Self>) {
-        let library = self.rules.clone();
-        self.preview_job(
-            move |book| {
-                let (p, errors) = library.to_pipeline();
-                if !errors.is_empty() {
-                    return Err(core::Error::Edit(errors.join("；")));
-                }
-                run_pipeline(book, p, plan)
-            },
-            cx,
-        );
+        self.organize(Action::PlanOnly, cx);
     }
     pub(super) fn auto_preview(&mut self, cx: &mut Context<Self>) {
-        self.rules_with(Some(self.plan.clone()), cx);
+        self.organize(Action::Preview, cx);
     }
-    /// 一键自动整理：安全流水线（基础排版+规范化+按章号重排）一次提交，可整体撤销，
-    /// 不逐步预览、不改原文件。不含广告删除/屏蔽码/导入规则/重编号（需显式授权）。
     pub(super) fn auto_organize(&mut self, cx: &mut Context<Self>) {
+        self.organize(Action::Apply, cx);
+    }
+    pub(super) fn auto_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = self.output_dir() {
+            self.organize(Action::Export(dir), cx);
+        } else {
+            self.report("请在导出页选择输出目录", cx);
+        }
+    }
+    pub(super) fn authorized_pairs(&self) -> Vec<(String, String)> {
+        if self.pairs_enabled {
+            self.review_pairs.clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn authorized_pinyin(&self) -> Vec<(String, String)> {
+        if self.pinyin_enabled {
+            self.pinyin_pairs.clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn organize(&mut self, action: Action, cx: &mut Context<Self>) {
         if !self.idle() {
             return;
         }
-        let Some(l) = &self.loaded else {
-            return;
-        };
+        let Some(l) = &self.loaded else { return };
         let book = l.doc.book().clone();
         let revision = l.doc.revision();
+        let preview = !matches!(action, Action::Apply | Action::Export(_));
+        let (plan, rules, pairs) = match action {
+            Action::PlanOnly => (self.plan.clone(), RuleLibrary::default(), Vec::new()),
+            Action::RulesOnly => (Plan::default(), self.rules.clone(), Vec::new()),
+            Action::PairsOnly => (
+                Plan::default(),
+                RuleLibrary::default(),
+                self.review_pairs.clone(),
+            ),
+            Action::PinyinOnly => (Plan::default(), RuleLibrary::default(), Vec::new()),
+            _ => (
+                self.plan.clone(),
+                self.rules.clone(),
+                self.authorized_pairs(),
+            ),
+        };
+        let pinyin = match action {
+            Action::PinyinOnly => self.pinyin_pairs.clone(),
+            Action::Preview | Action::Apply | Action::Export(_) => self.authorized_pinyin(),
+            _ => Vec::new(),
+        };
+        let export = match action {
+            Action::Export(path) => Some((path, self.format.kinds(), self.export_options())),
+            _ => None,
+        };
         self.work(
-            "自动整理中…",
+            "按当前方案整理中…",
             cx,
             move || {
-                let mut next = book;
-                let (formatted, moved) = core::automation::auto_organize(&mut next)?;
-                Ok((next, formatted, moved))
+                let result = core::workflow::Workflow::new(&plan, &rules, pairs)?
+                    .with_pinyin(pinyin)
+                    .run(book)?;
+                let mut summary = result.report.summary();
+                if !result.report.rules.is_empty() {
+                    summary.push_str(&format!("；{}", result.report.rules));
+                }
+                if let Some((path, formats, options)) = export {
+                    result.publish(&path, formats, None, &options)?;
+                    summary = format!("已导出：{}\n{summary}", path.display());
+                }
+                Ok((result, summary))
             },
-            move |v, (next, formatted, moved), cx| {
-                let Some(l) = &mut v.loaded else {
-                    return;
-                };
+            move |v, (result, summary), cx| {
+                let Some(l) = &mut v.loaded else { return };
                 if l.doc.revision() != revision {
-                    v.report("文档已变化，已取消自动整理", cx);
+                    v.report("文档已变化，未提交旧快照", cx);
                     return;
                 }
-                match l.doc.commit(revision, next) {
-                    Ok(true) => v.committed(
-                        &format!("自动整理：排版 {formatted} 章 + 重排 {moved} 章，可撤销"),
-                        cx,
-                    ),
-                    Ok(false) => v.report("自动整理：无需改动", cx),
+                if preview {
+                    let structural = result.report.formatting.moved != 0;
+                    v.start_preview(result.book, summary, result.examples, structural, cx);
+                    return;
+                }
+                v.panel = Panel::Proof;
+                match l.doc.commit(revision, result.book) {
+                    Ok(true) => v.committed(&summary, cx),
+                    Ok(false) => v.report(summary, cx),
                     Err(e) => v.report(e.to_string(), cx),
                 }
             },
         );
     }
     pub(super) fn rule_preview(&mut self, cx: &mut Context<Self>) {
-        self.rules_with(None, cx);
+        self.organize(Action::RulesOnly, cx);
+    }
+}
+
+/// 全书统计快照（纯函数）。供 refresh 后台计算，避免阻塞 UI；可无头单测。
+pub(crate) struct BookStats {
+    pub issues: Vec<heading::Issue>,
+    pub chapter_chars: Vec<usize>,
+    pub flagged: std::collections::BTreeSet<usize>,
+    pub stats: String,
+}
+
+/// 复现 refresh 的全书重负载：告警分析、逐章非空白字数、字符/汉字/行计数、标记集合。
+/// 只读克隆快照，不触碰正式文档，故无修订冲突。
+pub(crate) fn compute_stats(book: &OwnedBook) -> BookStats {
+    let count = book.chapters.len();
+    let issues = heading::analyze(book);
+    let mut chapter_chars = Vec::with_capacity(book.chapters.len());
+    let (mut chars, mut han, mut lines) = (0usize, 0usize, 0usize);
+    for c in &book.chapters {
+        chapter_chars.push(c.body.chars().filter(|ch| !ch.is_whitespace()).count());
+        for s in [c.heading.as_deref().unwrap_or_default(), &c.body] {
+            lines += s.lines().count();
+            for ch in s.chars() {
+                chars += 1;
+                han += usize::from(matches!(ch, '\u{4e00}'..='\u{9fff}'));
+            }
+        }
+    }
+    use heading::IssueKind::*;
+    let mut flagged: std::collections::BTreeSet<usize> = issues
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.kind,
+                DuplicateNumber
+                    | DuplicateTitle
+                    | OutOfOrder
+                    | MissingNumber
+                    | Empty
+                    | TooShort
+                    | TooLong
+                    | NonStandard
+            )
+        })
+        .map(|i| i.index)
+        .collect();
+    for group in heading::duplicate_exact(book) {
+        flagged.extend(group);
+    }
+    BookStats {
+        issues,
+        chapter_chars,
+        flagged,
+        stats: format!("{count} 章 · {lines} 行 · {chars} 字符 · {han} 汉字"),
     }
 }
 
@@ -655,6 +815,22 @@ mod tests {
     use super::*;
     fn book() -> OwnedBook {
         OwnedBook::from_text("第1章 起\n甲\n第2章 承\n乙\n", "书", None, None).unwrap()
+    }
+    #[test]
+    fn compute_stats_counts_chapters_chars_and_flags() {
+        let s = compute_stats(&book());
+        assert_eq!(s.chapter_chars, vec![1, 1]);
+        assert!(s.stats.starts_with("2 章"));
+        // 倒序 + 重号触发标记。
+        let mut b =
+            OwnedBook::from_text("第3章 丙\nX\n第1章 甲\nY\n第1章 甲\nY\n", "书", None, None)
+                .unwrap();
+        let s2 = compute_stats(&b);
+        assert!(!s2.flagged.is_empty());
+        assert_eq!(s2.chapter_chars.len(), b.chapters.len());
+        b.chapters[0].body = "  \n".into();
+        let s3 = compute_stats(&b);
+        assert_eq!(s3.chapter_chars[0], 0); // 空白不计字数
     }
     #[test]
     fn captures_match_sandbox_and_invalid_references_are_rejected() {
@@ -678,6 +854,39 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn metadata_only_preview_can_be_committed_and_undone() {
+        let mut original = book();
+        original.title = "万里".into();
+        original.author = Some("东风".into());
+        let mut doc = Document::new(original.clone());
+        let plan = Plan {
+            convert: Some(core::convert::Variant::Traditional),
+            ..Plan::default()
+        };
+        let result = core::workflow::Workflow::new(&plan, &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(original.clone())
+            .unwrap();
+        let p = Preview::new(&doc, result.book, String::new(), vec![], false, 0);
+        assert!(p.metadata_changed && p.changed.is_empty());
+        assert!(p.apply(&mut doc).unwrap());
+        // 简繁为字级映射（文档约定需人工复核），不做词级消歧：里→裡。
+        assert_eq!(doc.book().title, "萬裡");
+        assert_eq!(doc.book().author.as_deref(), Some("東風"));
+        assert!(doc.undo());
+        assert_eq!(doc.book(), &original);
+    }
+    #[test]
+    fn structural_preview_never_restores_by_index() {
+        let doc = Document::new(book());
+        let mut next = book();
+        next.chapters.swap(0, 1);
+        let mut p = Preview::new(&doc, next.clone(), String::new(), vec![], true, 0);
+        p.toggle_skip(0, &doc);
+        assert_eq!(p.next, next);
+        assert!(p.skipped.is_empty());
+    }
+    #[test]
     fn preview_is_versioned_and_skips_selected_chapters() {
         let mut doc = Document::new(book());
         let mut next = book();
@@ -685,8 +894,20 @@ mod tests {
         next.chapters[1].body = "次\n".into();
         let stale = Preview::new(&doc, next.clone(), String::new(), vec![], false, 0);
         let mut p = Preview::new(&doc, next, String::new(), vec![], false, 0);
-        p.skipped.insert(1);
+        p.toggle_skip(1, &doc);
+        assert_eq!(p.next.chapters[1], doc.book().chapters[1]);
+        assert!(!p.changed_at(1));
+        assert_eq!(p.next_change(0), Some(0));
+        p.toggle_skip(0, &doc);
+        assert_eq!(p.next_change(1), None);
+        p.toggle_skip(0, &doc);
+        p.toggle_skip(1, &doc);
+        assert_eq!(p.next_change(0), Some(1));
+        assert_eq!(p.next.chapters[1].body, "次\n");
+        p.toggle_skip(1, &doc);
+        let shown = p.next.clone();
         assert!(p.apply(&mut doc).unwrap());
+        assert_eq!(doc.book(), &shown);
         assert_eq!(doc.book().chapters[1].body, "乙\n");
         assert!(stale.apply(&mut doc).is_err());
         assert!(doc.undo());

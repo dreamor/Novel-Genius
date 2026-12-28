@@ -172,6 +172,9 @@ pub struct Field {
     selected_range: Range<usize>,
     /// IME 组合（marked）文本的字节范围。
     marked_range: Option<Range<usize>>,
+    // 取消或失焦时需要还原被组字临时覆盖的选区，不能把拼音当成已确认输入。
+    before_mark: Option<(String, Range<usize>)>,
+    blur: Option<gpui::Subscription>,
     focus_handle: FocusHandle,
     last_content_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
@@ -189,6 +192,8 @@ impl Field {
             placeholder,
             selected_range: len..len,
             marked_range: None,
+            before_mark: None,
+            blur: None,
             focus_handle: cx.focus_handle(),
             last_content_bounds: None,
             is_selecting: false,
@@ -201,14 +206,29 @@ impl Field {
         &self.content
     }
 
+    /// 选区移动、程序化同步（包括多行数据的单行显示）及 IME 组字均不算编辑。
+    pub fn committed_change(&self, original: &str) -> Option<&str> {
+        (self.marked_range.is_none() && self.value() != first_line(original))
+            .then(|| self.value().trim())
+    }
+
+    /// 刷新正文时保护尚在进行的组字；只有已确认元数据变化才替换输入内容。
+    pub fn sync_value(&mut self, value: &str, cx: &mut Context<Self>) {
+        let stable = self.before_mark.as_ref().map_or(self.value(), |(s, _)| s);
+        if stable != first_line(value) && stable.trim() != first_line(value) {
+            self.set_value(value.to_owned(), cx);
+        }
+    }
+
     /// 程序化设置文本：只保留第一行，光标置于末尾；内容有变化才 `cx.notify()`。
     pub fn set_value(&mut self, value: String, cx: &mut Context<Self>) {
         let value = first_line(&value);
-        if value == self.content {
+        if value == self.content && self.marked_range.is_none() {
             return;
         }
         self.content = value.to_string();
         self.marked_range = None;
+        self.before_mark = None;
         let len = self.content.len();
         self.selected_range = len..len;
         self.scroll_offset = px(0.);
@@ -290,7 +310,7 @@ impl Field {
     ) {
         window.focus(&self.focus_handle, cx);
         if self.marked_range.is_some() {
-            self.marked_range = None;
+            return;
         }
         let b = self.byte_for_point_x(event.position.x, window);
         if event.click_count == 2 {
@@ -473,15 +493,18 @@ impl Field {
         }
     }
 
-    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_range.is_some() {
-            // 取消组合：移除 marked 文本。
-            if let Some(m) = self.marked_range.clone() {
-                self.content.replace_range(m.clone(), "");
-                self.selected_range = m.start..m.start;
-            }
+    fn cancel_mark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((content, selection)) = self.before_mark.take() {
+            self.content = content;
+            self.selected_range = selection;
             self.marked_range = None;
             self.notify_changed(window, cx);
+        }
+    }
+
+    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            self.cancel_mark(window, cx);
         } else {
             self.selected_range = self.selected_range.end..self.selected_range.end;
             cx.notify();
@@ -555,6 +578,7 @@ impl EntityInputHandler for Field {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.before_mark = None;
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
         window.invalidate_character_coordinates();
@@ -581,6 +605,7 @@ impl EntityInputHandler for Field {
         self.content.replace_range(range.clone(), text);
         let caret = range.start + text.len();
         self.selected_range = caret..caret;
+        self.before_mark = None;
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
         window.invalidate_character_coordinates();
@@ -601,12 +626,18 @@ impl EntityInputHandler for Field {
             .map(|r| utf16_to_byte(&self.content, r.start)..utf16_to_byte(&self.content, r.end))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selection_bounds());
-        self.content.replace_range(range.clone(), new_text);
         if new_text.is_empty() {
-            self.marked_range = None;
-        } else {
-            self.marked_range = Some(range.start..range.start + new_text.len());
+            self.cancel_mark(window, cx);
+            return;
         }
+        if self.before_mark.is_none() {
+            self.before_mark = Some((self.content.clone(), self.selected_range.clone()));
+        }
+        if self.blur.is_none() {
+            self.blur = Some(cx.on_blur(&self.focus_handle, window, Self::cancel_mark));
+        }
+        self.content.replace_range(range.clone(), new_text);
+        self.marked_range = Some(range.start..range.start + new_text.len());
         let start_u16 = byte_to_utf16(&self.content, range.start);
         self.selected_range = match new_selected_range {
             Some(r) => {

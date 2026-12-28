@@ -5,25 +5,29 @@ use novel_genius_core::{
     batch::{self, BatchJob},
     chapter,
     convert::Variant,
-    document,
-    epub::{EpubVersion, ExportOptions},
+    epub::{Cover, EpubVersion, ExportOptions},
+    epub_style::StyleOptions,
     heading::{self, IssueKind},
     kindle::{self, KindleFormat},
+    legacy_import,
     model::OwnedBook,
+    project::Project,
     publication, review,
     rulelib::RuleLibrary,
     text::{
-        decode_strict, decode_strict_with_meta, decode_with_encoding, normalize_to_lf, Encoding,
+        decode_strict, decode_strict_with_meta, decode_with_encoding, detect_newline,
+        normalize_to_lf, Encoding,
     },
+    workflow::{self, Workflow},
     Error, Result,
 };
-use std::{
-    collections::BTreeMap, env, ffi::OsString, fs, path::PathBuf, process::ExitCode, time::Duration,
-};
+use std::{collections::BTreeMap, env, ffi::OsString, fs, path::PathBuf, process::ExitCode};
 
-const USAGE: &str = "ng-book <输入.txt> <新输出目录> [选项]
-ng-book <输入.txt> [新输出目录] --check-only [选项]
+const USAGE: &str = "ng-book <输入.txt|项目.ngproj> <新输出目录> [选项]
+ng-book <输入.txt|项目.ngproj> [新输出目录] --check-only [选项]
 ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
+  输入为 .ngproj 时导出已确认的书，默认不重新分章、不执行存档内规则/方案；
+  --heading/--additional/--split-length/--encoding 对 .ngproj 不可用。
   --plan JSON文件路径      应用指定的整理方案；缺省不自动校对
   --check-only             仅报告整理前后统计和告警，不写文件、不调用转换器
   --title 书名             默认取文件名《书名》或输入文件主名（单本）
@@ -36,8 +40,14 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --converter 程序路径     可选，指定可信的 Calibre ebook-convert
   --epub3                  导出 EPUB3（nav.xhtml），缺省 EPUB2
   --convert 方向           简繁转换：s2t（简→繁）| t2s（繁→简），字级映射需人工复核
+  --convert-phrases        简→繁保守词组消歧（须配合 --convert s2t）；部分覆盖，非 OpenCC 质量
+  --cover 图片路径         图片封面（png/gif/svg/jpg/jpeg），缺省文字封面
+  --style 预设             排版样式：simple（默认）| webnovel | classic
   --embed-font 字体路径    可选，按全书用字子集化 TTF/TTC/OTF 并嵌入 EPUB
-  --review 词对文件        错→正 替换对（制表符/等号/空格/两行一组），应用到正文（单本）
+  --review 词对文件        错→正 替换对（制表符/等号/空格/两行一组），授权应用到正文
+  --pinyin 词表文件        用户确认的 拼音→汉字 词表，仅整段命中还原正文（显式传入即授权）
+  --easypub-config 文件    只读解析 EasyPub config.xml 并报告（不应用任何正则/选项）
+  --save-project 文件      成书后另存项目存档 .ngproj（不覆盖已存在文件；--check-only 下不可用）
   --custreg 文件           导入 txtFormat 自定义正则合集并执行（显式传入即授权）
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
   --rules JSON文件         导入原生规则库 JSON，按文件内启用标记执行
@@ -49,8 +59,8 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --delete-duplicates      删除完全重复章（标题+正文逐字相同，每组保留首个）
   --export-chapter-list 文件  导出章节清单（顺序/标题/字数/??? 告警）
 批处理逐文件输出到 <输出目录>/<主名>/，不覆盖旧结果；--title/--author/--heading/
---additional/--split-length/--review/--encoding 仅单本可用。
-成书时保留 book.epub，不覆盖旧目录。";
+--additional/--split-length/--encoding 仅单本可用；批处理支持 --auto 和 --review。
+成书同时生成 UTF-8 book.txt、book.epub、report.json，不覆盖旧目录。";
 
 struct Options {
     source: Option<PathBuf>,
@@ -68,8 +78,14 @@ struct Options {
     converter: Option<PathBuf>,
     epub3: bool,
     convert: Option<Variant>,
+    convert_phrases: bool,
+    cover: Option<PathBuf>,
+    style: Option<String>,
     embed_font: Option<PathBuf>,
     review: Option<PathBuf>,
+    pinyin: Option<PathBuf>,
+    easypub_config: Option<PathBuf>,
+    save_project: Option<PathBuf>,
     custreg: Option<PathBuf>,
     remove: Option<PathBuf>,
     rules_json: Option<PathBuf>,
@@ -101,8 +117,14 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         converter: None,
         epub3: false,
         convert: None,
+        convert_phrases: false,
+        cover: None,
+        style: None,
         embed_font: None,
         review: None,
+        pinyin: None,
+        easypub_config: None,
+        save_project: None,
         custreg: None,
         remove: None,
         rules_json: None,
@@ -151,6 +173,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             options.auto = true;
             continue;
         }
+        if key == "--convert-phrases" {
+            options.convert_phrases = true;
+            continue;
+        }
         let value = args
             .next_if(|arg| !arg.as_encoded_bytes().starts_with(b"--"))
             .ok_or_else(usage)?;
@@ -172,6 +198,22 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
         if key == "--review" {
             options.review = Some(value.into());
+            continue;
+        }
+        if key == "--pinyin" {
+            options.pinyin = Some(value.into());
+            continue;
+        }
+        if key == "--cover" {
+            options.cover = Some(value.into());
+            continue;
+        }
+        if key == "--easypub-config" {
+            options.easypub_config = Some(value.into());
+            continue;
+        }
+        if key == "--save-project" {
+            options.save_project = Some(value.into());
             continue;
         }
         if key == "--custreg" {
@@ -222,6 +264,12 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
                     _ => return Err(usage()),
                 }
             }
+            Some("--style") => {
+                if !matches!(value.as_str(), "simple" | "webnovel" | "classic") {
+                    return Err(usage());
+                }
+                options.style = Some(value);
+            }
             Some("--encoding") => {
                 options.encoding = match value.as_str() {
                     "auto" => None,
@@ -246,6 +294,15 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             _ => return Err(usage()),
         }
     }
+    if check_only && options.chapter_list.is_some() {
+        return Err(Error::Book("--check-only 不允许写出章节清单".into()));
+    }
+    if check_only && options.save_project.is_some() {
+        return Err(Error::Book("--check-only 不允许写出项目存档".into()));
+    }
+    if options.convert_phrases && options.convert != Some(Variant::Traditional) {
+        return Err(Error::Book("--convert-phrases 须配合 --convert s2t".into()));
+    }
     if options.batch_out.is_some() {
         if positional.is_empty() {
             return Err(usage());
@@ -258,14 +315,16 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--heading", options.heading.is_some()),
             ("--additional", options.additional.is_some()),
             ("--split-length", options.split_length.is_some()),
-            ("--review", options.review.is_some()),
             ("--encoding", options.encoding.is_some()),
             ("--audit", options.audit),
             ("--reorder", options.reorder),
             ("--renumber", options.renumber.is_some()),
             ("--delete-duplicates", options.delete_duplicates),
             ("--export-chapter-list", options.chapter_list.is_some()),
-            ("--auto", options.auto),
+            ("--reset-volume", options.reset_volume),
+            ("--save-project", options.save_project.is_some()),
+            ("--pinyin", options.pinyin.is_some()),
+            ("--easypub-config", options.easypub_config.is_some()),
         ] {
             if set {
                 return Err(Error::Book(format!("{flag} 仅单本可用，批处理请去掉")));
@@ -295,6 +354,24 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             "--split-length 与 --heading/--additional 互斥".into(),
         ));
     }
+    // .ngproj 已是确认边界，重分章/改编码会破坏手工切点，明确拒绝。
+    let is_project = options
+        .source
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"));
+    if is_project
+        && (options.heading.is_some()
+            || options.additional.is_some()
+            || options.split_length.is_some()
+            || options.encoding.is_some())
+    {
+        return Err(Error::Book(
+            "--heading/--additional/--split-length/--encoding 对 .ngproj 不可用（会破坏已确认边界）"
+                .into(),
+        ));
+    }
     Ok(options)
 }
 
@@ -322,11 +399,23 @@ fn build_library(opts: &Options) -> Result<RuleLibrary> {
     if let Some(path) = &opts.remove {
         let raw = fs::read(path).map_err(|e| Error::Book(format!("读取 --remove 失败：{e}")))?;
         let content = decode_strict(&raw)?.0;
+        // CLI 只构建本次执行视图。不能把 JSON 中禁用的旧词条并入新授权。
+        if !library.literals_enabled {
+            library.literals.clear();
+        }
         let n = library.add_remove(&content);
         library.literals_enabled = true;
         println!("remove 导入 {n} 条（字面删除已启用）");
     }
     Ok(library)
+}
+
+fn load_pairs(opts: &Options) -> Result<Vec<(String, String)>> {
+    let Some(path) = &opts.review else {
+        return Ok(Vec::new());
+    };
+    let raw = fs::read(path).map_err(|e| Error::Book(format!("读取 --review 失败：{e}")))?;
+    Ok(review::parse_pairs(&decode_strict(&raw)?.0))
 }
 
 fn load_plan(opts: &Options) -> Result<Plan> {
@@ -352,7 +441,18 @@ fn load_plan(opts: &Options) -> Result<Plan> {
     if let Some(variant) = opts.convert {
         plan.convert = Some(variant);
     }
+    if opts.convert_phrases {
+        plan.convert_phrases = true;
+    }
     Ok(plan)
+}
+
+fn load_pinyin(opts: &Options) -> Result<Vec<(String, String)>> {
+    let Some(path) = &opts.pinyin else {
+        return Ok(Vec::new());
+    };
+    let raw = fs::read(path).map_err(|e| Error::Book(format!("读取 --pinyin 失败：{e}")))?;
+    Ok(review::parse_pairs(&decode_strict(&raw)?.0))
 }
 
 fn export_options(opts: &Options) -> Result<ExportOptions> {
@@ -361,35 +461,50 @@ fn export_options(opts: &Options) -> Result<ExportOptions> {
     } else {
         None
     };
+    let cover = if let Some(path) = opts.cover.as_ref() {
+        let bytes = fs::read(path).map_err(|e| Error::Book(format!("读取封面失败：{e}")))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "svg" => "image/svg+xml",
+            "jpg" | "jpeg" => "image/jpeg",
+            _ => return Err(Error::Book("封面须为 png/gif/svg/jpg/jpeg".into())),
+        };
+        Cover::Image {
+            bytes,
+            mime: mime.into(),
+        }
+    } else {
+        Cover::Text
+    };
+    let style = match opts.style.as_deref() {
+        Some("webnovel") => StyleOptions::webnovel(),
+        Some("classic") => StyleOptions::classic(),
+        Some("simple") => StyleOptions::simple(),
+        _ => StyleOptions::default(),
+    };
     Ok(ExportOptions {
         version: if opts.epub3 {
             EpubVersion::V3
         } else {
             EpubVersion::V2
         },
+        cover,
+        style,
         embed_font,
         ..ExportOptions::epub2_default()
     })
 }
 
-fn summary(book: &OwnedBook) -> String {
-    let headings = book.chapters.iter().filter(|c| c.heading.is_some()).count();
-    let mut empty = 0;
-    let mut chars = 0;
-    for chapter in &book.chapters {
-        let n = chapter
-            .body
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .count();
-        chars += n;
-        empty += usize::from(n == 0);
-    }
-    // Issue.message 可能含原始标题，只汇总类别和数量。
-    let issues = heading::analyze(book);
+fn summary(analysis: &workflow::Analysis) -> String {
     let mut counts = BTreeMap::new();
-    for issue in &issues {
-        let label = match issue.kind {
+    for (kind, indices) in &analysis.issues {
+        let label = match kind {
             IssueKind::DuplicateNumber => "重号",
             IssueKind::OutOfOrder => "倒序",
             IssueKind::MissingNumber => "缺号区间",
@@ -401,13 +516,14 @@ fn summary(book: &OwnedBook) -> String {
             IssueKind::NonStandard => "标题不规范",
             IssueKind::PossibleAd => "疑似广告",
             IssueKind::Pinyin => "疑似拼音",
+            IssueKind::InlineTitles => "行内多标题",
         };
-        *counts.entry(label).or_insert(0) += 1;
+        *counts.entry(label).or_insert(0) += indices.len();
     }
+    let total: usize = analysis.issues.values().map(Vec::len).sum();
     let mut report = format!(
-        "识别标题 {headings}，共 {} 章（空章 {empty}），正文 {chars} 字（不计空白）；告警 {}",
-        book.chapters.len(),
-        issues.len()
+        "识别标题 {}，共 {} 章（空章 {}），正文 {} 字（不计空白）；告警 {total}",
+        analysis.headings, analysis.chapters, analysis.empty, analysis.body_chars
     );
     for (label, count) in counts {
         report.push_str(&format!("，{label} {count}"));
@@ -437,11 +553,12 @@ fn run_batch(opts: Options) -> Result<()> {
         formats: opts.formats.to_vec(),
         export_epub: !opts.check_only,
     };
-    let reports = batch::run_with_plan(
+    let reports = batch::run_with_pairs(
         &job,
         opts.converter.as_deref(),
         &plan,
         &options,
+        load_pairs(&opts)?,
         |i, total, file| {
             println!("[{}/{total}] {file}", i + 1);
         },
@@ -479,38 +596,62 @@ fn run(opts: Options) -> Result<()> {
             )));
         }
     }
-    let raw = fs::read(&source)?;
-    let (decoded, meta) = match opts.encoding {
-        Some(enc) => decode_with_encoding(&raw, enc)?,
-        None => decode_strict_with_meta(&raw)?,
-    };
-    drop(raw);
-    let text = if decoded.contains('\r') {
-        normalize_to_lf(&decoded)
-    } else {
-        decoded
-    };
-    // 显式 --title/--author 优先；缺省才用保守的本地建议（不改动原文）。
-    let stem = source
-        .file_stem()
+    let is_project = source
+        .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let (suggested_title, suggested_author) = publication::suggest_metadata(stem, &text);
-    let title = opts.title.clone().unwrap_or(suggested_title);
-    let author = opts.author.clone().or(suggested_author);
-    let mut book = if let Some(n) = opts.split_length {
-        OwnedBook::split_by_length(&text, &title, author.as_deref(), n)?
+        .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"));
+    let (book, meta, newline) = if is_project {
+        // .ngproj：导出已确认的书。默认不重新分章、不执行存档内规则/方案，
+        // 与桌面一致——显式 --plan/--auto/--rules/--custreg/--remove/--review/
+        // --convert/--reorder/--renumber/--delete-duplicates 才授权再处理。
+        let project = Project::load(&source)?;
+        let meta = project.encoding_meta()?;
+        let newline = project.newline_kind()?;
+        let mut book = project.book;
+        if let Some(t) = &opts.title {
+            book.title = t.clone();
+        }
+        if let Some(a) = &opts.author {
+            book.author = Some(a.clone());
+        }
+        (book, meta, newline)
     } else {
-        OwnedBook::from_book(&chapter::split_with_additional(
-            &text,
-            &title,
-            author.as_deref(),
-            opts.heading.as_deref(),
-            opts.additional.as_deref(),
-        )?)
+        let raw = fs::read(&source)?;
+        let (decoded, meta) = match opts.encoding {
+            Some(enc) => decode_with_encoding(&raw, enc)?,
+            None => decode_strict_with_meta(&raw)?,
+        };
+        drop(raw);
+        // 在归一化前记录源换行风格，供 --save-project 回写。
+        let newline = detect_newline(&decoded);
+        let text = if decoded.contains('\r') {
+            normalize_to_lf(&decoded)
+        } else {
+            decoded
+        };
+        // 显式 --title/--author 优先；缺省才用保守的本地建议（不改动原文）。
+        let stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let (suggested_title, suggested_author) = publication::suggest_metadata(stem, &text);
+        let title = opts.title.clone().unwrap_or(suggested_title);
+        let author = opts.author.clone().or(suggested_author);
+        let book = if let Some(n) = opts.split_length {
+            OwnedBook::split_by_length(&text, &title, author.as_deref(), n)?
+        } else {
+            OwnedBook::from_book(&chapter::split_with_additional(
+                &text,
+                &title,
+                author.as_deref(),
+                opts.heading.as_deref(),
+                opts.additional.as_deref(),
+            )?)
+        };
+        drop(text);
+        (book, meta, newline)
     };
-    drop(text);
-    let before = summary(&book);
+    let before = summary(&workflow::Analysis::new(&book));
     println!(
         "编码 {:?}，BOM={}；归一化前：{before}",
         meta.encoding, meta.has_bom
@@ -519,93 +660,44 @@ fn run(opts: Options) -> Result<()> {
         eprintln!("未识别到标题，保留全文为一章。可用 --heading 指定标题规则。");
     }
 
-    // 规则库（显式开关授权）→ 错字词对 → 排版方案（含简繁末步）。
+    let mut plan = load_plan(&opts)?;
+    plan.reorder |= opts.reorder;
     let library = build_library(&opts)?;
-    let has_rules = library.rules.iter().any(|r| r.enabled)
-        || (library.literals_enabled && !library.literals.is_empty());
-    if has_rules {
-        let (pipe, errors) = library.to_pipeline();
-        if !errors.is_empty() {
-            return Err(Error::Book(format!("规则编译失败：{}", errors.join("；"))));
-        }
-        let input = book.to_text();
-        let preview = pipe.preview_with_limits(&input, None, Some(Duration::from_secs(60)))?;
-        println!("规则：{}", preview.summary());
-        book = document::apply_stages(&book, &preview.stages())?;
+    let mut flow =
+        Workflow::new(&plan, &library, load_pairs(&opts)?)?.with_pinyin(load_pinyin(&opts)?);
+    flow.delete_duplicates = opts.delete_duplicates;
+    flow.renumber = opts.renumber.map(|n| (n, opts.reset_volume));
+    let outcome = flow.run(book)?;
+    let book = &outcome.book;
+    let report = &outcome.report;
+    if !report.rules.is_empty() {
+        println!("规则：{}", report.rules);
     }
-    let plan = load_plan(&opts)?;
-    let mut touched = has_rules;
-    // 错字词对先于排版与简繁执行：词对按源文（通常简体）书写，
-    // 若先转繁会使简体词对失配。
-    if let Some(path) = opts.review.as_ref() {
-        let raw = fs::read(path).map_err(|e| Error::Book(format!("读取 --review 失败：{e}")))?;
-        let content = decode_strict(&raw)?.0;
-        let pairs = review::parse_pairs(&content);
-        let mut replaced = 0;
-        for c in &mut book.chapters {
-            for (wrong, right) in &pairs {
-                let n = c.body.matches(wrong.as_str()).count();
-                if n > 0 {
-                    c.body = c.body.replace(wrong.as_str(), right);
-                    replaced += n;
-                }
-            }
-        }
-        touched |= replaced > 0;
-        println!("审阅词对 {} 条，正文替换 {replaced} 处", pairs.len());
-    }
-    let changed = plan.apply(&mut book)?;
-    // 自动章节整理（显式开关授权）：去重 → 按章号重排 → 重编号。
     if opts.delete_duplicates {
-        let groups = heading::duplicate_exact(&book);
-        let dup_count: usize = groups.iter().map(|g| g.len() - 1).sum();
-        let mut remove: Vec<usize> = groups.iter().flat_map(|g| g[1..].iter().copied()).collect();
-        if !remove.is_empty() {
-            remove.sort_unstable();
-            for i in remove.into_iter().rev() {
-                book.chapters.remove(i);
-            }
-            touched = true;
-            println!("删除完全重复章 {dup_count} 章（每组保留首个）");
-        }
-    }
-    if opts.reorder || opts.auto {
-        let moved = heading::reorder(&mut book)?;
-        touched |= moved > 0;
-        println!("按章号重排：移动 {moved} 章");
+        println!("删除完全重复章 {} 章（每组保留首个）", report.deleted);
     }
     if let Some(start) = opts.renumber {
-        heading::renumber(&mut book, start, opts.reset_volume)?;
-        touched = true;
-        println!(
-            "重编号：从 {start} 起{}",
-            if opts.reset_volume {
-                "（每卷重置）"
-            } else {
-                "（全书连续）"
-            }
-        );
+        println!("重编号：从 {start} 起");
     }
     if let Some(path) = opts.chapter_list.as_ref() {
-        fs::write(path, heading::export_list(&book))
+        workflow::write_new(path, heading::export_list(book).as_bytes())
             .map_err(|e| Error::Book(format!("导出章节清单失败：{e}")))?;
         println!("章节清单：{}", path.display());
     }
-    if opts.plan.is_some()
-        || opts.auto
-        || opts.convert.is_some()
-        || touched
-        || opts.directory.is_none()
-    {
-        let after = if changed == 0 && !touched {
-            before
-        } else {
-            summary(&book)
-        };
-        println!("归一化后：{after}；变更 {changed} 章");
-    }
+    println!("{}", report.summary());
+    println!(
+        "归一化后：{}；变更 {} 章",
+        summary(&report.after),
+        report.formatting.changed
+    );
     if opts.audit {
-        print_audit(&book);
+        print_audit(book);
+    }
+    if let Some(path) = &opts.easypub_config {
+        let raw =
+            fs::read(path).map_err(|e| Error::Book(format!("读取 --easypub-config 失败：{e}")))?;
+        let cfg = legacy_import::easypub::parse_config(&decode_strict(&raw)?.0)?;
+        print!("{}", legacy_import::easypub::report(&cfg));
     }
     let Some(dir) = opts.directory.as_deref() else {
         // 仅检查：报告拼音建议数量（只审阅，不自动替换）。
@@ -622,13 +714,7 @@ fn run(opts: Options) -> Result<()> {
 
     let options = export_options(&opts)?;
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
-    if let Err(e) = publication::export_with_options(
-        &book.as_book(),
-        dir,
-        opts.formats,
-        opts.converter.as_deref(),
-        &options,
-    ) {
+    if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");
         if epub.is_file() {
             eprintln!("已保留 EPUB：{}", epub.display());
@@ -655,6 +741,26 @@ fn run(opts: Options) -> Result<()> {
             output.display(),
             info.record_count
         );
+    }
+    if let Some(path) = &opts.save_project {
+        if path.try_exists()? {
+            return Err(Error::Book(format!(
+                "项目文件已存在，不覆盖：{}",
+                path.display()
+            )));
+        }
+        let project = Project::from_book(
+            outcome.book.clone(),
+            library,
+            plan,
+            meta,
+            newline,
+            Some(&source),
+        );
+        project
+            .save(path)
+            .map_err(|e| Error::Book(format!("保存项目失败：{e}")))?;
+        println!("项目存档：{}", path.display());
     }
     Ok(())
 }

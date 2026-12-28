@@ -54,6 +54,33 @@ impl Heading<'_> {
         }
     }
 
+    // 物理标题、展示名、已确认层级三者必须相符；不能根据解析结果覆盖手工结构。
+    fn agrees_with(&self, c: &OwnedChapter) -> bool {
+        self.clear && c.level == self.level() && c.title.trim() == self.raw.trim()
+    }
+
+    // 明确标题后第一条非空行若以同号同类型的章/回起头且紧接文字，
+    // 更可能是在叙述本章。保留作正文并提示复核，不合并带分隔符的重号标题。
+    pub(crate) fn echoes_chapter(&self, previous: Option<&str>) -> bool {
+        self.kind == Kind::Chapter
+            && !self.clear
+            && self.number.is_some()
+            && !self.suffix.is_empty()
+            && !self.name.is_empty()
+            && !self.name.starts_with(['（', '('])
+            && self
+                .raw
+                .trim()
+                .strip_suffix(self.name)
+                .is_some_and(|prefix| prefix.ends_with(self.suffix))
+            && previous.and_then(parse).is_some_and(|h| {
+                h.clear
+                    && h.kind == Kind::Chapter
+                    && h.suffix == self.suffix
+                    && h.number == self.number
+            })
+    }
+
     fn with_name(&self, mut title: String) -> String {
         if !self.name.is_empty() {
             // 句式副标题必须保留显式分隔，否则再导入时会被当成正文。
@@ -318,6 +345,93 @@ pub fn is_heading(line: &str) -> bool {
     parse(line).is_some()
 }
 
+/// 检测同一物理行内拼接的多个明确标题，返回各标题前缀的字节区间（相对入参 `line`）。
+///
+/// 保守策略（绝不自动拆行）：
+/// - 仅在行首或空白边界处尝试 [`parse`]，且只计 `clear` 的明确标题；
+///   低置信度候选（裸数字等）不参与，避免把正文误判为标题。
+/// - 散文如「见第1章或第2章」中，标题前无空白边界，故返回空。
+/// - 返回 ≥2 个区间才表示「行内多标题」；普通单标题行返回 1 个，调用方据此判断。
+///
+/// 区间为标题前缀（如「第1章」「楔子」），不含其后的标题名或正文。
+pub fn detect_inline_titles(line: &str) -> Vec<Range<usize>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let base = line.len() - line.trim_start().len();
+    // 候选起点：行首与每个空白字符之后的位置。
+    let mut boundaries = vec![0usize];
+    for (i, c) in trimmed.char_indices() {
+        if c.is_whitespace() {
+            let next = i + c.len_utf8();
+            if next < trimmed.len() {
+                boundaries.push(next);
+            }
+        }
+    }
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut last_end = 0usize;
+    for p in boundaries {
+        if p < last_end {
+            continue;
+        }
+        let sub = &trimmed[p..];
+        let Some(h) = parse(sub) else { continue };
+        if !h.clear {
+            continue;
+        }
+        // clear ⇒ TITLE 必匹配（候选恒为 clear=false）。
+        let Some(m) = TITLE.captures(sub) else {
+            continue;
+        };
+        let Some(whole) = m.get(0) else { continue };
+        // 特殊前缀分支（序章/楔子…）会吞掉尾随空白，去除以仅保留前缀词。
+        let end = sub[..whole.end()].trim_end().len();
+        if end == 0 {
+            continue;
+        }
+        spans.push(base + p..base + p + end);
+        last_end = p + end;
+    }
+    spans
+}
+
+/// 行内是否拼接了 2 个及以上明确标题。
+pub fn has_inline_titles(line: &str) -> bool {
+    detect_inline_titles(line).len() >= 2
+}
+
+/// 辅助拆分：把拼接了 2 个及以上明确标题的物理行，在各标题前插入换行，
+/// 使每个标题成为独立行首，便于后续按标题分章。
+///
+/// 保守保证：
+/// - 仅处理 [`detect_inline_titles`] 返回 ≥2 个区间的行；普通行原样保留。
+/// - 只**插入**换行符，绝不删除或替换任何原有字符（去掉换行后与原文逐字一致）。
+/// - 已在行首（偏移 0）或前一字符已是换行的标题前不再重复插换行。
+///
+/// 这是纯文本变换，是否分章由调用方预览确认；本函数不改变章节结构。
+pub fn break_inline_titles(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let spans = detect_inline_titles(line);
+        if spans.len() < 2 {
+            out.push_str(line);
+            continue;
+        }
+        let mut last = 0;
+        for sp in &spans {
+            out.push_str(&line[last..sp.start]);
+            if sp.start > 0 && !line[..sp.start].ends_with('\n') {
+                out.push('\n');
+            }
+            last = sp.start;
+        }
+        out.push_str(&line[last..]);
+    }
+    out
+}
+
 pub(crate) fn ending(line: &str) -> &'static str {
     if line.ends_with("\r\n") {
         "\r\n"
@@ -328,13 +442,14 @@ pub(crate) fn ending(line: &str) -> &'static str {
     }
 }
 
+fn confirmed(c: &OwnedChapter) -> Option<Heading<'_>> {
+    parse(c.heading.as_deref()?).filter(|h| h.agrees_with(c))
+}
+
 /// 仅规范明确的物理标题，不从正文或自动生成的展示名推测标题。
 pub fn normalize(book: &mut OwnedBook, style: NumberStyle) -> Result<()> {
     for c in &mut book.chapters {
-        let Some(h) = c.heading.as_deref().and_then(parse) else {
-            continue;
-        };
-        if h.clear && c.title.trim() == h.raw.trim() {
+        if let Some(h) = confirmed(c) {
             let title = h.normalized(style);
             c.heading = Some(format!("{title}{}", ending(h.raw)));
             c.title = title;
@@ -364,12 +479,9 @@ pub(crate) fn renumber_with(
         if c.level == 0 && reset {
             next = Some(start);
         }
-        let Some(h) = c.heading.as_deref().and_then(parse) else {
+        let Some(h) = confirmed(c).filter(|h| h.kind == Kind::Chapter) else {
             continue;
         };
-        if c.level != 1 || !h.clear || h.kind != Kind::Chapter || c.title.trim() != h.raw.trim() {
-            continue;
-        }
         let n = next.ok_or_else(|| Error::Book("章节序号溢出".into()))?;
         let suffix = if suffix == "章" { h.suffix } else { suffix };
         let title = h.with_name(format!("{prefix}{n}{suffix}"));
@@ -384,7 +496,7 @@ pub(crate) fn renumber_with(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum IssueKind {
     DuplicateNumber,
     OutOfOrder,
@@ -397,6 +509,9 @@ pub enum IssueKind {
     NonStandard,
     PossibleAd,
     Pinyin,
+    /// 同一物理行内出现 2 个及以上明确标题（如「第1章 起 第2章 承」）。
+    /// 仅检测提示，绝不自动拆行；拆分须用户预览确认。
+    InlineTitles,
 }
 
 /// 带声调的拼音字母（含 ü 与四声）。仅用于审阅提示，绝不自动替换。
@@ -598,7 +713,7 @@ pub fn analyze(book: &OwnedBook) -> Vec<Issue> {
                     _ => (),
                 }
             }
-            if !h.clear || c.title.trim() != h.raw.trim() {
+            if !h.agrees_with(c) {
                 issues.push(entry.issue(LowConfidence, "低置信度标题，请核对切点与标题行".into()));
             } else if h.raw.trim_end_matches(['\r', '\n']) != h.normalized(NumberStyle::Keep) {
                 issues.push(entry.issue(NonStandard, "标题间距或分隔不规范".into()));
@@ -616,12 +731,28 @@ pub fn analyze(book: &OwnedBook) -> Vec<Issue> {
         // 低置信度候选不参与分章；给出所在章和精确行范围，便于用户逐一确认。
         let mut offset = entry.range.end;
         for line in c.body.split_inclusive('\n') {
-            if parse(line).is_some_and(|h| !h.split) {
+            if parse(line).is_some_and(|h| {
+                !h.split
+                    || (h.echoes_chapter(c.heading.as_deref())
+                        && c.body[..offset - entry.range.end].trim().is_empty())
+            }) {
                 issues.push(Issue {
                     index: entry.index,
                     range: offset..offset + line.len(),
                     kind: LowConfidence,
                     message: "低置信度：正文中可能有未分章标题".into(),
+                });
+            }
+            let inline = detect_inline_titles(line);
+            if inline.len() >= 2 {
+                issues.push(Issue {
+                    index: entry.index,
+                    range: offset + inline[0].start..offset + line.trim_end().len(),
+                    kind: InlineTitles,
+                    message: format!(
+                        "行内疑似 {} 个标题拼接，仅提示，请预览确认拆分",
+                        inline.len()
+                    ),
                 });
             }
             offset += line.len();
@@ -704,98 +835,105 @@ pub fn set_spacing(book: &mut OwnedBook, before: usize, after: usize) -> Result<
     Ok(())
 }
 
-fn emit_sorted(
-    units: &[(Option<u64>, Vec<usize>)],
-    book: &OwnedBook,
-    out: &mut Vec<OwnedChapter>,
-    moved: &mut usize,
-) {
-    if units.is_empty() {
-        return;
-    }
-    let mut order: Vec<usize> = (0..units.len()).collect();
-    // 章号升序；重号保持原相对顺序（sort_by_key 稳定）。
-    order.sort_by_key(|&k| (units[k].0.unwrap_or(u64::MAX), k));
-    for (pos, &k) in order.iter().enumerate() {
-        if pos != k {
-            *moved += 1;
-        }
-        for &idx in &units[k].1 {
-            out.push(book.chapters[idx].clone());
-        }
-    }
+struct Unit {
+    number: u64,
+    position: usize,
+    nodes: Vec<OwnedChapter>,
 }
 
-/// 按解析出的章号稳定重排卷内章/回（对应 txtFormat「重排章节顺序」）。
-/// 卷、序/番外/手工边界等无编号章作为锚点不移动；节随所属章移动；重号保持原相对顺序。
-/// 只移动整章（标题+正文），不改写任何正文；返回发生位移的单元数。
-pub fn reorder(book: &mut OwnedBook) -> Result<usize> {
-    let n = book.chapters.len();
-    let mut out = Vec::with_capacity(n);
+fn emit_sorted(units: &mut Vec<Unit>, out: &mut Vec<OwnedChapter>) -> usize {
+    units.sort_by_key(|unit| unit.number);
     let mut moved = 0;
-    let mut i = 0;
-    while i < n {
-        if book.chapters[i].level == 0 {
-            out.push(book.chapters[i].clone());
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < n && book.chapters[i].level != 0 {
-            i += 1;
-        }
-        let seg = &book.chapters[start..i];
-        let mut units: Vec<(Option<u64>, Vec<usize>)> = Vec::new();
-        let mut anchor: Option<Vec<usize>> = None;
-        for (k, c) in seg.iter().enumerate() {
-            let idx = start + k;
-            if c.level == 2 && !units.is_empty() && anchor.is_none() {
-                units.last_mut().unwrap().1.push(idx);
-                continue;
-            }
-            let num = c
-                .heading
-                .as_deref()
-                .and_then(parse)
-                .filter(|h| h.kind == Kind::Chapter)
-                .and_then(|h| h.number);
-            if num.is_some() {
-                if let Some(a) = anchor.take() {
-                    out.extend(a.iter().map(|&j| book.chapters[j].clone()));
-                }
-                units.push((num, vec![idx]));
+    for (pos, mut unit) in units.drain(..).enumerate() {
+        moved += usize::from(pos != unit.position);
+        // 原末章/末节移入书中：正文结束或仅标题两种情况都要独立成行。
+        if let Some(last) = out.last_mut().filter(|_| pos > 0) {
+            let heading = last.heading.as_mut().unwrap(); // 排序段内均为已确认的物理标题
+            let eol = [heading.as_str(), unit.nodes[0].heading.as_deref().unwrap()]
+                .into_iter()
+                .map(ending)
+                .find(|s| !s.is_empty())
+                .unwrap_or("\n");
+            let tail = if last.body.is_empty() {
+                heading
             } else {
-                emit_sorted(&units, book, &mut out, &mut moved);
-                units.clear();
-                anchor.get_or_insert_with(Vec::new).push(idx);
+                &mut last.body
+            };
+            if !tail.ends_with('\n') {
+                tail.push_str(eol);
             }
         }
-        emit_sorted(&units, book, &mut out, &mut moved);
-        if let Some(a) = anchor {
-            out.extend(a.iter().map(|&j| book.chapters[j].clone()));
+        out.append(&mut unit.nodes);
+    }
+    moved
+}
+
+/// 只在连续的明确章/回之间稳定重排；带不确定子节的整棵子树也作为锚点。
+/// 返回发生位移的单元数。除补齐新边界的行尾外，不改写正文。
+pub fn reorder(book: &mut OwnedBook) -> Result<usize> {
+    let mut out = Vec::with_capacity(book.chapters.len());
+    let mut chapters = std::mem::take(&mut book.chapters).into_iter().peekable();
+    let mut units = Vec::new();
+    let mut moved = 0;
+    while let Some(c) = chapters.next() {
+        let mut number = confirmed(&c)
+            .filter(|h| h.kind == Kind::Chapter)
+            .and_then(|h| h.number);
+        let mut nodes = vec![c];
+        while let Some(child) = chapters.next_if(|c| c.level >= 2) {
+            if confirmed(&child).is_none_or(|h| h.kind != Kind::Section) {
+                number = None;
+            }
+            nodes.push(child);
+        }
+        if let Some(number) = number {
+            units.push(Unit {
+                number,
+                position: units.len(),
+                nodes,
+            });
+        } else {
+            moved += emit_sorted(&mut units, &mut out);
+            out.append(&mut nodes);
         }
     }
+    moved += emit_sorted(&mut units, &mut out);
     book.chapters = out;
     Ok(moved)
 }
 
-/// 找出标题与正文完全相同的重复章下标组（仅建议，不自动删除）。
+/// 仅将同父节点、非空、明确的叶子章/节列为可删除候选，物理标题与正文均须完全相同。
 pub fn duplicate_exact(book: &OwnedBook) -> Vec<Vec<usize>> {
-    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut groups = HashMap::new();
+    let mut volume = None;
+    let mut chapter = None;
     for (i, c) in book.chapters.iter().enumerate() {
+        let parent = match c.level {
+            0 => {
+                volume = Some(i);
+                chapter = None;
+                continue;
+            }
+            1 => {
+                chapter = Some(i);
+                volume
+            }
+            2 if chapter.is_some() => chapter,
+            _ => continue,
+        };
+        if book.chapters.get(i + 1).is_some_and(|n| n.level > c.level) || c.body.trim().is_empty() {
+            continue;
+        }
+        let Some(h) = confirmed(c).filter(|h| matches!(h.kind, Kind::Chapter | Kind::Section))
+        else {
+            continue;
+        };
         groups
-            .entry((c.title.trim(), c.body.as_str()))
-            .or_default()
+            .entry((parent, c.level, &c.title, h.raw, &c.body))
+            .or_insert_with(Vec::new)
             .push(i);
     }
-    let mut out: Vec<Vec<usize>> = groups
-        .into_values()
-        .filter(|v| v.len() > 1)
-        .map(|mut v| {
-            v.sort_unstable();
-            v
-        })
-        .collect();
+    let mut out: Vec<_> = groups.into_values().filter(|v| v.len() > 1).collect();
     out.sort_unstable();
     out
 }
