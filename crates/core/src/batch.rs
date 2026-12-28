@@ -7,12 +7,14 @@
 
 use crate::{
     automation::Plan, epub::ExportOptions, kindle::KindleFormat, model::OwnedBook, publication,
-    rulelib::RuleLibrary, text, workflow::Workflow, Result,
+    rulelib::RuleLibrary, text, workflow::Workflow, Error, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Ordering,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
 /// 一批输入文件共享同一规则库与导出设置。
@@ -72,18 +74,65 @@ pub fn run_with_pairs(
     plan: &Plan,
     options: &ExportOptions,
     pairs: Vec<(String, String)>,
+    progress: impl FnMut(usize, usize, &str),
+) -> Vec<BatchReport> {
+    run_controlled(
+        job,
+        converter,
+        plan,
+        options,
+        pairs,
+        &[],
+        &AtomicBool::new(false),
+        0,
+        progress,
+    )
+}
+
+/// 完整批处理：在 [`run_with_pairs`] 基础上支持用户拼音词表、协作取消与失败重试。
+/// - `pinyin`：用户确认的拼音→汉字词表（与单本/桌面同一 `Workflow::with_pinyin`）。
+/// - `cancel`：置 true 后不再开始新文件，剩余文件记为「已取消」；正在处理的当前文件不中断。
+/// - `retries`：单个文件失败后的额外重试次数（0 表示不重试）；重试期间仍响应取消。
+/// 规则只编译一次；输入只读；单文件失败/取消只记入报告，不 panic、不中断整批。
+pub fn run_controlled(
+    job: &BatchJob,
+    converter: Option<&Path>,
+    plan: &Plan,
+    options: &ExportOptions,
+    pairs: Vec<(String, String)>,
+    pinyin: &[(String, String)],
+    cancel: &AtomicBool,
+    retries: usize,
     mut progress: impl FnMut(usize, usize, &str),
 ) -> Vec<BatchReport> {
     let total = job.inputs.len();
     let mut reports = Vec::with_capacity(total);
-    let workflow = Workflow::new(plan, &job.rules, pairs);
+    let workflow =
+        Workflow::new(plan, &job.rules, pairs).map(|flow| flow.with_pinyin(pinyin.to_vec()));
     for (i, input) in job.inputs.iter().enumerate() {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            for remaining in &job.inputs[i..] {
+                reports.push(BatchReport {
+                    file: remaining.display().to_string(),
+                    ok: false,
+                    message: "已取消".into(),
+                    chapters: 0,
+                });
+            }
+            break;
+        }
         let file = input.display().to_string();
         progress(i, total, &file);
-        let result = match &workflow {
+        let run_once = || match &workflow {
             Ok(flow) => process_one(input, job, flow, converter, options),
-            Err(e) => Err(crate::Error::Edit(e.to_string())),
+            Err(e) => Err(Error::Edit(e.to_string())),
         };
+        let mut result = run_once();
+        let mut attempt = 0;
+        while result.is_err() && attempt < retries && !cancel.load(AtomicOrdering::Relaxed) {
+            attempt += 1;
+            result = run_once();
+        }
         match result {
             Ok((chapters, message)) => reports.push(BatchReport {
                 file,
@@ -94,12 +143,96 @@ pub fn run_with_pairs(
             Err(e) => reports.push(BatchReport {
                 file,
                 ok: false,
-                message: e.to_string(),
+                message: if attempt > 0 {
+                    format!("{e}（重试 {attempt} 次仍失败）")
+                } else {
+                    e.to_string()
+                },
                 chapters: 0,
             }),
         }
     }
     reports
+}
+
+/// 文件名自然排序：数字段按数值比较（「第2章」<「第10章」），其余按字符；
+/// 数值相同则前导零少者在前。用于批处理按文件名稳定排序。
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                if x.is_ascii_digit() && y.is_ascii_digit() {
+                    let na: String = ai.by_ref().take_while(char::is_ascii_digit).collect();
+                    let nb: String = bi.by_ref().take_while(char::is_ascii_digit).collect();
+                    let ta = na.trim_start_matches('0');
+                    let tb = nb.trim_start_matches('0');
+                    let ord = ta
+                        .len()
+                        .cmp(&tb.len())
+                        .then_with(|| ta.cmp(tb))
+                        .then_with(|| na.len().cmp(&nb.len()));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    ai.next();
+                    bi.next();
+                    let ord = x.cmp(&y);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 把输入路径展开为去重、自然排序的 TXT 文件列表：目录按 `recursive` 递归收集，
+/// 文件直接纳入；仅保留 `.txt`（不区分大小写）。输入不存在时报错。
+pub fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for input in inputs {
+        if input.is_dir() {
+            collect_dir(input, recursive, &mut files)?;
+        } else if input.is_file() {
+            files.push(input.clone());
+        } else {
+            return Err(Error::Book(format!("输入不存在：{}", input.display())));
+        }
+    }
+    files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")));
+    files.sort_by(|a, b| {
+        let an = a
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bn = b
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        natural_cmp(&an, &bn).then_with(|| a.cmp(b))
+    });
+    files.dedup();
+    Ok(files)
+}
+
+fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            if recursive {
+                collect_dir(&path, true, out)?;
+            }
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// 单文件流程。返回 (章数, 结果说明)。输入只读。
@@ -335,5 +468,86 @@ mod tests {
             ..job.clone()
         };
         assert!(run(&empty, None, |_, _, _| {}).is_empty());
+    }
+
+    #[test]
+    fn natural_sort_orders_numbers_numerically() {
+        assert_eq!(natural_cmp("第2章", "第10章"), Ordering::Less);
+        assert_eq!(natural_cmp("第10章", "第2章"), Ordering::Greater);
+        assert_eq!(natural_cmp("第2章", "第2章"), Ordering::Equal);
+        assert_eq!(natural_cmp("第02章", "第2章"), Ordering::Greater); // 前导零多者后
+        assert_eq!(natural_cmp("a", "b"), Ordering::Less);
+        let mut names = vec!["第10章.txt", "第2章.txt", "第1章.txt"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["第1章.txt", "第2章.txt", "第10章.txt"]);
+    }
+
+    #[test]
+    fn collect_inputs_expands_dirs_recursively_and_sorts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("books");
+        let sub = root.join("子目录");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("第10章.txt"), "x").unwrap();
+        fs::write(root.join("第2章.txt"), "x").unwrap();
+        fs::write(sub.join("第1章.txt"), "x").unwrap();
+        fs::write(root.join("忽略.epub"), "x").unwrap();
+        // 非递归：仅顶层 TXT
+        let flat = collect_inputs(&[root.clone()], false).unwrap();
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].file_name().unwrap(), "第2章.txt");
+        assert_eq!(flat[1].file_name().unwrap(), "第10章.txt");
+        // 递归：含子目录，自然排序
+        let deep = collect_inputs(&[root.clone()], true).unwrap();
+        assert_eq!(deep.len(), 3);
+        assert_eq!(deep[0].file_name().unwrap(), "第1章.txt");
+        assert_eq!(deep[2].file_name().unwrap(), "第10章.txt");
+        // 不存在报错
+        assert!(collect_inputs(&[tmp.path().join("无")], false).is_err());
+    }
+
+    #[test]
+    fn controlled_batch_applies_pinyin_and_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, "第1章 起\n他dēng上山顶\n").unwrap();
+        fs::write(&b, "第1章 承\n乙\n").unwrap();
+        let job = BatchJob {
+            inputs: vec![a, b],
+            rules: RuleLibrary::default(),
+            out_dir: tmp.path().join("out"),
+            formats: vec![],
+            export_epub: false, // 只校对统计，验证拼音命中
+        };
+        let pinyin = vec![("dēng".to_string(), "登".to_string())];
+        // 拼音生效：报告含 corrections（summary 提及）；不取消则两文件都处理。
+        let reports = run_controlled(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &pinyin,
+            &AtomicBool::new(false),
+            0,
+            |_, _, _| {},
+        );
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|r| r.ok));
+        // 预先取消：全部记为已取消，不处理。
+        let cancelled = run_controlled(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &pinyin,
+            &AtomicBool::new(true),
+            0,
+            |_, _, _| {},
+        );
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled.iter().all(|r| !r.ok && r.message == "已取消"));
     }
 }

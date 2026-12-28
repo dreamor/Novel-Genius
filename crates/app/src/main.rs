@@ -179,6 +179,11 @@ struct AppView {
     batch_out: Option<PathBuf>,
     batch_reports: Vec<core::batch::BatchReport>,
     batch_running: bool,
+    /// 批处理目录输入是否递归子目录。
+    batch_recursive: bool,
+    /// 批处理协作取消标志：置 true 后不再开始新文件。
+    batch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    batch_retry_field: Entity<Field>,
 }
 
 impl AppView {
@@ -253,6 +258,9 @@ impl AppView {
             batch_out: None,
             batch_reports: Vec::new(),
             batch_running: false,
+            batch_recursive: false,
+            batch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_retry_field: cx.new(|cx| Field::new("0".to_owned(), "失败重试次数", cx)),
         };
         // 编辑器光标、选区和输入法组字都会通知。只对已上屏的内容变化安排恢复存档。
         cx.observe(&view.editor, |this, editor, cx| {

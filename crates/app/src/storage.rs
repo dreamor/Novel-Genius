@@ -737,8 +737,19 @@ impl AppView {
         let Some(out_dir) = self.batch_out.clone() else {
             return;
         };
+        let inputs = match core::batch::collect_inputs(&self.batch_inputs, self.batch_recursive) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                self.report("批处理未找到任何 TXT 输入", cx);
+                return;
+            }
+            Err(e) => {
+                self.report(e.to_string(), cx);
+                return;
+            }
+        };
         let job = core::batch::BatchJob {
-            inputs: self.batch_inputs.clone(),
+            inputs,
             rules: self.rules.clone(),
             out_dir,
             formats: self.format.kinds().to_vec(),
@@ -747,17 +758,31 @@ impl AppView {
         let plan = self.plan.clone();
         let options = self.export_options();
         let pairs = self.authorized_pairs();
+        let pinyin = self.authorized_pinyin();
+        let retry = self
+            .batch_retry_field
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+        // 每次启动重置取消标志，供「取消批处理」按钮置位。
+        self.batch_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = self.batch_cancel.clone();
         self.batch_running = true;
         self.work(
             "正在批量处理…",
             cx,
             move || {
-                Ok(core::batch::run_with_pairs(
+                Ok(core::batch::run_controlled(
                     &job,
                     None,
                     &plan,
                     &options,
                     pairs,
+                    &pinyin,
+                    &cancel,
+                    retry,
                     |_, _, _| {},
                 ))
             },
@@ -767,6 +792,28 @@ impl AppView {
                 v.batch_reports = reports;
             },
         );
+    }
+    /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
+    pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let dir = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                if let Some(dir) = dir {
+                    v.batch_inputs.push(dir.path().to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// 协作取消正在运行的批处理：当前文件处理完后不再开始新文件。
+    pub(super) fn batch_cancel(&mut self, cx: &mut Context<Self>) {
+        self.batch_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.report("已请求取消批处理（当前文件完成后停止）", cx);
     }
 }
 

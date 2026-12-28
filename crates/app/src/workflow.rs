@@ -675,7 +675,7 @@ impl AppView {
             Vec::new()
         }
     }
-    fn authorized_pinyin(&self) -> Vec<(String, String)> {
+    pub(super) fn authorized_pinyin(&self) -> Vec<(String, String)> {
         if self.pinyin_enabled {
             self.pinyin_pairs.clone()
         } else {

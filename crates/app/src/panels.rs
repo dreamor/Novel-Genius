@@ -1066,10 +1066,14 @@ impl AppView {
             .child(
                 row()
                     .child(button(cx, "选择输入文件", idle, Self::batch_pick_inputs))
+                    .child(button(cx, "选择目录", idle, Self::batch_pick_dir))
                     .child(button(cx, "选择输出目录", idle, Self::batch_pick_out)),
             )
+            .child(toggle(cx, "递归子目录", self.batch_recursive, |v| {
+                v.batch_recursive = !v.batch_recursive;
+            }))
             .child(note(format!(
-                "输入 {} 个文件 · {}",
+                "输入 {} 项（文件/目录，仅 .txt，自然排序）· {}",
                 self.batch_inputs.len(),
                 self.format.label()
             )))
@@ -1079,21 +1083,27 @@ impl AppView {
             )))
             .child(note(self.rule_summary()))
             .child(note(
-                "批处理使用自动探测编码，直接执行当前排版、已启用的规则和已授权的替换对。可先用单本「整理预览」复核。",
+                "批处理使用自动探测编码，直接执行当前排版、已启用的规则、已授权的替换对与拼音词表。可先用单本「整理预览」复核。",
             ))
+            .child(note("失败重试次数（0 表示不重试）："))
+            .child(self.batch_retry_field.clone())
             .when_some(self.plan.validate().err(), |d, e| {
                 d.child(note(e.to_string()).text_color(rgb(0xa34a17)))
             })
-            .child(row().child(button(
-                cx,
-                if idle {
-                    "运行批处理"
-                } else {
-                    "运行中…"
-                },
-                ready,
-                Self::batch_run,
-            )))
+            .child(
+                row()
+                    .child(button(
+                        cx,
+                        if idle {
+                            "运行批处理"
+                        } else {
+                            "运行中…"
+                        },
+                        ready,
+                        Self::batch_run,
+                    ))
+                    .child(button(cx, "取消批处理", !idle, Self::batch_cancel)),
+            )
             .when(!self.batch_reports.is_empty(), |d| {
                 d.child(heading("处理结果"))
             })

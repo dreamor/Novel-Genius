@@ -58,8 +58,11 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --renumber 起始值        重编号（保留副标题）；--reset-volume 每卷重置，缺省全书连续
   --delete-duplicates      删除完全重复章（标题+正文逐字相同，每组保留首个）
   --export-chapter-list 文件  导出章节清单（顺序/标题/字数/??? 告警）
-批处理逐文件输出到 <输出目录>/<主名>/，不覆盖旧结果；--title/--author/--heading/
---additional/--split-length/--encoding 仅单本可用；批处理支持 --auto 和 --review。
+  --recursive              批处理：目录输入递归收集子目录 TXT（缺省仅顶层）
+  --retry 次数             批处理：单文件失败后的额外重试次数（缺省 0）
+批处理输入可为 TXT 文件或目录（按文件名自然排序、去重，仅 .txt）；逐文件输出到
+<输出目录>/<主名>/，不覆盖旧结果；--title/--author/--heading/--additional/--split-length/
+--encoding 仅单本可用；批处理支持 --auto/--review/--pinyin/--recursive/--retry。
 成书同时生成 UTF-8 book.txt、book.epub、report.json，不覆盖旧目录。";
 
 struct Options {
@@ -97,6 +100,8 @@ struct Options {
     delete_duplicates: bool,
     chapter_list: Option<PathBuf>,
     auto: bool,
+    recursive: bool,
+    retry: usize,
 }
 
 fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -136,6 +141,8 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         delete_duplicates: false,
         chapter_list: None,
         auto: false,
+        recursive: false,
+        retry: 0,
     };
     let mut check_only = false;
     let mut positional: Vec<PathBuf> = Vec::new();
@@ -175,6 +182,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
         if key == "--convert-phrases" {
             options.convert_phrases = true;
+            continue;
+        }
+        if key == "--recursive" {
+            options.recursive = true;
             continue;
         }
         let value = args
@@ -257,6 +268,11 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
                         .map_err(|_| Error::Book("--renumber 须为非负整数".into()))?,
                 );
             }
+            Some("--retry") => {
+                options.retry = value
+                    .parse()
+                    .map_err(|_| Error::Book("--retry 须为非负整数".into()))?;
+            }
             Some("--convert") => {
                 options.convert = match value.as_str() {
                     "s2t" => Some(Variant::Traditional),
@@ -323,7 +339,6 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--export-chapter-list", options.chapter_list.is_some()),
             ("--reset-volume", options.reset_volume),
             ("--save-project", options.save_project.is_some()),
-            ("--pinyin", options.pinyin.is_some()),
             ("--easypub-config", options.easypub_config.is_some()),
         ] {
             if set {
@@ -545,20 +560,29 @@ fn run_batch(opts: Options) -> Result<()> {
     let library = build_library(&opts)?;
     let plan = load_plan(&opts)?;
     let options = export_options(&opts)?;
+    // 目录输入展开为 TXT 列表（--recursive 递归子目录），按文件名自然排序、去重。
+    let inputs = batch::collect_inputs(&opts.batch_inputs, opts.recursive)?;
+    if inputs.is_empty() {
+        return Err(Error::Book("批处理未找到任何 TXT 输入".into()));
+    }
     // --check-only 只校对统计，不产生任何输出文件。
     let job = BatchJob {
-        inputs: opts.batch_inputs.clone(),
+        inputs,
         rules: library,
         out_dir: out_dir.clone(),
         formats: opts.formats.to_vec(),
         export_epub: !opts.check_only,
     };
-    let reports = batch::run_with_pairs(
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let reports = batch::run_controlled(
         &job,
         opts.converter.as_deref(),
         &plan,
         &options,
         load_pairs(&opts)?,
+        &load_pinyin(&opts)?,
+        &cancel,
+        opts.retry,
         |i, total, file| {
             println!("[{}/{total}] {file}", i + 1);
         },

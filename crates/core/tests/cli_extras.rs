@@ -240,3 +240,39 @@ fn easypub_config_report_is_read_only() {
     assert!(out.contains("splitmode = 0"));
     assert_eq!(fs::read_to_string(&src).unwrap(), text);
 }
+
+/// 批处理目录化：目录输入递归收集 + 自然排序 + 拼音词表还原。
+#[test]
+fn batch_directory_recursive_natural_sort_and_pinyin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let books = tmp.path().join("books");
+    let sub = books.join("子目录");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(books.join("第10章.txt"), "第1章 起\n他dēng上山顶\n").unwrap();
+    fs::write(books.join("第2章.txt"), "第1章 承\n甲\n").unwrap();
+    fs::write(sub.join("第1章.txt"), "第1章 转\n乙\n").unwrap();
+    fs::write(books.join("忽略.epub"), "不是文本").unwrap();
+    let pinyin = tmp.path().join("拼音.txt");
+    fs::write(&pinyin, "dēng=登\n").unwrap();
+    let out = tmp.path().join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .arg("--batch")
+        .arg(&out)
+        .arg(&books)
+        .args(["--recursive", "--pinyin"])
+        .arg(&pinyin)
+        .args(["--format", "epub"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    // 三个 TXT 各输出一个子目录（epub 被忽略）。
+    let dirs: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok().filter(|e| e.path().is_dir()))
+        .collect();
+    assert_eq!(dirs.len(), 3);
+    // 拼音还原生效：第10章 输出正文含「登上」。
+    let txt = fs::read_to_string(out.join("第10章").join("book.txt")).unwrap();
+    assert!(txt.contains("登上"), "{txt}");
+    assert!(!txt.contains("dēng"));
+}
