@@ -553,6 +553,7 @@ impl AppView {
             FixKind::Plan => {
                 if let Some(apply) = fix.apply {
                     apply(&mut self.plan);
+                    self.settings_changed(cx);
                     self.proof_preview(cx);
                 }
             }

@@ -214,9 +214,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 /// 文件直接纳入；仅保留 `.txt`（不区分大小写）。输入不存在时报错。
 pub fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     for input in inputs {
         if input.is_dir() {
-            collect_dir(input, recursive, &mut files)?;
+            collect_dir(input, recursive, &mut files, &mut visited)?;
         } else if input.is_file() {
             files.push(input.clone());
         } else {
@@ -239,12 +240,22 @@ pub fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf
     Ok(files)
 }
 
-fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_dir(
+    dir: &Path,
+    recursive: bool,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> Result<()> {
+    // 以规范路径去重，防止符号链接环导致无限递归。
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
             if recursive {
-                collect_dir(&path, true, out)?;
+                collect_dir(&path, true, out, visited)?;
             }
         } else if path.is_file() {
             out.push(path);
@@ -570,5 +581,20 @@ mod tests {
         );
         assert_eq!(cancelled.len(), 2);
         assert!(cancelled.iter().all(|r| !r.ok && r.message == "已取消"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_inputs_survives_symlink_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("books");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("第1章.txt"), "x").unwrap();
+        // 子目录指回父目录，形成符号链接环；访问集合应阻止无限递归。
+        let sub = root.join("环");
+        std::os::unix::fs::symlink(&root, &sub).unwrap();
+        let files = collect_inputs(std::slice::from_ref(&root), true).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name().unwrap(), "第1章.txt");
     }
 }

@@ -2998,6 +2998,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-macos",
  "gpui-pre-platform",
+ "gpui-pre-windows",
  "novel-genius-core",
  "regex",
  "rfd",

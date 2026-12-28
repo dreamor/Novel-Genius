@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # 门控 ignored 测试（实书/Calibre/EPUBCheck）不在 CI 跑：无实物与外部工具，缺件不计为通过。
+
+jobs:
+  # macOS 桌面全量：格式 + clippy（含 app）+ 全部默认测试 + 打包冒烟。
+  desktop-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked --workspace
+      - name: bundle smoke
+        run: bash scripts/bundle-macos.sh
+
+  # 核心跨平台：novel-genius-core 零 UI 依赖，应在三大平台编译并通过默认测试。
+  core-cross:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy (core)
+        run: cargo clippy --locked -p novel-genius-core --all-targets -- -D warnings
+      - name: test (core)
+        run: cargo test --locked -p novel-genius-core
+
+  # Windows 桌面构建（实验性）：gpui Windows 后端实机尚未验证，失败不阻断主流水线。
+  desktop-windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build app (experimental)
+        run: cargo build --locked -p novel-genius-app
