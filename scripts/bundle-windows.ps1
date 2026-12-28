@@ -10,7 +10,12 @@ $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
 $Bin = "target/release/novel-genius.exe"
+$Icon = "crates/app/resources/novel-genius.ico"
 $Dir = "target/NovelGenius-windows"
+
+if (-not (Test-Path $Icon)) {
+    throw "未找到 Windows 图标 $Icon，请先提供 crates/app/resources/novel-genius.ico。"
+}
 
 if (-not $NoBuild) {
     Write-Host "==> 构建 release（novel-genius-app）…"
@@ -26,6 +31,7 @@ Write-Host "==> 组装便携目录 $Dir …"
 if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir }
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 Copy-Item $Bin "$Dir/novel-genius.exe"
+Copy-Item $Icon "$Dir/NovelGenius.ico"
 if (Test-Path "README.md") { Copy-Item "README.md" "$Dir/README.md" }
 if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$Dir/LICENSE" }
 

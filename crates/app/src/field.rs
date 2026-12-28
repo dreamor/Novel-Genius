@@ -8,7 +8,7 @@
 //! - 不记录任何输入正文（无日志、无落盘）。
 //!
 //! 用法：启动时调用一次 `Field::bind_keys(cx)`；每个输入框 `cx.new(|cx| Field::new(...))`。
-//! 外层宽度撑满父栏（216–254px），高 38px，长文横向滚动跟随光标且不越界。
+//! 外层宽度撑满父栏，高 40px，长文横向滚动跟随光标且不越界。
 
 use std::ops::Range;
 
@@ -24,17 +24,17 @@ const KEY_CONTEXT: &str = "NovelField";
 
 const FONT_SIZE: f32 = 14.0;
 const LINE_HEIGHT: f32 = 20.0;
-const FIELD_HEIGHT: f32 = 38.0;
+const FIELD_HEIGHT: f32 = 40.0;
 const PADDING_X: f32 = 10.0;
 const CORNER_RADIUS: f32 = 6.0;
 const CARET_WIDTH: f32 = 1.5;
 /// 光标距右边缘的最小留白，也是横向滚动的跟随余量。
 const CARET_PAD: f32 = 2.0;
 
-const COLOR_TEXT: u32 = 0x18342f;
-const COLOR_BORDER: u32 = 0xdadfdc;
-const COLOR_FOCUS: u32 = 0x167769;
-const COLOR_PLACEHOLDER: u32 = 0x9ca3af;
+const COLOR_TEXT: u32 = 0x202a26;
+const COLOR_BORDER: u32 = 0xdce2de;
+const COLOR_FOCUS: u32 = 0x126b5b;
+const COLOR_PLACEHOLDER: u32 = 0x68736d;
 const COLOR_SELECTION: u32 = 0xd6e9e3;
 
 // Novel-Genius mac port: Microsoft YaHei only exists on Windows; use PingFang SC on macOS.

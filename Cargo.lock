@@ -2995,6 +2995,7 @@ dependencies = [
 name = "novel-genius-app"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-pre",
  "gpui-pre-macos",
  "gpui-pre-platform",

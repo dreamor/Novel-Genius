@@ -200,7 +200,7 @@ impl AppView {
         let mut col = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .flex_shrink_0()
             .child(format!(
                 "{} → {} 章 · {} 项变化",
@@ -218,7 +218,7 @@ impl AppView {
                 ))
             })
             .when(p.skipped.is_empty(), |d| d.child(p.label.clone()))
-            .child(action(
+            .child(secondary_action(
                 cx,
                 if self.show_original {
                     "查看结果"
@@ -231,7 +231,7 @@ impl AppView {
                     v.refresh(cx);
                 },
             ))
-            .child(action(
+            .child(secondary_action(
                 cx,
                 "下一处变化",
                 p.changed.len() > p.skipped.len(),
@@ -251,7 +251,7 @@ impl AppView {
                 },
             ))
             .when(!p.structural, |d| {
-                d.child(action(
+                d.child(secondary_action(
                     cx,
                     if skip {
                         "恢复本章改动"
@@ -275,7 +275,7 @@ impl AppView {
                 p.metadata_changed || p.changed.len() > p.skipped.len(),
                 Self::accept,
             ))
-            .child(action(cx, "放弃 / 返回", true, Self::discard));
+            .child(secondary_action(cx, "放弃 / 返回", true, Self::discard));
         if !diff.is_empty() {
             col = col.child(div().p_2().bg(rgb(0xfaf2de)).child(diff));
         }
