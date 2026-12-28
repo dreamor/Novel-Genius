@@ -11,7 +11,7 @@ use novel_genius_core::{
 };
 use std::{
     fs,
-    io::Cursor,
+    io::{Cursor, Read},
     path::Path,
     process::{Command, Output},
 };
@@ -275,4 +275,41 @@ fn batch_directory_recursive_natural_sort_and_pinyin() {
     let txt = fs::read_to_string(out.join("第10章").join("book.txt")).unwrap();
     assert!(txt.contains("登上"), "{txt}");
     assert!(!txt.contains("dēng"));
+}
+
+/// CLI 插图：源目录下的图片经 ![描述](相对路径) 嵌入 EPUB，EPUBCheck 合规由门控测试覆盖。
+#[test]
+fn cli_illustration_embeds_relative_image_from_source_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("书");
+    fs::create_dir_all(&src_dir).unwrap();
+    // 1×1 真实 PNG。
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(src_dir.join("pic.png"), png).unwrap();
+    let src = src_dir.join("小说.txt");
+    fs::write(&src, "第1章 起\n看图![插图](pic.png)\n").unwrap();
+    let out = tmp.path().join("out");
+    let result = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--epub3"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let mut zip = zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    assert!(zip.by_name("OEBPS/images/img0.png").is_ok());
+    let mut chapter = String::new();
+    zip.by_name("OEBPS/chapter0.html")
+        .unwrap()
+        .read_to_string(&mut chapter)
+        .unwrap();
+    assert!(
+        chapter.contains(r#"<img src="images/img0.png" alt="插图"/>"#),
+        "{chapter}"
+    );
 }

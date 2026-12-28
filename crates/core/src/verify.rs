@@ -178,22 +178,48 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()
                 .is_some_and(|nav| navigation(nav, book, false, true))
         })?;
     }
+    let images = crate::epub::collect_images(&book.as_book(), options.image_base.as_deref());
     for (i, c) in book.chapters.iter().enumerate() {
         check_xml(&mut zip, &format!("OEBPS/chapter{i}.html"), |root| {
             let Some(body) = root.children().find(|n| n.has_tag_name("body")) else {
                 return false;
             };
             let mut nodes = body.children().filter(Node::is_element);
-            let mut matches = |tag: &str, text: &str| {
-                nodes.next().is_some_and(|n| {
-                    n.has_tag_name(tag)
-                        && n.first_element_child().is_none()
-                        && n.text().unwrap_or_default() == text
-                })
-            };
-            matches("h2", &c.title)
-                && c.body.split_terminator('\n').all(|line| matches("p", line))
-                && nodes.next().is_none()
+            // 标题段：无子元素、文本即标题。
+            let title_ok = nodes.next().is_some_and(|n| {
+                n.has_tag_name("h2")
+                    && n.first_element_child().is_none()
+                    && n.text().unwrap_or_default() == c.title
+            });
+            if !title_ok {
+                return false;
+            }
+            // 正文段：计入插图 <img>，纯文本与按序 img(src/alt) 均须与期望一致。
+            let lines_ok = c.body.split_terminator('\n').all(|line| {
+                let (expected_text, expected_imgs) = crate::epub::line_expectation(line, &images);
+                let Some(p) = nodes.next() else {
+                    return false;
+                };
+                if !p.has_tag_name("p") {
+                    return false;
+                }
+                let full_text: String = p
+                    .descendants()
+                    .filter(|d| d.is_text())
+                    .filter_map(|d| d.text())
+                    .collect();
+                if full_text != expected_text {
+                    return false;
+                }
+                let elems: Vec<_> = p.children().filter(Node::is_element).collect();
+                elems.len() == expected_imgs.len()
+                    && elems.iter().zip(&expected_imgs).all(|(n, (href, alt))| {
+                        n.has_tag_name("img")
+                            && n.attribute("src") == Some(href.as_str())
+                            && n.attribute("alt") == Some(alt.as_str())
+                    })
+            });
+            lines_ok && nodes.next().is_none()
         })?;
     }
     Ok(())

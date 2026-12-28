@@ -390,3 +390,84 @@ fn export_conversion_failure_keeps_epub() {
     assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
     verify(&out.join("book.epub"), text, &["第一章"], false);
 }
+
+/// 1×1 PNG（真实有效字节，供 EPUBCheck 校验）。
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c,
+    0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0xf8, 0xcf, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[test]
+fn illustration_embedded_and_unresolved_reference_preserved() {
+    use novel_genius_core::{
+        epub::{write_epub, EpubVersion, ExportOptions},
+        model::OwnedBook,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("pic.png"), PNG_1X1).unwrap();
+    let text = "第1章 起\n正文![插图](pic.png)尾巴\n![缺图](missing.png)\n";
+    let book = OwnedBook::from_text(text, "插图测试", None, None).unwrap();
+    let options = ExportOptions {
+        version: EpubVersion::V3,
+        image_base: Some(tmp.path().to_path_buf()),
+        ..ExportOptions::default()
+    };
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_epub(&mut buf, &book.as_book(), &options).unwrap();
+    let mut zip = ZipArchive::new(std::io::Cursor::new(buf.into_inner())).unwrap();
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    };
+    let chapter = read("OEBPS/chapter0.html");
+    let opf = read("OEBPS/content.opf");
+    let css = read("OEBPS/style.css");
+    // 已解析插图 → <img>， surrounding 文本保留。
+    assert!(
+        chapter.contains(r#"<img src="images/img0.png" alt="插图"/>"#),
+        "{chapter}"
+    );
+    assert!(chapter.contains("正文"));
+    assert!(chapter.contains("尾巴"));
+    // 未解析引用保留字面（转义），不丢字。
+    assert!(chapter.contains("![缺图](missing.png)"), "{chapter}");
+    // OPF manifest 含图片项；样式含插图 CSS。
+    assert!(
+        opf.contains(r#"id="img0" href="images/img0.png" media-type="image/png""#),
+        "{opf}"
+    );
+    assert!(css.contains(".illustration"));
+    // 图片字节写入归档（闭包用尽后再直接借用 zip）。
+    let mut img = Vec::new();
+    zip.by_name("OEBPS/images/img0.png")
+        .unwrap()
+        .read_to_end(&mut img)
+        .unwrap();
+    assert_eq!(img, PNG_1X1);
+}
+
+#[test]
+fn illustration_without_base_keeps_relative_reference_literal() {
+    use novel_genius_core::{
+        epub::{write_epub, ExportOptions},
+        model::OwnedBook,
+    };
+    let text = "第1章 起\n![图](pic.png)\n";
+    let book = OwnedBook::from_text(text, "无基准", None, None).unwrap();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_epub(&mut buf, &book.as_book(), &ExportOptions::default()).unwrap();
+    let mut zip = ZipArchive::new(std::io::Cursor::new(buf.into_inner())).unwrap();
+    let mut chapter = String::new();
+    zip.by_name("OEBPS/chapter0.html")
+        .unwrap()
+        .read_to_string(&mut chapter)
+        .unwrap();
+    // 无 image_base：相对引用不解析，保留字面，无图片项。
+    assert!(chapter.contains("![图](pic.png)"));
+    assert!(!chapter.contains("<img"));
+    assert!(zip.by_name("OEBPS/images/img0.png").is_err());
+}

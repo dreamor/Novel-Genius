@@ -503,6 +503,13 @@ impl AppView {
             } else {
                 None
             },
+            // 插图相对路径以已加载源文件所在目录解析。
+            image_base: self
+                .loaded
+                .as_ref()
+                .and_then(|l| l.source.as_deref())
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_path_buf),
         }
     }
     pub(super) fn pick_font(&mut self, cx: &mut Context<Self>) {

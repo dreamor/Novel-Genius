@@ -21,7 +21,14 @@ use novel_genius_core::{
     workflow::{self, Workflow},
     Error, Result,
 };
-use std::{collections::BTreeMap, env, ffi::OsString, fs, path::PathBuf, process::ExitCode};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 const USAGE: &str = "ng-book <输入.txt|项目.ngproj> <新输出目录> [选项]
 ng-book <输入.txt|项目.ngproj> [新输出目录] --check-only [选项]
@@ -739,7 +746,13 @@ fn run(opts: Options) -> Result<()> {
         return Ok(());
     };
 
-    let options = export_options(&opts)?;
+    let mut options = export_options(&opts)?;
+    // 插图相对路径以源文件所在目录解析。
+    options.image_base = opts
+        .source
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
     if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");

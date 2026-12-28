@@ -288,7 +288,10 @@ fn process_one(
         return Ok((chapters, format!("校对完成（未导出），{summary}")));
     }
     let dir = fresh_output_dir(&job.out_dir, &stem);
-    outcome.publish(&dir, &job.formats, converter, options)?;
+    // 插图相对路径以该输入文件所在目录解析。
+    let mut options = options.clone();
+    options.image_base = input.parent().map(Path::to_path_buf);
+    outcome.publish(&dir, &job.formats, converter, &options)?;
     Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
 }
 

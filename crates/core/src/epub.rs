@@ -4,10 +4,15 @@
 //! 薄包装，输出与旧版逐字节一致；EPUB3 额外提供 `nav.xhtml`（`epub:type="toc"`）、
 //! `dcterms:modified` 与图片封面 `properties="cover-image"`，NCX 兼容可开关。
 
+use std::collections::HashMap;
 use std::fmt;
+use std::fs;
 use std::io::{self, BufWriter, Seek, Write};
+use std::path::Path;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use regex::Regex;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::chapter::Book;
@@ -45,6 +50,134 @@ const FONT_CSS: &str = "@font-face { font-family: \"NovelGenius\"; src: url(font
 body, h1, h2, p { font-family: \"NovelGenius\", serif; }
 ";
 
+/// 正文插图样式：居中、随页面缩放、不超出页宽。
+const ILLUSTRATION_CSS: &str = ".illustration { text-align: center; margin: 1em 0; }
+.illustration img, p img { max-width: 100%; height: auto; }
+";
+
+/// 正文插图引用：`![描述](路径)`。描述可空，路径不含空白与右括号。
+static IMAGE_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").unwrap());
+
+/// 一张已解析的插图：EPUB 内 href、MIME、原始字节。
+pub(crate) struct ImageItem {
+    pub href: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// 全书插图集合：去重后的图片项 + 原始路径到项下标的映射。
+#[derive(Default)]
+pub(crate) struct Images {
+    pub items: Vec<ImageItem>,
+    pub by_path: HashMap<String, usize>,
+}
+
+/// 按扩展名给出 EPUB 核心图片 MIME；非核心类型返回 None（保留字面，不嵌入）。
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// 扫描全书正文的插图引用，解析存在的核心图片并去重收集。
+/// 相对路径以 `base` 解析；缺失/不支持/读失败的引用不收集（渲染时保留字面文本）。
+pub(crate) fn collect_images(book: &Book<'_>, base: Option<&Path>) -> Images {
+    let mut images = Images::default();
+    for chapter in &book.chapters {
+        let body: &str = chapter.body;
+        for cap in IMAGE_REF.captures_iter(body) {
+            let raw = cap.get(2).unwrap().as_str();
+            if images.by_path.contains_key(raw) {
+                continue;
+            }
+            let path = Path::new(raw);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else if let Some(base) = base {
+                base.join(path)
+            } else {
+                continue;
+            };
+            let Some(mime) = image_mime(&resolved) else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(&resolved) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let ext = resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
+            let idx = images.items.len();
+            images.items.push(ImageItem {
+                href: format!("images/img{idx}.{ext}"),
+                mime,
+                bytes,
+            });
+            images.by_path.insert(raw.to_owned(), idx);
+        }
+    }
+    images
+}
+
+/// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
+/// 未解析的引用保留字面（转义后），绝不丢字。
+fn line_html(line: &str, images: &Images) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for cap in IMAGE_REF.captures_iter(line) {
+        let m = cap.get(0).unwrap();
+        out.push_str(&Xml(&line[last..m.start()]).to_string());
+        let raw = cap.get(2).unwrap().as_str();
+        let alt = cap.get(1).unwrap().as_str();
+        if let Some(&idx) = images.by_path.get(raw) {
+            let item = &images.items[idx];
+            out.push_str(&format!(
+                r#"<img src="{}" alt="{}"/>"#,
+                Xml(&item.href),
+                Xml(alt)
+            ));
+        } else {
+            out.push_str(&Xml(m.as_str()).to_string());
+        }
+        last = m.end();
+    }
+    out.push_str(&Xml(&line[last..]).to_string());
+    out
+}
+
+/// 回读校验用：一行正文的期望纯文本（已解析插图引用剔除、未解析保留字面）
+/// 与按序的已解析插图 `(href, alt)` 列表。与 [`line_html`] 同一解析逻辑。
+pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<(String, String)>) {
+    let mut text = String::new();
+    let mut imgs = Vec::new();
+    let mut last = 0;
+    for cap in IMAGE_REF.captures_iter(line) {
+        let m = cap.get(0).unwrap();
+        text.push_str(&line[last..m.start()]);
+        let raw = cap.get(2).unwrap().as_str();
+        let alt = cap.get(1).unwrap().as_str();
+        if let Some(&idx) = images.by_path.get(raw) {
+            imgs.push((images.items[idx].href.clone(), alt.to_owned()));
+        } else {
+            text.push_str(m.as_str());
+        }
+        last = m.end();
+    }
+    text.push_str(&line[last..]);
+    (text, imgs)
+}
+
 /// EPUB 包版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EpubVersion {
@@ -81,6 +214,10 @@ pub struct ExportOptions {
     /// （见 [`crate::font::subset_ttf`]）再写入 `font.ttf`、追加 `@font-face`；
     /// 直接调用 [`write_epub`] 则原样写入传入字节（调用方自行子集化）。
     pub embed_font: Option<Vec<u8>>,
+    /// 正文插图基准目录：解析 `![描述](相对路径)` 图片引用。`None` 时相对路径不解析、
+    /// 引用保留为字面文本（不丢字）。绝对路径始终尝试解析。仅嵌入存在的核心图片类型
+    /// （png/jpeg/gif/svg）；缺失/不支持的引用保留字面，绝不破坏正文。
+    pub image_base: Option<std::path::PathBuf>,
 }
 
 impl ExportOptions {
@@ -96,6 +233,7 @@ impl ExportOptions {
             style: StyleOptions::default(),
             include_ncx: true,
             embed_font: None,
+            image_base: None,
         }
     }
 
@@ -140,6 +278,7 @@ pub fn write_epub<W: Write + Seek>(
         }
     }
     let uid = identifier(book, author, &options.cover, font)?;
+    let images = collect_images(book, options.image_base.as_deref());
     let v3 = options.version == EpubVersion::V3;
     let mut zip = ZipWriter::new(writer);
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -150,7 +289,7 @@ pub fn write_epub<W: Write + Seek>(
         w.write_all(CONTAINER.as_bytes())
     })?;
     entry(&mut zip, "OEBPS/content.opf", |w| {
-        opf(w, book, author, &uid, options, cover_image)
+        opf(w, book, author, &uid, options, cover_image, &images)
     })?;
     let tree = toc_tree(book);
     if options.writes_ncx() {
@@ -167,10 +306,18 @@ pub fn write_epub<W: Write + Seek>(
         if font.is_some() {
             w.write_all(FONT_CSS.as_bytes())?;
         }
+        if !images.items.is_empty() {
+            w.write_all(ILLUSTRATION_CSS.as_bytes())?;
+        }
         Ok(())
     })?;
     if let Some(bytes) = font {
         entry(&mut zip, "OEBPS/font.ttf", |w| w.write_all(bytes))?;
+    }
+    for item in &images.items {
+        entry(&mut zip, &format!("OEBPS/{}", item.href), |w| {
+            w.write_all(&item.bytes)
+        })?;
     }
     if let Some((ext, _, bytes)) = cover_image {
         entry(&mut zip, &format!("OEBPS/cover.{ext}"), |w| {
@@ -207,8 +354,9 @@ pub fn write_epub<W: Write + Seek>(
             xhtml_start(w, &chapter.title, options.version)?;
             writeln!(w, r#"<h2 id="title">{}</h2>"#, Xml(&chapter.title))?;
             // LF 结束一条物理行，不凭空增加末段；空正文无段，单个 LF 是一个空段。
+            // 插图引用 ![描述](路径) 替换为 <img>，未解析引用保留字面（不丢字）。
             for line in chapter.body.split_terminator('\n') {
-                writeln!(w, "<p>{}</p>", Xml(line))?;
+                writeln!(w, "<p>{}</p>", line_html(line, &images))?;
             }
             writeln!(w, "</body></html>")
         })?;
@@ -361,6 +509,7 @@ fn opf(
     uid: &str,
     options: &ExportOptions,
     cover_image: Option<(&str, &str, &Vec<u8>)>,
+    images: &Images,
 ) -> io::Result<()> {
     let v3 = options.version == EpubVersion::V3;
     writeln!(
@@ -431,6 +580,14 @@ fn opf(
         writeln!(
             w,
             r#"  <item id="chapter{i}" href="chapter{i}.html" media-type="application/xhtml+xml"/>"#
+        )?;
+    }
+    for (i, item) in images.items.iter().enumerate() {
+        writeln!(
+            w,
+            r#"  <item id="img{i}" href="{}" media-type="{}"/>"#,
+            Xml(&item.href),
+            Xml(item.mime)
         )?;
     }
     if options.writes_ncx() {

@@ -2,7 +2,7 @@
 
 > 面向中文小说的**原生桌面编辑器**，把 txtFormat 的校对清洗与 EasyPub 的分章、排版、成书整合成一条流水线：**打开 → 校对 → 分章 → 导出 EPUB / MOBI / AZW3**。
 
-**Rust + [GPUI](https://gpui.rs)** 原生渲染（Windows：DirectX 11 / DirectWrite；macOS：Metal / CoreText），不走 WebView 套壳。目标平台 **Windows + macOS**，**MOBI/AZW3 为核心交付**（国内 Kindle 停服后只能 USB 拷书）。已含 EPUB2/EPUB3、多级目录、文字/图片封面、字体子集化嵌入、简繁字级转换+保守词组消歧、错字/敏感词替换对、拼音审阅+用户词表还原、附加表达式分章、章节多选/拖拽重排/树编辑/行内多标题拆分、方案预设（智能/保守/网文精校/Kindle）、审核→修复闭环、友好整理报告、批处理目录化（递归/自然排序/取消/重试）、文件拖入与 Finder 打开。EPUBCheck v5.4.0 校验 EPUB2/EPUB3 零错误。
+**Rust + [GPUI](https://gpui.rs)** 原生渲染（Windows：DirectX 11 / DirectWrite；macOS：Metal / CoreText），不走 WebView 套壳。目标平台 **Windows + macOS**，**MOBI/AZW3 为核心交付**（国内 Kindle 停服后只能 USB 拷书）。已含 EPUB2/EPUB3、多级目录、文字/图片封面、字体子集化嵌入、简繁字级转换+保守词组消歧、错字/敏感词替换对、拼音审阅+用户词表还原、附加表达式分章、章节多选/拖拽重排/树编辑/行内多标题拆分、方案预设（智能/保守/网文精校/Kindle）、审核→修复闭环、友好整理报告、批处理目录化（递归/自然排序/取消/重试）、正文插图嵌入（`![描述](路径)`）、文件拖入与 Finder 打开。EPUBCheck v5.4.0 校验 EPUB2/EPUB3（含插图）零错误。
 
 ## 当前进度
 
