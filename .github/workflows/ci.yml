@@ -16,8 +16,10 @@ env:
   # 故改用手动 git clone（自动协商 sha256）。
 
 jobs:
-  # macOS 桌面全量：格式 + clippy（含 app）+ 全部默认测试 + 打包冒烟。
+  # macOS 桌面全量（仅手动触发）：macos-latest 为 arm64，公共 runner 常因容量不足排队超时被取消，
+  # 不作为 main 必过门槛；需要时通过 workflow_dispatch 手动运行。
   desktop-macos:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - name: Checkout (SHA-256 repo)
@@ -62,10 +64,9 @@ jobs:
       - name: test (core)
         run: cargo test --locked -p novel-genius-core
 
-  # Windows 桌面构建（实验性）：gpui Windows 后端实机尚未验证，失败不阻断主流水线。
+  # Windows 桌面构建：唯一正式桌面目标，已在 Windows 实机验证 GUI/IME/导出，纳入必过门槛。
   desktop-windows:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - name: Checkout (SHA-256 repo)
         shell: bash
