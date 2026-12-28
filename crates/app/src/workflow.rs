@@ -522,6 +522,7 @@ impl AppView {
             cx,
             move || Ok(core::review::quick_audit(&book.to_text())),
             |v, findings, cx| {
+                v.audit_fixes = core::review::audit_fixes(&findings);
                 v.audit_findings = findings
                     .into_iter()
                     .map(|f| (f.label.to_owned(), f.count, f.samples))
@@ -530,6 +531,24 @@ impl AppView {
                 v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
             },
         );
+    }
+    /// 应用一条审核修复建议：Plan 类打补丁并预览；拼音类导入词表；结构类去重预览。
+    pub(super) fn apply_audit_fix(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        use novel_genius_core::review::FixKind;
+        let Some(fix) = self.audit_fixes.iter().find(|f| f.label == label).copied() else {
+            return;
+        };
+        match fix.kind {
+            FixKind::Plan => {
+                if let Some(apply) = fix.apply {
+                    apply(&mut self.plan);
+                    self.proof_preview(cx);
+                }
+            }
+            FixKind::Pinyin => self.import_pinyin(cx),
+            FixKind::Structural => self.remove_duplicate_chapters(cx),
+            FixKind::Manual => self.report(format!("{label}：仅人工复核或需授权规则"), cx),
+        }
     }
     pub(super) fn resplit_length(&mut self, cx: &mut Context<Self>) {
         let Ok(n) = self.split_size.read(cx).value().trim().parse::<usize>() else {
@@ -725,13 +744,14 @@ impl AppView {
                 if !result.report.rules.is_empty() {
                     summary.push_str(&format!("；{}", result.report.rules));
                 }
+                let output = export.as_ref().map(|(p, _, _)| p.clone());
                 if let Some((path, formats, options)) = export {
                     result.publish(&path, formats, None, &options)?;
                     summary = format!("已导出：{}\n{summary}", path.display());
                 }
-                Ok((result, summary))
+                Ok((result, summary, output))
             },
-            move |v, (result, summary), cx| {
+            move |v, (result, summary, output), cx| {
                 let Some(l) = &mut v.loaded else { return };
                 if l.doc.revision() != revision {
                     v.report("文档已变化，未提交旧快照", cx);
@@ -742,9 +762,13 @@ impl AppView {
                     v.start_preview(result.book, summary, result.examples, structural, cx);
                     return;
                 }
+                let lines = result.report.detail_lines();
                 v.panel = Panel::Proof;
                 match l.doc.commit(revision, result.book) {
-                    Ok(true) => v.committed(&summary, cx),
+                    Ok(true) => {
+                        v.committed(&summary, cx);
+                        v.last_result = Some((lines, output));
+                    }
                     Ok(false) => v.report(summary, cx),
                     Err(e) => v.report(e.to_string(), cx),
                 }

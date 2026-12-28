@@ -189,6 +189,8 @@ impl AppView {
                 v.pinyin_pairs.clear();
                 v.pinyin_enabled = false;
                 v.audit_findings.clear();
+                v.audit_fixes.clear();
+                v.last_result = None;
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
                 v.collapsed.clear();
@@ -814,6 +816,19 @@ impl AppView {
         self.batch_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.report("已请求取消批处理（当前文件完成后停止）", cx);
+    }
+    /// 在平台文件管理器中打开输出目录（macOS Finder / Windows 资源管理器）。
+    pub(super) fn open_output_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        let cmd = "open";
+        #[cfg(target_os = "windows")]
+        let cmd = "explorer";
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let cmd = "xdg-open";
+        match std::process::Command::new(cmd).arg(&dir).spawn() {
+            Ok(_) => self.report(format!("已打开输出目录：{}", dir.display()), cx),
+            Err(e) => self.report(format!("打开目录失败：{e}"), cx),
+        }
     }
 }
 

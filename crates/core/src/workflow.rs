@@ -108,6 +108,47 @@ impl Report {
             if self.author_missing { " · 未识别作者" } else { "" }
         )
     }
+
+    /// 面向用户的分项处理报告（每类改动数量与字数变化 + 异常清单）。
+    /// 只读描述，不含原文片段；供桌面结果面板与 CLI 报告呈现。
+    pub fn detail_lines(&self) -> Vec<String> {
+        let f = &self.formatting;
+        let mut lines = vec![
+            format!("章节识别　{} 章", self.after.chapters),
+            format!("标题规范化　{} 章", f.titles),
+            format!("按章号重排　移动 {} 章", f.moved),
+            format!("统一正文缩进　{} 段", f.indents),
+            format!("硬回车续行　{} 处", f.joined),
+            format!(
+                "正文替换　{} 处（{:+} 字）",
+                self.corrections, self.corrections_delta
+            ),
+            format!("解码汉字实体　{} 处（{:+} 字）", f.decoded, f.entity_delta),
+            format!("省略号规范　{} 处（{:+} 字）", f.ellipsis, f.ellipsis_delta),
+            format!("破折号规范　{} 处（{:+} 字）", f.dash, f.dash_delta),
+            format!("直引号转弯　{} 处", f.quotes),
+            format!("屏蔽码还原　{} 处", f.masks),
+            format!(
+                "删除重复章　{} 章（{:+} 字）",
+                self.deleted, self.deleted_delta
+            ),
+            format!(
+                "非空白正文　{} → {}（{:+} 字）",
+                self.before.body_chars,
+                self.after.body_chars,
+                self.after.body_chars - self.before.body_chars
+            ),
+        ];
+        for (kind, idxs) in &self.after.issues {
+            if !idxs.is_empty() {
+                lines.push(format!("需注意　{} {} 处", kind.label(), idxs.len()));
+            }
+        }
+        if self.author_missing {
+            lines.push("需注意　未识别作者（Kindle 可能显示 Unknown）".into());
+        }
+        lines
+    }
 }
 
 pub struct Outcome {

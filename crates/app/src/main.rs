@@ -139,6 +139,8 @@ struct AppView {
     pinyin_enabled: bool,
     export_base: Option<PathBuf>,
     audit_findings: Vec<(String, usize, Vec<String>)>,
+    /// 审核项对应的修复建议（检测→修复闭环）。
+    audit_fixes: Vec<core::review::AuditFix>,
     sandbox_sample: Entity<Field>,
     sandbox_out: String,
     split_line: Entity<Field>,
@@ -152,6 +154,8 @@ struct AppView {
     chapter_chars: Vec<usize>,
     flagged: std::collections::BTreeSet<usize>,
     stats: String,
+    /// 最近一次自动整理/成书的分项报告与输出目录（供结果面板）。
+    last_result: Option<(Vec<String>, Option<PathBuf>)>,
     /// 统计后台任务序号：每次 refresh 递增，过期任务回传时丢弃，避免阻塞 UI。
     stats_sequence: u64,
     issue_page: usize,
@@ -227,12 +231,14 @@ impl AppView {
             pinyin_enabled: false,
             export_base: None,
             audit_findings: Vec::new(),
+            audit_fixes: Vec::new(),
             sandbox_out: String::new(),
             reset_volume: false,
             issues: Vec::new(),
             chapter_chars: Vec::new(),
             flagged: std::collections::BTreeSet::new(),
             stats: String::new(),
+            last_result: None,
             stats_sequence: 0,
             issue_page: 0,
             rule_page: 0,
@@ -430,6 +436,7 @@ impl AppView {
         self.match_count = None;
         self.review_count = None;
         self.audit_findings.clear();
+        self.audit_fixes.clear();
         // 文档变化后章节下标可能位移，清空多选避免误删。
         self.selected_set.clear();
         // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，

@@ -230,3 +230,23 @@ fn workflow_pinyin_restore_user_pairs() {
     assert!(!body.contains("dēng"));
     assert_eq!(out.report.corrections, 2);
 }
+
+#[test]
+fn report_detail_lines_breaks_down_changes_and_exceptions() {
+    use novel_genius_core::{automation::auto_plan, workflow::Workflow};
+    let text = "第2章 承\n丙\n第1章 起  \n甲 乙\n第1章 起\n甲 乙\n";
+    let book = OwnedBook::from_text(text, "测试", None, None).unwrap();
+    let out = Workflow::new(&auto_plan(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    let lines = out.report.detail_lines();
+    let joined = lines.join("\n");
+    assert!(joined.contains("章节识别"));
+    assert!(joined.contains("标题规范化"));
+    assert!(joined.contains("非空白正文"));
+    assert!(joined.contains("统一正文缩进"));
+    // 重号（两个第1章）作为异常单独列出。
+    assert!(joined.contains("需注意"), "{joined}");
+    assert!(joined.contains("重号"), "{joined}");
+}

@@ -225,6 +225,114 @@ pub struct AuditFinding {
     pub samples: Vec<String>,
 }
 
+/// 审核项的修复途径分类（检测→修复闭环）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixKind {
+    /// 可通过修改排版方案 [`crate::automation::Plan`] 自动修复（预览确认）。
+    Plan,
+    /// 需用户导入确认拼音词表后预览还原（无内置词典）。
+    Pinyin,
+    /// 需结构操作（如删除完全重复章），预览确认。
+    Structural,
+    /// 无可靠自动修复，仅人工复核（或需显式授权规则）。
+    Manual,
+}
+
+/// 一条审核项对应的修复建议。`apply` 仅对 [`FixKind::Plan`] 有效，
+/// 是作用在方案上的保守补丁；其余类别由调用方走拼音导入/结构操作/人工复核。
+#[derive(Debug, Clone, Copy)]
+pub struct AuditFix {
+    pub label: &'static str,
+    pub kind: FixKind,
+    pub description: &'static str,
+    pub apply: Option<fn(&mut crate::automation::Plan)>,
+}
+
+/// 把 [`quick_audit`] 的命中项映射为修复建议（仅返回 count>0 的项）。
+/// 检测先于修复：本函数只给出建议与方案补丁，不直接改正文；
+/// 是否执行由调用方预览确认。无法可靠自动处理的项标 [`FixKind::Manual`]。
+pub fn audit_fixes(findings: &[AuditFinding]) -> Vec<AuditFix> {
+    use crate::automation::Plan;
+    use crate::convert::Variant;
+    use crate::preset::Punctuation;
+    let plan_fix = |label, description, apply: fn(&mut Plan)| AuditFix {
+        label,
+        kind: FixKind::Plan,
+        description,
+        apply: Some(apply),
+    };
+    let mut out = Vec::new();
+    for f in findings.iter().filter(|f| f.count > 0) {
+        let fix = match f.label {
+            "防和谐间隔符" => {
+                plan_fix(f.label, "开启屏蔽码还原（restore_mask）", |p| {
+                    p.restore_mask = true
+                })
+            }
+            "干扰符" => plan_fix(f.label, "开启屏蔽码还原（部分干扰符）", |p| {
+                p.restore_mask = true
+            }),
+            "半角标点符号" => plan_fix(
+                f.label,
+                "标点转为全角（punctuation=Chinese）",
+                |p| p.punctuation = Punctuation::Chinese,
+            ),
+            "硬回车" => plan_fix(f.label, "开启等宽断行续行（detect_wrap）", |p| {
+                p.detect_wrap = true
+            }),
+            "繁体字" => plan_fix(
+                f.label,
+                "繁→简转换（convert=t2s，需复核）",
+                |p| p.convert = Some(Variant::Simplified),
+            ),
+            "中文间空格" => plan_fix(f.label, "压缩汉字间空格（compact_han）", |p| {
+                p.compact_han = true
+            }),
+            "不规则标点" => plan_fix(f.label, "规范省略号与破折号", |p| {
+                p.normalize_ellipsis = true;
+                p.normalize_dash = true;
+            }),
+            "引号不匹配" => plan_fix(
+                f.label,
+                "直引号转弯引号（normalize_quotes）",
+                |p| p.normalize_quotes = true,
+            ),
+            "拼音" => AuditFix {
+                label: f.label,
+                kind: FixKind::Pinyin,
+                description: "导入用户确认拼音词表后预览还原（无内置词典）",
+                apply: None,
+            },
+            "重复章节名" => AuditFix {
+                label: f.label,
+                kind: FixKind::Structural,
+                description: "删除完全重复章（标题+正文逐字相同，预览确认）",
+                apply: None,
+            },
+            "HTML 标识" => AuditFix {
+                label: f.label,
+                kind: FixKind::Manual,
+                description: "需显式授权 HTML 清理规则后预览",
+                apply: None,
+            },
+            "含 PS 的行" => AuditFix {
+                label: f.label,
+                kind: FixKind::Manual,
+                description: "需显式授权 PS 行删除规则后预览",
+                apply: None,
+            },
+            _ => AuditFix {
+                label: f.label,
+                kind: FixKind::Manual,
+                description: "仅人工复核，无可靠自动修复",
+                apply: None,
+            },
+        };
+        out.push(fix);
+    }
+    out
+}
+
 /// 18 个类别名，顺序与 docs/03 §5.3 一致。
 const LABELS: [&str; 18] = [
     "防和谐间隔符",

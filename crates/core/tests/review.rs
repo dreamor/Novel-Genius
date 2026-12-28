@@ -141,3 +141,60 @@ fn pinyin_ignores_plain_english_neutral_and_partial() {
     // 未收录的带声调音节也不建议。
     assert!(pinyin_suggestions("zhuāng").is_empty());
 }
+
+#[test]
+fn audit_fixes_map_detect_to_plan_and_apply_reduces_hits() {
+    use novel_genius_core::{
+        automation::Plan,
+        review::{audit_fixes, quick_audit, FixKind},
+    };
+    // 自造脏文本：半角标点(汉字邻接)、繁体字、汉字间空格、防和谐间隔符。
+    let dirty = "第1章 起\n你好,世界.\n這是繁體字\n甲 乙丙\n防*和谐\n";
+    let findings = quick_audit(dirty);
+    let fixes = audit_fixes(&findings);
+    assert!(!fixes.is_empty());
+    // 半角标点/繁体/中文间空格/防和谐 都应是 Plan 类修复。
+    for label in ["半角标点符号", "繁体字", "中文间空格", "防和谐间隔符"] {
+        let f = fixes.iter().find(|f| f.label == label).expect(label);
+        assert_eq!(f.kind, FixKind::Plan, "{label}");
+        assert!(f.apply.is_some());
+    }
+    // 把全部 Plan 补丁作用到方案上，整理后命中应下降。
+    let mut plan = Plan::default();
+    for f in &fixes {
+        if let Some(apply) = f.apply {
+            apply(&mut plan);
+        }
+    }
+    assert!(plan.punctuation != novel_genius_core::preset::Punctuation::Keep);
+    assert!(plan.convert.is_some());
+    assert!(plan.compact_han && plan.restore_mask);
+    let book = novel_genius_core::model::OwnedBook::from_text(dirty, "测试", None, None).unwrap();
+    let outcome = novel_genius_core::workflow::Workflow::new(&plan, &Default::default(), vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    let after = quick_audit(&outcome.book.to_text());
+    let count = |label: &str, v: &[novel_genius_core::review::AuditFinding]| {
+        v.iter().find(|f| f.label == label).map_or(0, |f| f.count)
+    };
+    assert!(count("半角标点符号", &after) < count("半角标点符号", &findings));
+    assert!(count("繁体字", &after) < count("繁体字", &findings));
+    assert!(count("中文间空格", &after) < count("中文间空格", &findings));
+}
+
+#[test]
+fn audit_fixes_pinyin_and_duplicates_not_auto_plan() {
+    use novel_genius_core::review::{audit_fixes, quick_audit, FixKind};
+    let text = "第1章 甲\n他dēng上\n第1章 甲\n他dēng上\n";
+    let fixes = audit_fixes(&quick_audit(text));
+    if let Some(py) = fixes.iter().find(|f| f.label == "拼音") {
+        assert_eq!(py.kind, FixKind::Pinyin);
+        assert!(py.apply.is_none());
+    }
+    // 重复章节名 → 结构操作（非 Plan 自动补丁）。
+    if let Some(dup) = fixes.iter().find(|f| f.label == "重复章节名") {
+        assert_eq!(dup.kind, FixKind::Structural);
+        assert!(dup.apply.is_none());
+    }
+}

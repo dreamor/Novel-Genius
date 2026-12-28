@@ -514,6 +514,26 @@ pub enum IssueKind {
     InlineTitles,
 }
 
+impl IssueKind {
+    /// 中文类别名（报告/清单展示用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            IssueKind::DuplicateNumber => "重号",
+            IssueKind::OutOfOrder => "倒序",
+            IssueKind::MissingNumber => "缺号区间",
+            IssueKind::DuplicateTitle => "重复标题",
+            IssueKind::Empty => "空章",
+            IssueKind::TooShort => "过短",
+            IssueKind::TooLong => "过长",
+            IssueKind::LowConfidence => "低置信度",
+            IssueKind::NonStandard => "标题不规范",
+            IssueKind::PossibleAd => "疑似广告",
+            IssueKind::Pinyin => "疑似拼音",
+            IssueKind::InlineTitles => "行内多标题",
+        }
+    }
+}
+
 /// 带声调的拼音字母（含 ü 与四声）。仅用于审阅提示，绝不自动替换。
 const TONED: [char; 25] = [
     'ā', 'á', 'ǎ', 'à', 'ē', 'é', 'ě', 'è', 'ī', 'í', 'ǐ', 'ì', 'ō', 'ó', 'ǒ', 'ò', 'ū', 'ú', 'ǔ',

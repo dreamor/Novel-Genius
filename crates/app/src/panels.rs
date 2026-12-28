@@ -452,10 +452,40 @@ impl AppView {
             })
             .child(self.title_options(cx))
             .child(self.plan_actions(cx))
+            .child(self.result_panel(cx))
             .child(self.audit_panel(cx))
     }
 
+    fn result_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        let Some((lines, output)) = &self.last_result else {
+            return column();
+        };
+        let mut col = column()
+            .child(heading("整理结果"))
+            .children(lines.iter().map(|l| note(l.clone())));
+        if let Some(dir) = output {
+            col = col
+                .child(note(format!("输出目录：{}", dir.display())))
+                .child(note(
+                    "产物：book.txt · book.epub · report.json（Kindle 格式另需 Calibre）",
+                ));
+            let dir = dir.clone();
+            col = col.child(row().child(button(cx, "打开输出目录", true, move |v, cx| {
+                v.open_output_dir(dir.clone(), cx)
+            })));
+        }
+        col.child(
+            row()
+                .child(button(cx, "撤销整理", self.idle(), Self::undo_edit))
+                .child(button(cx, "关闭结果", true, |v, cx| {
+                    v.last_result = None;
+                    cx.notify();
+                })),
+        )
+    }
+
     fn audit_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        use super::core::review::FixKind;
         let has_book = self.loaded.is_some();
         let mut col = column()
             .child(heading("快速审核 · 18 项只读"))
@@ -465,15 +495,27 @@ impl AppView {
             .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
         if !self.audit_findings.is_empty() {
             let hits: usize = self.audit_findings.iter().map(|(_, n, _)| n).sum();
-            col = col.child(note(format!("共 {hits} 处命中：")));
-            for (label, count, samples) in &self.audit_findings {
-                if *count == 0 {
-                    continue;
+            col = col.child(note(format!("共 {hits} 处命中（检测→建议修复→预览）：")));
+            for fix in &self.audit_fixes {
+                let entry = self.audit_findings.iter().find(|(l, _, _)| l == fix.label);
+                let count = entry.map_or(0, |(_, n, _)| *n);
+                col = col.child(note(format!("{} · {count}", fix.label)).text_color(rgb(0x975412)));
+                if let Some((_, _, samples)) = entry {
+                    for s in samples.iter().take(2) {
+                        col = col.child(note(format!("  {s}")));
+                    }
                 }
-                col = col.child(note(format!("{label} · {count}")).text_color(rgb(0x975412)));
-                for s in samples.iter().take(2) {
-                    col = col.child(note(format!("  {s}")));
-                }
+                col = col.child(note(format!("  建议：{}", fix.description)));
+                let label = fix.label;
+                let (btn, enabled) = match fix.kind {
+                    FixKind::Plan => ("应用并预览", has_book),
+                    FixKind::Pinyin => ("导入拼音词表", true),
+                    FixKind::Structural => ("删除重复章", has_book),
+                    FixKind::Manual => ("仅人工复核", false),
+                };
+                col = col.child(row().child(button(cx, btn, enabled, move |v, cx| {
+                    v.apply_audit_fix(label, cx)
+                })));
             }
         }
         col
