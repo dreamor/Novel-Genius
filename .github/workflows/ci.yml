@@ -12,12 +12,15 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # 门控 ignored 测试（实书/Calibre/EPUBCheck）不在 CI 跑：无实物与外部工具，缺件不计为通过。
+  # 本仓库为 SHA-256 对象格式；checkout 前须令 git init 用 sha256，否则与远端算法不匹配。
 
 jobs:
   # macOS 桌面全量：格式 + clippy（含 app）+ 全部默认测试 + 打包冒烟。
   desktop-macos:
     runs-on: macos-latest
     steps:
+      - name: Configure git for SHA-256 repo
+        run: git config --global init.objectFormat sha256
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -42,6 +45,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Configure git for SHA-256 repo
+        run: git config --global init.objectFormat sha256
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -59,6 +64,8 @@ jobs:
     runs-on: windows-latest
     continue-on-error: true
     steps:
+      - name: Configure git for SHA-256 repo
+        run: git config --global init.objectFormat sha256
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
