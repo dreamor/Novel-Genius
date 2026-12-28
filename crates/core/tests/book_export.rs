@@ -471,3 +471,34 @@ fn illustration_without_base_keeps_relative_reference_literal() {
     assert!(!chapter.contains("<img"));
     assert!(zip.by_name("OEBPS/images/img0.png").is_err());
 }
+
+#[test]
+fn html_whitelist_passes_through_and_unknown_escaped() {
+    use novel_genius_core::{
+        epub::{write_epub, ExportOptions},
+        model::OwnedBook,
+    };
+    let text =
+        "第1章 起\n甲<em>强调</em>乙<strong>粗</strong>丙<br/>丁\n< script>x</script>戊<em>无闭\n";
+    let book = OwnedBook::from_text(text, "HTML", None, None).unwrap();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    write_epub(&mut buf, &book.as_book(), &ExportOptions::default()).unwrap();
+    let mut zip = ZipArchive::new(std::io::Cursor::new(buf.into_inner())).unwrap();
+    let mut chapter = String::new();
+    zip.by_name("OEBPS/chapter0.html")
+        .unwrap()
+        .read_to_string(&mut chapter)
+        .unwrap();
+    // 白名单成对标签透传（内层转义），br 自闭合。
+    assert!(chapter.contains("<em>强调</em>"), "{chapter}");
+    assert!(chapter.contains("<strong>粗</strong>"), "{chapter}");
+    assert!(chapter.contains("<br/>"), "{chapter}");
+    // 非白名单/带空格标签转义为字面。
+    assert!(chapter.contains("&lt; script&gt;"), "{chapter}");
+    assert!(chapter.contains("&lt;/script&gt;"), "{chapter}");
+    // 不配对标签转义为字面（保 well-formed）。
+    assert!(chapter.contains("&lt;em&gt;无闭"), "{chapter}");
+    //  surrounding 文本保留。
+    assert!(chapter.contains("甲"));
+    assert!(chapter.contains("丁"));
+}

@@ -59,6 +59,19 @@ const ILLUSTRATION_CSS: &str = ".illustration { text-align: center; margin: 1em 
 static IMAGE_REF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").unwrap());
 
+/// 行内安全子集：插图引用、白名单成对强调标签（无属性、内层无 `<`）、`<br>`。
+/// 组 1/2=插图 alt/path；组 3/4/5=开标签/内层/闭标签；其余为 br。
+/// 白名单外标签、带属性标签、不配对标签一律 XML 转义为字面（保 EPUB well-formed）。
+static INLINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"!\[([^\]]*)\]\(([^)\s]+)\)|<(em|strong|b|i|sub|sup)>([^<]*)</(em|strong|b|i|sub|sup)>|<br\s*/?>",
+    )
+    .unwrap()
+});
+
+/// 白名单成对标签名（与 INLINE 组 3/5 一致）。
+const HTML_TAGS: [&str; 6] = ["em", "strong", "b", "i", "sub", "sup"];
+
 /// 一张已解析的插图：EPUB 内 href、MIME、原始字节。
 pub(crate) struct ImageItem {
     pub href: String,
@@ -132,50 +145,104 @@ pub(crate) fn collect_images(book: &Book<'_>, base: Option<&Path>) -> Images {
 
 /// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
 /// 未解析的引用保留字面（转义后），绝不丢字。
-fn line_html(line: &str, images: &Images) -> String {
-    let mut out = String::new();
+/// 行内解析段：文本（待转义）、已解析插图、白名单成对标签、换行。
+pub(crate) enum Segment {
+    Text(String),
+    Img { href: String, alt: String },
+    Tag { name: String, inner: String },
+    Br,
+}
+
+/// 把一行正文解析为段序列：插图引用（已解析→Img，否则字面）、白名单成对标签
+/// （开闭一致且内层无 `<`→Tag，否则字面）、`<br>`→Br，其余为文本。
+pub(crate) fn line_segments(line: &str, images: &Images) -> Vec<Segment> {
+    let mut segs = Vec::new();
     let mut last = 0;
-    for cap in IMAGE_REF.captures_iter(line) {
+    for cap in INLINE.captures_iter(line) {
         let m = cap.get(0).unwrap();
-        out.push_str(&Xml(&line[last..m.start()]).to_string());
-        let raw = cap.get(2).unwrap().as_str();
-        let alt = cap.get(1).unwrap().as_str();
-        if let Some(&idx) = images.by_path.get(raw) {
-            let item = &images.items[idx];
-            out.push_str(&format!(
-                r#"<img src="{}" alt="{}"/>"#,
-                Xml(&item.href),
-                Xml(alt)
-            ));
+        if m.start() > last {
+            segs.push(Segment::Text(line[last..m.start()].to_owned()));
+        }
+        if let Some(path) = cap.get(2) {
+            let raw = path.as_str();
+            let alt = cap.get(1).unwrap().as_str();
+            if let Some(&idx) = images.by_path.get(raw) {
+                segs.push(Segment::Img {
+                    href: images.items[idx].href.clone(),
+                    alt: alt.to_owned(),
+                });
+            } else {
+                segs.push(Segment::Text(m.as_str().to_owned()));
+            }
+        } else if let Some(open) = cap.get(3) {
+            let close = cap.get(5).unwrap().as_str();
+            let inner = cap.get(4).unwrap().as_str();
+            if open.as_str() == close && HTML_TAGS.contains(&open.as_str()) {
+                segs.push(Segment::Tag {
+                    name: open.as_str().to_owned(),
+                    inner: inner.to_owned(),
+                });
+            } else {
+                segs.push(Segment::Text(m.as_str().to_owned()));
+            }
         } else {
-            out.push_str(&Xml(m.as_str()).to_string());
+            segs.push(Segment::Br);
         }
         last = m.end();
     }
-    out.push_str(&Xml(&line[last..]).to_string());
+    if last < line.len() {
+        segs.push(Segment::Text(line[last..].to_owned()));
+    }
+    segs
+}
+
+/// 把一行正文渲染为 XHTML 片段：文本 XML 转义，插图→`<img>`，白名单标签透传
+/// （内层转义），`<br>`→`<br/>`。未解析/非法标签保留字面，绝不丢字。
+fn line_html(line: &str, images: &Images) -> String {
+    let mut out = String::new();
+    for seg in line_segments(line, images) {
+        match seg {
+            Segment::Text(t) => out.push_str(&Xml(&t).to_string()),
+            Segment::Img { href, alt } => {
+                out.push_str(&format!(
+                    r#"<img src="{}" alt="{}"/>"#,
+                    Xml(&href),
+                    Xml(&alt)
+                ));
+            }
+            Segment::Tag { name, inner } => {
+                out.push_str(&format!("<{}>{}</{}>", name, Xml(&inner), name));
+            }
+            Segment::Br => out.push_str("<br/>"),
+        }
+    }
     out
 }
 
-/// 回读校验用：一行正文的期望纯文本（已解析插图引用剔除、未解析保留字面）
-/// 与按序的已解析插图 `(href, alt)` 列表。与 [`line_html`] 同一解析逻辑。
-pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<(String, String)>) {
+/// 回读校验用的期望子元素（与 [`line_html`] 同一解析逻辑）。
+pub(crate) enum ExpectedChild {
+    Img { href: String, alt: String },
+    Tag { name: String, inner: String },
+    Br,
+}
+
+/// 回读校验用：一行正文的期望纯文本（插图剔除、标签内层计入、未解析保留字面）
+/// 与按序的期望子元素列表。
+pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<ExpectedChild>) {
     let mut text = String::new();
-    let mut imgs = Vec::new();
-    let mut last = 0;
-    for cap in IMAGE_REF.captures_iter(line) {
-        let m = cap.get(0).unwrap();
-        text.push_str(&line[last..m.start()]);
-        let raw = cap.get(2).unwrap().as_str();
-        let alt = cap.get(1).unwrap().as_str();
-        if let Some(&idx) = images.by_path.get(raw) {
-            imgs.push((images.items[idx].href.clone(), alt.to_owned()));
-        } else {
-            text.push_str(m.as_str());
+    let mut children = Vec::new();
+    for seg in line_segments(line, images) {
+        match seg {
+            Segment::Text(t) => text.push_str(&t),
+            Segment::Img { href, alt } => children.push(ExpectedChild::Img { href, alt }),
+            Segment::Tag { name, inner } => {
+                text.push_str(&inner);
+                children.push(ExpectedChild::Tag { name, inner });
+            }
+            Segment::Br => children.push(ExpectedChild::Br),
         }
-        last = m.end();
     }
-    text.push_str(&line[last..]);
-    (text, imgs)
+    (text, children)
 }
 
 /// EPUB 包版本。

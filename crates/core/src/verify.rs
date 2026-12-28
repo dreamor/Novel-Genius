@@ -196,7 +196,8 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()
             }
             // 正文段：计入插图 <img>，纯文本与按序 img(src/alt) 均须与期望一致。
             let lines_ok = c.body.split_terminator('\n').all(|line| {
-                let (expected_text, expected_imgs) = crate::epub::line_expectation(line, &images);
+                let (expected_text, expected_children) =
+                    crate::epub::line_expectation(line, &images);
                 let Some(p) = nodes.next() else {
                     return false;
                 };
@@ -212,11 +213,23 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()
                     return false;
                 }
                 let elems: Vec<_> = p.children().filter(Node::is_element).collect();
-                elems.len() == expected_imgs.len()
-                    && elems.iter().zip(&expected_imgs).all(|(n, (href, alt))| {
-                        n.has_tag_name("img")
-                            && n.attribute("src") == Some(href.as_str())
-                            && n.attribute("alt") == Some(alt.as_str())
+                elems.len() == expected_children.len()
+                    && elems.iter().zip(&expected_children).all(|(n, child)| {
+                        use crate::epub::ExpectedChild::*;
+                        match child {
+                            Img { href, alt } => {
+                                n.has_tag_name("img")
+                                    && n.attribute("src") == Some(href.as_str())
+                                    && n.attribute("alt") == Some(alt.as_str())
+                                    && n.first_element_child().is_none()
+                            }
+                            Tag { name, inner } => {
+                                n.has_tag_name(name.as_str())
+                                    && n.first_element_child().is_none()
+                                    && n.text().unwrap_or_default() == inner
+                            }
+                            Br => n.has_tag_name("br") && n.first_element_child().is_none(),
+                        }
                     })
             });
             lines_ok && nodes.next().is_none()

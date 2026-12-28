@@ -27,7 +27,8 @@ pub struct FormatOptions<'s> {
     pub join_after: Option<usize>,
     /// 只展开以分号结束的十进制汉字实体，不还原控制符或 HTML 标签。
     pub decode_han: bool,
-    /// 高风险，需确认：只删汉字间的单个星号、竖线或尖号，不删人名间隔符和连接号。
+    /// 高风险，需确认：删汉字间的单个星号/竖线/尖号（防和谐间隔符）与方块/波浪装饰干扰符；
+    /// 不删人名间隔符 `·/•`、连接号与 ★→ 等可能合法符号。
     pub restore_mask: bool,
     /// 中文语境中的连续点号或省略号统一为“……”。
     pub normalize_ellipsis: bool,
@@ -90,6 +91,11 @@ impl FormatPreview<'_> {
 const SPACE: [char; 3] = [' ', '　', '\t'];
 /// 防和谐间隔符/简单屏蔽码中夹在两个汉字之间的单个干扰字符。
 const MASK: [char; 6] = ['*', '＊', '|', '｜', '^', '＾'];
+/// 装饰性干扰符（方块/波浪类）：汉字间出现绝非合法文字，restore_mask 可安全移除。
+/// 与 review::JAM_CHARS 对齐；不含 `·/•`（人名间隔号）与 ★→ 等可能合法符号。
+const JAM: [char; 16] = [
+    '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█', '░', '▒', '▓', '〓', '﹏', '﹋', '﹌', '〰',
+];
 const DOTS: [char; 3] = ['.', '．', '…'];
 const DASHES: [char; 3] = ['-', '－', '—'];
 /// 全角终止标点：连续重复时保守归一为单个（normalize_punct_runs，默认关）。
@@ -457,7 +463,7 @@ impl FormatOptions<'_> {
                 }
             }
             if self.restore_mask
-                && MASK.contains(&c)
+                && (MASK.contains(&c) || JAM.contains(&c))
                 && before.is_some_and(han)
                 && after.is_some_and(han)
             {
@@ -636,6 +642,21 @@ mod tests {
         let src = "少*妇成|人甲^乙\nA*B";
         let p = opts.preview(src).unwrap();
         assert_eq!(p.text(), "少妇成人甲乙\nA*B");
+    }
+
+    #[test]
+    fn restore_mask_removes_decorative_jam_but_keeps_interpunct() {
+        let opts = FormatOptions {
+            restore_mask: true,
+            ..Default::default()
+        };
+        // 方块/波浪装饰干扰符（汉字间）移除。
+        let src = "甲▁乙█丙﹏丁〓戊\n买·吐温马克•波罗";
+        let p = opts.preview(src).unwrap();
+        assert_eq!(p.text(), "甲乙丙丁戊\n买·吐温马克•波罗");
+        // 默认关闭不动。
+        let off = FormatOptions::default();
+        assert_eq!(off.preview(src).unwrap().text(), src);
     }
 
     #[test]
