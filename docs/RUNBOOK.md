@@ -125,7 +125,7 @@ bash scripts/generate-icons.sh
 | GitHub Actions 作业 | 触发 | 当前范围 |
 | --- | --- | --- |
 | `core-cross` | push main、PR、手动 | Ubuntu / Windows 核心库 clippy 与测试 |
-| `desktop-windows` | push main、PR、手动 | Windows 桌面 app 构建 |
+| `desktop-windows` | push main、PR、手动 | Windows 桌面 app 构建 + 无头单元测试（UTF-16/IME 状态机/预览版本/统计/路径解析等，不依赖真实窗口） |
 | `desktop-macos` | 仅手动 | fmt、clippy、workspace 测试与 macOS 打包 |
 
 CI 使用 SHA-256 仓库的手动 `git fetch` / `FETCH_HEAD` 检出。不要因为 checkout 步骤不同而改回 `actions/checkout` 默认 SHA-1 初始化；如需调试，先确认仓库对象格式和 PR 合并引用。CI 不运行需要实物或外部工具的门控 `ignored` 测试，不等于完成 GUI、真机或完整兼容性验收。
