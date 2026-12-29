@@ -260,18 +260,29 @@ impl Workflow {
                     .collect();
             }
             for (wrong, right) in &self.pairs {
-                let hits = c.body.matches(wrong).count();
-                if hits != 0 {
-                    c.body = c.body.replace(wrong, right);
-                    corrections += hits;
+                if wrong.is_empty() || !c.body.contains(wrong.as_str()) {
+                    continue;
                 }
+                // NG-040：词对替换保护图片路径/HTML/URL，只替换普通正文与 alt。
+                let count = std::cell::Cell::new(0usize);
+                c.body = crate::epub::transform_preserving_structure(&c.body, |s| {
+                    count.set(count.get() + s.matches(wrong.as_str()).count());
+                    s.replace(wrong.as_str(), right)
+                });
+                corrections += count.get();
             }
             // 拼音还原：仅用户确认词表整段命中，只动正文，先于简繁转换。
             if !self.pinyin_pairs.is_empty() {
-                let (restored, n) = crate::review::pinyin_restore(&c.body, &self.pinyin_pairs);
-                if n != 0 {
+                let pinyin_pairs = &self.pinyin_pairs;
+                let count = std::cell::Cell::new(0usize);
+                let restored = crate::epub::transform_preserving_structure(&c.body, |s| {
+                    let (r, n) = crate::review::pinyin_restore(s, pinyin_pairs);
+                    count.set(count.get() + n);
+                    r
+                });
+                if count.get() != 0 {
                     c.body = restored;
-                    corrections += n;
+                    corrections += count.get();
                 }
             }
         }

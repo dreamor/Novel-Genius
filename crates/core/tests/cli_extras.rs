@@ -717,3 +717,43 @@ fn portable_relative_font_resolves_from_project_dir_not_cwd() {
         "相对字体须从项目目录嵌入而非进程 CWD"
     );
 }
+
+/// NG-040：简繁转换不得修改中文图片文件名；存在繁体同名图也不误嵌。
+#[test]
+fn s2t_convert_preserves_chinese_image_filename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("书");
+    fs::create_dir_all(&src_dir).unwrap();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(src_dir.join("插图 01.png"), png).unwrap();
+    // 干扰项：另一张繁体文件名的不同图片，转换后不得被误嵌。
+    fs::write(src_dir.join("插圖 01.png"), b"WRONG TRADITIONAL IMAGE").unwrap();
+    let src = src_dir.join("小说.txt");
+    fs::write(&src, "第1章 起\n甲出门了。\n![图](插图 01.png)\n").unwrap();
+    let out = tmp.path().join("out");
+    let result = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--convert", "s2t"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    // 正文路径保留简体文件名，alt 可转繁。
+    let txt = fs::read_to_string(out.join("book.txt")).unwrap();
+    assert!(txt.contains("![圖](插图 01.png)"), "{txt}");
+    assert!(!txt.contains("插圖 01.png"), "路径不得被转换：{txt}");
+    // 嵌入的是原简体文件名的正确图片。
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut img = Vec::new();
+    zip.by_name("OEBPS/images/img0.png")
+        .unwrap()
+        .read_to_end(&mut img)
+        .unwrap();
+    assert_eq!(img, png, "简繁转换后须嵌入原图而非繁体同名图");
+}
