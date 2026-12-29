@@ -7,6 +7,31 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// 从自定义样式输入框文本解析 StyleOptions（Theme::Custom，报告 §8）。
+/// 非法/空数值回退默认并钳制到合理范围，避免导出失败。
+fn parse_custom_style(
+    size: &str,
+    line: &str,
+    margin: &str,
+    indent: &str,
+    spacing: &str,
+    font: &str,
+) -> StyleOptions {
+    let d = StyleOptions::default();
+    let num = |s: &str, default: u32| -> u32 { s.trim().parse().unwrap_or(default) };
+    let fnum = |s: &str, default: f32| -> f32 { s.trim().parse().unwrap_or(default) };
+    let font = font.trim();
+    StyleOptions {
+        font_size_percent: num(size, d.font_size_percent).clamp(50, 400),
+        line_height_percent: num(line, d.line_height_percent).clamp(100, 400),
+        margin_top_px: num(margin, d.margin_top_px).min(200),
+        indent_em: fnum(indent, d.indent_em).clamp(0.0, 8.0),
+        paragraph_spacing_em: fnum(spacing, d.paragraph_spacing_em).clamp(0.0, 4.0),
+        font_family: (!font.is_empty()).then(|| font.to_owned()),
+        theme: Theme::Custom,
+    }
+}
+
 fn parse_txt(path: &Path, bytes: &[u8], encoding: Option<Encoding>) -> core::Result<Project> {
     let (decoded, meta) = match encoding {
         Some(enc) => text::decode_with_encoding(bytes, enc)?,
@@ -205,7 +230,10 @@ impl AppView {
                 v.rule_editor
                     .search
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
-                v.processing.review_terms.clear();
+                v.processing.review_terms = p.extras.review_terms.clone();
+                v.processing.term_page = 0;
+                v.processing.pair_page = 0;
+                v.processing.pinyin_page = 0;
                 v.sandbox_out.clear();
                 // 恢复工作现场：封面/字体/主题/导出配置与词对定义。
                 // 执行授权不随存档恢复：词对/拼音与规则一样默认停用。
@@ -317,13 +345,22 @@ impl AppView {
                 v.image_list.clear();
                 v.reading_page = 0;
                 v.project.history = p.extras.history.clone();
-                v.reading_page = p
+                // 工作位置（阅读页/滚动位置）在 refresh 恢复：refresh → select 会重置它们，
+                // 必须先把存档值取出，refresh 之后再应用。
+                let restored_page = p
                     .view_state
                     .as_ref()
                     .and_then(|s| s.get("reading_page"))
                     .and_then(|n| n.as_u64())
                     .map(|n| n as usize)
                     .unwrap_or(0);
+                let restored_scroll = p
+                    .view_state
+                    .as_ref()
+                    .and_then(|s| s.get("scroll_y"))
+                    .and_then(|n| n.as_f64())
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0) as f32;
                 v.project.dirty = false;
                 v.project.last_saved = None;
                 let file = path.display().to_string();
@@ -338,6 +375,12 @@ impl AppView {
                     recovery: Recovery::new(),
                 });
                 v.refresh(cx);
+                // refresh → select 会重置阅读页与滚动位置；在此恢复存档的工作位置。
+                v.reading_page = restored_page;
+                if restored_scroll != 0.0 {
+                    v.content_scroll
+                        .set_offset(gpui::point(px(0.), px(restored_scroll)));
+                }
                 let restored_recovery = project_file
                     && path
                         .file_name()
@@ -395,7 +438,8 @@ impl AppView {
             l.newline,
             l.source.as_deref(),
         );
-        // 完整工作现场：词对/拼音定义（不含执行授权）、封面、字体引用、导出配置。
+        // 完整工作现场：词对/拼音/审阅词典定义（不含执行授权）、封面、字体引用、导出配置。
+        p.extras.review_terms = self.processing.review_terms.clone();
         p.extras.review_pairs = self.processing.review_pairs.clone();
         p.extras.pinyin_pairs = self.processing.pinyin_pairs.clone();
         p.extras.cover = match &self.export.cover {
@@ -815,25 +859,14 @@ impl AppView {
     /// 从自定义样式输入框解析 StyleOptions（Theme::Custom，报告 §8）。
     /// 非法数值回退默认，避免导出失败。
     pub(super) fn custom_style_from_fields(&self, cx: &App) -> StyleOptions {
-        let d = StyleOptions::default();
-        let num = |f: &Entity<Field>, default: u32| -> u32 {
-            f.read(cx).value().trim().parse().unwrap_or(default)
-        };
-        let fnum = |f: &Entity<Field>, default: f32| -> f32 {
-            f.read(cx).value().trim().parse().unwrap_or(default)
-        };
-        let font = self.export.custom_font.read(cx).value().trim().to_owned();
-        StyleOptions {
-            font_size_percent: num(&self.export.custom_size, d.font_size_percent).clamp(50, 400),
-            line_height_percent: num(&self.export.custom_line, d.line_height_percent)
-                .clamp(100, 400),
-            margin_top_px: num(&self.export.custom_margin, d.margin_top_px).min(200),
-            indent_em: fnum(&self.export.custom_indent, d.indent_em).clamp(0.0, 8.0),
-            paragraph_spacing_em: fnum(&self.export.custom_spacing, d.paragraph_spacing_em)
-                .clamp(0.0, 4.0),
-            font_family: (!font.is_empty()).then_some(font),
-            theme: Theme::Custom,
-        }
+        parse_custom_style(
+            self.export.custom_size.read(cx).value(),
+            self.export.custom_line.read(cx).value(),
+            self.export.custom_margin.read(cx).value(),
+            self.export.custom_indent.read(cx).value(),
+            self.export.custom_spacing.read(cx).value(),
+            self.export.custom_font.read(cx).value(),
+        )
     }
     pub(super) fn pick_converter(&mut self, cx: &mut Context<Self>) {
         self.choose(rfd::AsyncFileDialog::new(), false, cx, |v, path, cx| {
@@ -1034,7 +1067,10 @@ impl AppView {
                 )?;
                 Ok(dir)
             },
-            |v, dir, cx| v.report(format!("完成：{}", dir.display()), cx),
+            |v, dir, cx| {
+                v.record_processing("制作电子书", &format!("导出到 {}", dir.display()));
+                v.report(format!("完成：{}", dir.display()), cx);
+            },
         );
     }
     fn import(
@@ -1406,5 +1442,32 @@ mod tests {
         let bytes = b"\xEF\xBB\xBFtxt";
         assert!(parse_txt(path, bytes, Some(Encoding::Big5)).is_err());
         assert_eq!(parse_txt(path, bytes, None).unwrap().book.to_text(), "txt");
+    }
+
+    #[test]
+    fn parse_custom_style_clamps_and_falls_back_on_invalid_input() {
+        // 正常输入按原值生成 Custom 主题样式。
+        let s = parse_custom_style("120", "190", "8", "2", "0.5", " \"Kaiti SC\", serif ");
+        assert_eq!(s.theme, Theme::Custom);
+        assert_eq!(s.font_size_percent, 120);
+        assert_eq!(s.line_height_percent, 190);
+        assert_eq!(s.margin_top_px, 8);
+        assert_eq!(s.indent_em, 2.0);
+        assert_eq!(s.paragraph_spacing_em, 0.5);
+        assert_eq!(s.font_family.as_deref(), Some("\"Kaiti SC\", serif"));
+        // 非法数值回退默认并钳制；字体空白视为未设置。
+        let s = parse_custom_style("abc", "", "-5", "99", "-1", "   ");
+        assert_eq!(s.font_size_percent, 100);
+        assert_eq!(s.line_height_percent, 160);
+        assert_eq!(s.margin_top_px, 0);
+        assert_eq!(s.indent_em, 8.0);
+        assert_eq!(s.paragraph_spacing_em, 0.0);
+        assert_eq!(s.font_family, None);
+        // 上界钳制。
+        let s = parse_custom_style("9999", "9999", "9999", "0", "9999", "");
+        assert_eq!(s.font_size_percent, 400);
+        assert_eq!(s.line_height_percent, 400);
+        assert_eq!(s.margin_top_px, 200);
+        assert_eq!(s.paragraph_spacing_em, 4.0);
     }
 }

@@ -38,12 +38,34 @@ pub struct ProcessingRecord {
     pub detail: String,
 }
 
+/// 处理记录保留上限（新→旧）。
+pub const MAX_HISTORY: usize = 50;
+
+/// 追加一条处理记录（置顶，超过 [`MAX_HISTORY`] 截断）。
+pub fn push_history(history: &mut Vec<ProcessingRecord>, action: &str, detail: &str) {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    history.insert(
+        0,
+        ProcessingRecord {
+            at,
+            action: action.to_owned(),
+            detail: detail.to_owned(),
+        },
+    );
+    history.truncate(MAX_HISTORY);
+}
+
 /// 附加工作现场（V1 兼容扩展字段，旧存档加载时全部缺省）。
 /// 只保存定义与素材，不保存执行授权：词对/拼音恢复后仍默认停用，
 /// 与规则库「保存定义、恢复须重新授权」的约定一致。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectExtras {
+    /// 审阅词典（用户词表，仅提示不改正文）。
+    pub review_terms: Vec<String>,
     /// 错字/敏感词替换对定义（恢复后默认停用）。
     pub review_pairs: Vec<(String, String)>,
     /// 拼音→汉字确认词表定义（恢复后默认停用）。
@@ -766,6 +788,7 @@ mod tests {
     fn extras_round_trip_and_old_projects_default_empty() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = sample();
+        p.extras.review_terms = vec!["敏感词".into(), "求月票".into()];
         p.extras.review_pairs = vec![("自已".into(), "自己".into())];
         p.extras.pinyin_pairs = vec![("dēng".into(), "灯".into())];
         p.extras.cover = Some(ProjectCover {
@@ -790,6 +813,72 @@ mod tests {
         // 空 extras 不写入 JSON（保持旧格式字节兼容）。
         let json = sample().to_json().unwrap();
         assert!(!json.contains("extras"));
+    }
+
+    #[test]
+    fn version_one_project_still_loads_with_v2_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = r#"{
+            "version": 1,
+            "encoding": "utf-8",
+            "newline": "lf",
+            "book": {"title": "旧书", "author": null, "chapters": [{"title": "第1章", "heading": null, "body": "甲\n", "level": 1}]}
+        }"#;
+        let path = dir.path().join("v1.ngproj");
+        fs::write(&path, contents).unwrap();
+        let loaded = Project::load(&path).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.book.title, "旧书");
+        assert!(loaded.extras.is_empty());
+        // 旧存档读入后无章节 ID，加载时补齐。
+        assert!(loaded.book.chapters[0].id != 0);
+    }
+
+    #[test]
+    fn custom_style_history_and_view_state_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = sample();
+        p.extras.custom_style = Some(crate::epub_style::StyleOptions {
+            font_size_percent: 120,
+            line_height_percent: 190,
+            margin_top_px: 8,
+            indent_em: 2.0,
+            paragraph_spacing_em: 0.5,
+            font_family: Some("\"Kaiti SC\", serif".into()),
+            theme: crate::epub_style::Theme::Custom,
+        });
+        push_history(&mut p.extras.history, "自动整理", "清洗 3 处");
+        push_history(&mut p.extras.history, "制作电子书", "导出到 out");
+        p.view_state =
+            Some(serde_json::json!({"selected": 1, "reading_page": 2, "scroll_y": -120.0}));
+        let path = dir.path().join("state.ngproj");
+        p.save(&path).unwrap();
+        let back = Project::load(&path).unwrap();
+        assert_eq!(back.extras.custom_style, p.extras.custom_style);
+        assert_eq!(back.extras.history.len(), 2);
+        // 新→旧：最后写入的在前。
+        assert_eq!(back.extras.history[0].action, "制作电子书");
+        assert_eq!(back.extras.history[1].action, "自动整理");
+        assert_eq!(back.view_state.as_ref().unwrap()["reading_page"], 2);
+        assert!(
+            (back.view_state.as_ref().unwrap()["scroll_y"]
+                .as_f64()
+                .unwrap()
+                - (-120.0))
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn push_history_caps_at_max_and_keeps_newest() {
+        let mut h = Vec::new();
+        for i in 0..(MAX_HISTORY + 5) {
+            push_history(&mut h, "操作", &format!("第 {i} 次"));
+        }
+        assert_eq!(h.len(), MAX_HISTORY);
+        assert_eq!(h[0].detail, format!("第 {} 次", MAX_HISTORY + 4));
+        assert_eq!(h[MAX_HISTORY - 1].detail, format!("第 {} 次", 5));
     }
 
     #[test]

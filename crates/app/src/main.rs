@@ -129,6 +129,18 @@ impl TaskState {
     pub fn is_busy(&self) -> bool {
         matches!(self, Self::Running { .. } | Self::Cancelling)
     }
+    /// 状态栏展示文本：运行标签/进度、取消中、失败原因；空闲/完成无附加文本。
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::Running { label, progress } => Some(match progress {
+                Some((done, total)) => format!("{label} · {done}/{total}"),
+                None => label.clone(),
+            }),
+            Self::Cancelling => Some("取消中…".into()),
+            Self::Failed(e) => Some(format!("失败：{e}")),
+            Self::Idle | Self::Completed => None,
+        }
+    }
 }
 
 struct Loaded {
@@ -724,15 +736,7 @@ impl AppView {
     }
     /// 任务详情（报告 §2.6）：运行标签/进度、取消中、失败原因，供状态栏展示。
     fn task_detail(&self) -> Option<String> {
-        match &self.task {
-            TaskState::Running { label, progress } => Some(match progress {
-                Some((done, total)) => format!("{label} · {done}/{total}"),
-                None => label.clone(),
-            }),
-            TaskState::Cancelling => Some("取消中…".into()),
-            TaskState::Failed(e) => Some(format!("失败：{e}")),
-            _ => None,
-        }
+        self.task.detail()
     }
     fn idle(&self) -> bool {
         !self.busy()
@@ -901,8 +905,10 @@ impl AppView {
         self.invalidate_search();
         self.processing.review_count = None;
         self.audit.clear_results();
-        // 文档变化后章节下标可能位移，清空多选避免误删。
+        // 文档变化后章节下标可能位移，清空多选避免误删；阅读区行选区同样失效。
         self.selected_set.clear();
+        self.read_anchor = None;
+        self.read_sel = None;
         // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，
         // 导航/编辑不被 O(全书字符) 的统计阻塞。标题/作者字段已在上面同步。
         self.stats_sequence += 1;
@@ -1144,6 +1150,33 @@ mod ui_tests {
         for source in ["a", "shift-enter", "ctrl-enter", "alt-space"] {
             assert!(!super::activates(&event(source, false)));
         }
+    }
+
+    #[test]
+    fn task_state_reports_busy_and_detail() {
+        use super::TaskState;
+        assert!(TaskState::Idle.detail().is_none());
+        assert!(TaskState::Completed.detail().is_none());
+        assert!(!TaskState::Idle.is_busy());
+        assert!(!TaskState::Completed.is_busy());
+        let running = TaskState::Running {
+            label: "按当前方案整理中…".into(),
+            progress: None,
+        };
+        assert!(running.is_busy());
+        assert_eq!(running.detail().as_deref(), Some("按当前方案整理中…"));
+        let with_progress = TaskState::Running {
+            label: "批处理".into(),
+            progress: Some((2, 5)),
+        };
+        assert_eq!(with_progress.detail().as_deref(), Some("批处理 · 2/5"));
+        // 取消中与失败都应阻止并发启动，并给出可读状态。
+        let cancelling = TaskState::Cancelling;
+        assert!(cancelling.is_busy());
+        assert_eq!(cancelling.detail().as_deref(), Some("取消中…"));
+        let failed = TaskState::Failed("磁盘已满".into());
+        assert!(!failed.is_busy());
+        assert_eq!(failed.detail().as_deref(), Some("失败：磁盘已满"));
     }
 }
 

@@ -207,6 +207,21 @@ fn search_rule(query: &str, replacement: Option<&str>, regex: bool) -> core::Res
     })
 }
 
+/// 向导步进（0..=5，共 6 步）；到达末步后不再前进。
+pub(crate) const WIZARD_LAST_STEP: usize = 5;
+pub(crate) fn workflow_step_next(step: usize) -> usize {
+    (step + 1).min(WIZARD_LAST_STEP)
+}
+
+/// 提取章节正文第 a..=b 行（含行尾换行，越界自动截断），供阅读区选区复制。
+/// 反向区间返回空串。UI 只存 `min..max`，此处防御性校验。
+pub(crate) fn copy_lines(body: &str, a: usize, b: usize) -> String {
+    if b < a {
+        return String::new();
+    }
+    body.split_inclusive('\n').skip(a).take(b - a + 1).collect()
+}
+
 pub(crate) enum Action {
     Preview,
     PlanOnly,
@@ -315,12 +330,14 @@ impl AppView {
             return;
         };
         self.show_original = false;
+        let label = preview.label.clone();
         match preview.apply(&mut l.doc) {
             Ok(true) => {
                 if let Some(mut rec) = record {
                     rec.revision = l.doc.revision();
                     self.last_organize = Some(rec);
                 }
+                self.record_processing("应用预览", &label);
                 self.committed("已应用，可撤销", cx)
             }
             Ok(false) => self.report("未修改正文", cx),
@@ -643,19 +660,7 @@ impl AppView {
     }
     /// 记录一次处理（报告 §2.5 ProcessingHistory），新→旧，最多 50 条。
     pub(super) fn record_processing(&mut self, action: &str, detail: &str) {
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.project.history.insert(
-            0,
-            project::ProcessingRecord {
-                at,
-                action: action.to_owned(),
-                detail: detail.to_owned(),
-            },
-        );
-        self.project.history.truncate(50);
+        project::push_history(&mut self.project.history, action, detail);
     }
     /// 一键制作向导（报告 §10）：分步引导，复用既有操作。
     pub(super) fn start_wizard(&mut self, cx: &mut Context<Self>) {
@@ -664,9 +669,7 @@ impl AppView {
         cx.notify();
     }
     pub(super) fn wizard_next(&mut self, cx: &mut Context<Self>) {
-        if self.wizard_step < 5 {
-            self.wizard_step += 1;
-        }
+        self.wizard_step = workflow_step_next(self.wizard_step);
         cx.notify();
     }
     pub(super) fn wizard_prev(&mut self, cx: &mut Context<Self>) {
@@ -685,12 +688,7 @@ impl AppView {
         let Some(c) = self.active().and_then(|bk| bk.chapters.get(self.selected)) else {
             return;
         };
-        let text: String = c
-            .body
-            .split_inclusive('\n')
-            .skip(a)
-            .take(b.saturating_sub(a) + 1)
-            .collect();
+        let text: String = copy_lines(c.body.as_str(), a, b);
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.report(format!("已复制选区（{} 行）", b.saturating_sub(a) + 1), cx);
@@ -2289,5 +2287,21 @@ mod tests {
         assert!(stale.apply(&mut doc).is_err());
         assert!(doc.undo());
         assert_eq!(doc.book(), &original);
+    }
+    #[test]
+    fn copy_lines_extracts_inclusive_range_and_clamps() {
+        let body = "甲\n乙\n丙\n丁\n";
+        assert_eq!(copy_lines(body, 1, 2), "乙\n丙\n");
+        assert_eq!(copy_lines(body, 0, 0), "甲\n");
+        // 末行无换行时也完整取出；越界截断，不 panic。
+        assert_eq!(copy_lines("甲\n乙", 1, 9), "乙");
+        assert_eq!(copy_lines(body, 3, 1), "");
+        assert_eq!(copy_lines(body, 9, 10), "");
+    }
+    #[test]
+    fn wizard_next_stops_at_last_step() {
+        assert_eq!(workflow_step_next(0), 1);
+        assert_eq!(workflow_step_next(WIZARD_LAST_STEP), WIZARD_LAST_STEP);
+        assert_eq!(workflow_step_next(WIZARD_LAST_STEP + 3), WIZARD_LAST_STEP);
     }
 }
