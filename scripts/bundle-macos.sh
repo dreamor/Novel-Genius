@@ -25,6 +25,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/novel-genius"
 cp crates/app/macos/Info.plist "$APP/Contents/Info.plist"
+cp crates/app/resources/novel-genius.icns "$APP/Contents/Resources/novel-genius.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # 本地 ad-hoc 签名（Apple Silicon 上避免"已损坏/无法验证"拦截；非公证，分发仍需 Developer ID）。

@@ -3,5 +3,6 @@
 *.png binary
 *.jpg binary
 *.ico binary
+*.icns binary
 # 差分样本的行尾空白和空白行是测试输入，不得由格式化器裁剪。
 crates/core/tests/fixtures/txtformat/*.txt text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

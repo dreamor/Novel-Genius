@@ -8,7 +8,7 @@ fn column() -> gpui::Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .gap_2()
+        .gap_3()
 }
 
 fn row() -> gpui::Div {
@@ -24,9 +24,10 @@ fn row() -> gpui::Div {
 
 fn heading(label: &str) -> gpui::Div {
     div()
-        .mt_1()
+        .mt_2()
         .text_size(px(14.))
-        .text_color(rgb(0x18342f))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT))
         .child(label.to_owned())
 }
 
@@ -37,21 +38,26 @@ fn note(text: impl Into<String>) -> gpui::Div {
         .text_size(px(12.))
         .line_height(px(18.))
         .whitespace_normal()
-        .text_color(rgb(0x526761))
+        .text_color(rgb(MUTED))
         .child(text.into())
 }
 
 fn pill(label: &'static str, active: bool) -> gpui::Div {
     div()
         .px_2()
-        .py_1()
+        .h(px(30.))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded_md()
         .flex_shrink_0()
         .whitespace_nowrap()
         .text_size(px(12.))
         .line_height(px(18.))
-        .bg(rgb(if active { 0x167769 } else { 0xeaf1ee }))
-        .text_color(rgb(if active { 0xffffff } else { 0x29423b }))
+        .border_2()
+        .border_color(rgb(if active { 0xbad2c8 } else { BORDER }))
+        .bg(rgb(if active { SELECTED } else { SURFACE }))
+        .text_color(rgb(if active { ACCENT } else { TEXT }))
         .child(label)
 }
 
@@ -63,9 +69,19 @@ fn clickable(
     enabled: bool,
     run: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let run = std::sync::Arc::new(run);
+    let key_run = run.clone();
     let item = body.id(id);
     if enabled {
         item.cursor_pointer()
+            .focusable()
+            .focus_visible(|s| s.border_color(rgb(0x8a5a14)).border_2())
+            .on_key_down(cx.listener(move |view, event, _, cx| {
+                if activates(event) {
+                    key_run(view, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .hover(|s| s.opacity(0.82))
             .on_click(cx.listener(move |view, _, _, cx| run(view, cx)))
     } else {
@@ -79,7 +95,51 @@ fn button(
     enabled: bool,
     run: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    clickable(cx, label, pill(label, enabled), enabled, run)
+    let body = div()
+        .h(px(32.))
+        .px_3()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if enabled { TEXT } else { 0x87918c }))
+        .border_2()
+        .border_color(rgb(if enabled { BORDER } else { 0xe8edea }))
+        .bg(rgb(if enabled { SURFACE } else { CANVAS }))
+        .child(label);
+    clickable(cx, label, body, enabled, run)
+}
+
+fn checkbox(label: &'static str, on: bool) -> gpui::Div {
+    let mark = div()
+        .w(px(16.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(if on { ACCENT } else { 0x9eaaa4 }))
+        .bg(rgb(if on { ACCENT } else { SURFACE }))
+        .text_color(rgb(0xffffff))
+        .text_size(px(11.))
+        .child(if on { "✓" } else { "" });
+    div()
+        .min_h(px(30.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .pr_2()
+        .flex_shrink_0()
+        .text_size(px(12.))
+        .text_color(rgb(TEXT))
+        .child(mark)
+        .child(label)
 }
 
 fn toggle(
@@ -88,10 +148,19 @@ fn toggle(
     on: bool,
     set: impl Fn(&mut AppView) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    clickable(cx, label, pill(label, on), true, move |view, cx| {
+    clickable(cx, label, checkbox(label, on), true, move |view, cx| {
         set(view);
         view.settings_changed(cx);
     })
+}
+
+fn choice(
+    cx: &Context<AppView>,
+    label: &'static str,
+    active: bool,
+    set: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    clickable(cx, label, pill(label, active), true, set)
 }
 
 fn choices<T: Clone + PartialEq + 'static>(
@@ -108,8 +177,9 @@ fn choices<T: Clone + PartialEq + 'static>(
             row()
                 .id(label)
                 .children(values.into_iter().map(|(name, value)| {
-                    toggle(cx, name, current == value, move |view| {
-                        set(view, value.clone())
+                    choice(cx, name, current == value, move |view, cx| {
+                        set(view, value.clone());
+                        view.settings_changed(cx);
                     })
                 })),
         )
@@ -125,12 +195,14 @@ fn spacing(
     column().gap_1().child(note(label)).child(
         row()
             .id(label)
-            .child(toggle(cx, "保留", current.is_none(), move |v| {
-                set(&mut v.plan, None)
+            .child(choice(cx, "保留", current.is_none(), move |v, cx| {
+                set(&mut v.plan, None);
+                v.settings_changed(cx);
             }))
             .children(["0", "1", "2"].into_iter().enumerate().map(|(i, name)| {
-                toggle(cx, name, current == Some(i), move |v| {
-                    set(&mut v.plan, Some(i))
+                choice(cx, name, current == Some(i), move |v, cx| {
+                    set(&mut v.plan, Some(i));
+                    v.settings_changed(cx);
                 })
             }))
             .child(button(cx, "−", n > 0, move |v, cx| {
@@ -180,7 +252,7 @@ fn pager(
 }
 
 impl AppView {
-    pub(super) fn render_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn render_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let body = match self.panel {
             Panel::Proof => self.proof_panel(cx),
             Panel::Rules => self.rules_panel(cx),
@@ -190,23 +262,17 @@ impl AppView {
             Panel::Project => self.project_panel(cx),
             Panel::Batch => self.batch_panel(cx),
         };
-        // 每个标签独立滚动，只有视口收缩，不压缩内容行或输入框。
+        // 面板内容独立滚动，固定标签不会随内容移出视口。
         div()
+            .id(("tools", self.panel as usize))
             .flex()
             .flex_col()
             .flex_1()
             .w_full()
             .min_h_0()
             .min_w_0()
-            .child(
-                div()
-                    .id(("tools", self.panel as usize))
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body.pb_3()),
-            )
+            .overflow_y_scroll()
+            .child(body.pb_4().pr_1())
     }
 
     fn proof_panel(&self, cx: &Context<Self>) -> gpui::Div {
@@ -308,7 +374,7 @@ impl AppView {
                     .child(clickable(
                         cx,
                         "regex",
-                        pill("正则", self.use_regex),
+                        checkbox("正则", self.use_regex),
                         true,
                         |v, cx| {
                             v.use_regex = !v.use_regex;
@@ -965,13 +1031,14 @@ impl AppView {
             .child(note(&self.cover_label))
             .child(
                 row()
-                    .child(toggle(
+                    .child(choice(
                         cx,
                         "文字封面",
                         matches!(self.cover, Cover::Text),
-                        |v| {
+                        |v, cx| {
                             v.cover = Cover::Text;
                             v.cover_label = "文字封面".into();
+                            cx.notify();
                         },
                     ))
                     .child(button(cx, "选择图片", true, Self::pick_cover)),

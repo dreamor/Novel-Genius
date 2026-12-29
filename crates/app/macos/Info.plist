@@ -10,6 +10,10 @@
 	<string>com.dreamor.novel-genius</string>
 	<key>CFBundleExecutable</key>
 	<string>novel-genius</string>
+	<key>CFBundleIconFile</key>
+	<string>novel-genius</string>
+	<key>CFBundleIconName</key>
+	<string>novel-genius</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

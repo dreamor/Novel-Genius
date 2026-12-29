@@ -10,8 +10,8 @@ mod workflow;
 use editor::MultiEditor;
 use field::Field;
 use gpui::{
-    div, prelude::*, px, rgb, uniform_list, App, Bounds, Context, Entity, Render, ScrollStrategy,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, uniform_list, App, Bounds, Context, Entity, FontWeight, Render,
+    ScrollStrategy, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use novel_genius_core::{
@@ -38,6 +38,15 @@ const UI_FONT: &str = if cfg!(target_os = "macos") {
 } else {
     "Microsoft YaHei"
 };
+
+const CANVAS: u32 = 0xf4f6f5;
+const SURFACE: u32 = 0xffffff;
+const TEXT: u32 = 0x202a26;
+const MUTED: u32 = 0x5c6963;
+const BORDER: u32 = 0xdce2de;
+const ACCENT: u32 = 0x126b5b;
+const ACCENT_HOVER: u32 = 0x0d5649;
+const SELECTED: u32 = 0xe4f0eb;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -562,102 +571,303 @@ fn action(
     enabled: bool,
     f: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
 ) -> impl IntoElement {
+    let f = std::sync::Arc::new(f);
+    let key_f = f.clone();
     let b = div()
         .id(label)
+        .h(px(34.))
         .px_3()
-        .py_1()
-        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
+        .rounded_md()
+        .border_2()
+        .border_color(rgb(if enabled { ACCENT } else { 0xb8c2bd }))
         .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(0xffffff))
-        .bg(rgb(if enabled { 0x167769 } else { 0x829893 }))
+        .bg(rgb(if enabled { ACCENT } else { 0x82938c }))
         .child(label);
     if enabled {
         b.cursor_pointer()
-            .hover(|s| s.bg(rgb(0x135f55)))
+            .hover(|s| s.bg(rgb(ACCENT_HOVER)).border_color(rgb(ACCENT_HOVER)))
+            .focusable()
+            .focus_visible(|s| s.border_color(rgb(0x8a5a14)))
+            .on_key_down(cx.listener(move |v, event, _, cx| {
+                if activates(event) {
+                    key_f(v, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_click(cx.listener(move |v, _, _, cx| f(v, cx)))
     } else {
         b
     }
 }
 
+fn secondary_action(
+    cx: &Context<AppView>,
+    label: &'static str,
+    enabled: bool,
+    f: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+) -> impl IntoElement {
+    let f = std::sync::Arc::new(f);
+    let key_f = f.clone();
+    let b = div()
+        .id(label)
+        .h(px(34.))
+        .px_3()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded_md()
+        .border_2()
+        .border_color(rgb(if enabled { BORDER } else { 0xe9eeeb }))
+        .bg(rgb(if enabled { SURFACE } else { CANVAS }))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if enabled { TEXT } else { 0x84908a }))
+        .child(label);
+    if enabled {
+        b.cursor_pointer()
+            .hover(|s| s.bg(rgb(0xf0f4f2)).border_color(rgb(0xb9c9c2)))
+            .focusable()
+            .focus_visible(|s| s.border_color(rgb(0x8a5a14)))
+            .on_key_down(cx.listener(move |v, event, _, cx| {
+                if activates(event) {
+                    key_f(v, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(cx.listener(move |v, _, _, cx| f(v, cx)))
+    } else {
+        b
+    }
+}
+
+fn brand_mark(size: f32) -> gpui::Img {
+    static IMAGE: std::sync::OnceLock<std::sync::Arc<gpui::RenderImage>> =
+        std::sync::OnceLock::new();
+    let image = IMAGE
+        .get_or_init(|| {
+            gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                include_bytes!("../resources/novel-genius-ui.png").to_vec(),
+            )
+            .to_image_data(gpui::SvgRenderer::new(std::sync::Arc::new(())))
+            .expect("embedded brand mark must be a valid PNG")
+        })
+        .clone();
+    gpui::img(image).w(px(size)).h(px(size)).flex_shrink_0()
+}
+
+fn activates(event: &gpui::KeyDownEvent) -> bool {
+    !event.is_held
+        && !event.keystroke.modifiers.modified()
+        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+}
+
+#[cfg(test)]
+mod ui_tests {
+    #[test]
+    fn activation_keys_require_an_unmodified_initial_key_press() {
+        let event = |source: &'static str, is_held| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(source).expect("valid keystroke"),
+            is_held,
+            prefer_character_input: false,
+        };
+        for source in ["enter", "space"] {
+            assert!(super::activates(&event(source, false)));
+            assert!(!super::activates(&event(source, true)));
+        }
+        for source in ["a", "shift-enter", "ctrl-enter", "alt-space"] {
+            assert!(!super::activates(&event(source, false)));
+        }
+    }
+}
+
 impl AppView {
+    fn set_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.panel = panel;
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        let command = if cfg!(target_os = "macos") {
+            modifiers.platform && !modifiers.control
+        } else {
+            modifiers.control && !modifiers.platform
+        };
+        if event.is_held || !command || modifiers.alt || modifiers.function {
+            return;
+        }
+        let handled = match (event.keystroke.key.as_str(), modifiers.shift) {
+            ("o", false) if self.idle() => {
+                self.open_dialog(cx);
+                true
+            }
+            ("enter", false) if self.idle() && self.loaded.is_some() => {
+                self.auto_organize(cx);
+                true
+            }
+            ("enter", true) if self.idle() && self.loaded.is_some() => {
+                self.auto_export(cx);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
     fn tools(&self, cx: &mut Context<Self>) -> gpui::Div {
         let base = div()
-            .w(px(326.))
+            .w(px(340.))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .min_h_0()
-            .gap_2()
-            .p_3()
+            .gap_3()
+            .p_4()
             .bg(rgb(0xffffff))
             .border_l_1()
-            .border_color(rgb(0xdadfdc))
+            .border_color(rgb(BORDER))
             .text_size(px(13.));
         if self.busy {
-            return base.child("处理中，请稍候…");
+            return base
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("正在处理"),
+                )
+                .child(div().text_color(rgb(MUTED)).child("请稍候…"));
         }
         if self.edit_mode {
             return base
-                .child("章内编辑 · 不会重新分章")
-                .child("结束输入法组字后确认。章内撤销仅操作草稿，完成后全章记为一次修改。")
-                .child(action(cx, "完成编辑", true, Self::finish_edit))
-                .child(action(cx, "放弃草稿", true, Self::cancel_edit));
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("章内编辑"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(rgb(MUTED))
+                        .child("章内撤销仅操作草稿，完成后全章记为一次修改。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(action(cx, "完成编辑", true, Self::finish_edit))
+                        .child(secondary_action(cx, "放弃草稿", true, Self::cancel_edit)),
+                );
         }
         if self.preview.is_some() {
             return base.child(self.preview_panel(cx));
         }
         base.child(
             div()
-                .id("tools_scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
+                .flex_shrink_0()
+                .pb_3()
+                .border_b_1()
+                .border_color(rgb(BORDER))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .grid()
+                        .grid_cols(4)
                         .gap_2()
-                        .child(div().flex().flex_wrap().gap_1().flex_shrink_0().children(
-                            Panel::ALL.into_iter().map(|p| {
-                                let active = p == self.panel;
-                                div()
-                                    .id(p.label())
-                                    .rounded_md()
-                                    .px_2()
-                                    .py_1()
-                                    .bg(rgb(if active { 0x18342f } else { 0xeef2f0 }))
-                                    .text_color(rgb(if active { 0xffffff } else { 0x21362e }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.panel = p;
-                                        cx.notify();
-                                    }))
-                                    .child(p.label())
-                            }),
-                        ))
-                        .child(self.render_panel(cx)),
+                        .children(Panel::ALL.into_iter().map(|p| {
+                            let active = p == self.panel;
+                            div()
+                                .id(p.label())
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(if active { 0xbad2c8 } else { 0xe5eae7 }))
+                                .bg(rgb(if active { SELECTED } else { SURFACE }))
+                                .text_size(px(12.))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(rgb(if active { ACCENT } else { MUTED }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0xf0f4f2)))
+                                .focusable()
+                                .focus_visible(|s| s.border_color(rgb(0x8a5a14)))
+                                .on_key_down(cx.listener(move |v, event, _, cx| {
+                                    if activates(event) {
+                                        v.set_panel(p, cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.set_panel(p, cx);
+                                }))
+                                .child(p.label())
+                        })),
                 ),
         )
+        .child(self.render_panel(cx))
     }
     fn chapters(&self, cx: &mut Context<Self>) -> gpui::Div {
         let total = self.active().map_or(0, |b| b.chapters.len());
         let count = self.visible().len();
         div()
-            .w(px(246.))
+            .w(px(232.))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .min_h_0()
             .bg(rgb(0xffffff))
             .border_r_1()
-            .border_color(rgb(0xdadfdc))
+            .border_color(rgb(BORDER))
             .child(
                 div()
-                    .p_3()
-                    .text_size(px(13.))
-                    .child(format!("章节 · {total}")),
+                    .h(px(60.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("章节目录"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(28.))
+                            .h(px(22.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(rgb(CANVAS))
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(total.to_string()),
+                    ),
             )
             .child(
                 uniform_list(
@@ -681,20 +891,22 @@ impl AppView {
                                 let locked = view.edit_mode || view.busy;
                                 let mut row = div()
                                     .id(("chapter", i))
-                                    .h(px(31.))
+                                    .h(px(30.))
                                     .w_full()
-                                    .pl(px(9. + 12. * f32::from(c.level)))
+                                    .px_2()
+                                    .pl(px(7. + 12. * f32::from(c.level)))
                                     .pr_2()
                                     .flex()
                                     .items_center()
+                                    .rounded_md()
                                     .bg(rgb(if i == view.selected {
-                                        0xdcece5
+                                        SELECTED
                                     } else if view.selected_set.contains(&i) {
-                                        0xeef5f1
+                                        0xf0f5f2
                                     } else {
-                                        0xffffff
+                                        SURFACE
                                     }))
-                                    .text_color(rgb(if changed { 0x975412 } else { 0x274338 }))
+                                    .text_color(rgb(if changed { 0x8d5416 } else { TEXT }))
                                     .text_size(px(13.));
                                 // 卷行带折叠标记；点击标记折叠/展开下属章/节（阻止冒泡到选中）。
                                 if c.level == 0 && !locked {
@@ -727,7 +939,7 @@ impl AppView {
                                             .flex_shrink_0()
                                             .pl_2()
                                             .text_size(px(11.))
-                                            .text_color(rgb(0x7b8f88))
+                                            .text_color(rgb(0x6a7871))
                                             .child(format!("{chars}")),
                                     );
                                 rows.push(if locked {
@@ -803,14 +1015,22 @@ impl Render for AppView {
             })
             .detach();
         }
-        let width = (window.bounds().size.width - px(620.)).max(px(140.));
+        let width = (window.bounds().size.width - px(636.)).max(px(140.));
         let idle = self.idle();
         let chapter = self.active().and_then(|b| b.chapters.get(self.selected));
-        let mut center = div().id("content").flex_1().min_w_0().px_6().py_3().bg(rgb(
+        let current_file = self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| loaded.source.as_ref())
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .or_else(|| (!self.project_label.is_empty()).then(|| self.project_label.clone()))
+            .unwrap_or_else(|| "未打开小说".into());
+        let mut center = div().id("content").flex_1().min_w_0().px_8().py_5().bg(rgb(
             if self.preview.is_some() && !self.show_original {
-                0xfffaf0
+                0xfffcf5
             } else {
-                0xf8faf9
+                SURFACE
             },
         ));
         if self.edit_mode {
@@ -825,35 +1045,57 @@ impl Render for AppView {
                         .flex()
                         .flex_col()
                         .w_full()
-                        .gap_1()
+                        .gap_2()
                         .child(
                             div()
-                                .text_size(px(18.))
-                                .py_3()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .pb_3()
+                                .mb_2()
+                                .border_b_1()
+                                .border_color(rgb(0xe8ece9))
                                 .flex_shrink_0()
                                 .child(c.title.clone()),
                         )
                         .children(c.body.lines().map(|line| {
                             div()
                                 .flex_shrink_0()
-                                .min_h(px(26.))
-                                .line_height(px(26.))
+                                .min_h(px(28.))
+                                .line_height(px(28.))
                                 .text_size(px(15.))
+                                .text_color(rgb(0x29332f))
                                 .child(line.to_owned())
                         })),
                 );
         } else {
-            center =
-                center.child("点击「打开小说」选择 TXT 或项目文件。可在「校对」页指定 TXT 编码。");
+            center = center.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .child(brand_mark(64.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("打开小说，开始整理"),
+                    )
+                    .child(secondary_action(cx, "选择小说", idle, Self::open_dialog)),
+            );
         }
         div()
             .id("root")
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xf4f6f5))
-            .text_color(rgb(0x22302c))
+            .bg(rgb(CANVAS))
+            .text_color(rgb(TEXT))
             .font_family(UI_FONT)
+            .capture_key_down(cx.listener(Self::key_down))
             .on_drop(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first() {
                     v.drop_open(path.clone(), cx);
@@ -861,41 +1103,46 @@ impl Render for AppView {
             }))
             .child(
                 div()
+                    .h(px(64.))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
                     .px_4()
-                    .py_2()
-                    .bg(rgb(0x18342f))
+                    .bg(rgb(SURFACE))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(brand_mark(32.))
                     .child(
                         div()
-                            .text_size(px(16.))
-                            .text_color(rgb(0xffffff))
-                            .child("Novel-Genius"),
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Novel Genius"),
                     )
-                    .child(action(cx, "打开小说", idle, Self::open_dialog))
+                    .child(div().w(px(1.)).h(px(22.)).bg(rgb(BORDER)).mx_1())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(current_file),
+                    )
+                    .child(secondary_action(cx, "打开小说", idle, Self::open_dialog))
                     .child(action(
                         cx,
                         "自动整理",
                         idle && self.loaded.is_some(),
                         Self::auto_organize,
                     ))
-                    .child(action(
+                    .child(secondary_action(
                         cx,
-                        "自动整理并导出",
+                        "整理并导出",
                         idle && self.loaded.is_some(),
                         Self::auto_export,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(0xe0f0eb))
-                            .child(self.status.clone()),
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -906,6 +1153,36 @@ impl Render for AppView {
                     .child(self.chapters(cx))
                     .child(center)
                     .child(self.tools(cx)),
+            )
+            .child(
+                div()
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .flex_shrink_0()
+                    .bg(rgb(SURFACE))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(if self.busy { 0xb07824 } else { ACCENT })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(self.status.clone()),
+                    ),
             )
     }
 }
@@ -927,8 +1204,9 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(1040.), px(720.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Novel-Genius".into()),
+                    title: Some("Novel Genius".into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),

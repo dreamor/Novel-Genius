@@ -11,6 +11,9 @@
 
 !include "MUI2.nsh"
 
+!define MUI_ICON "${ROOT}\crates\app\resources\novel-genius.ico"
+!define MUI_UNICON "${ROOT}\crates\app\resources\novel-genius.ico"
+
 Name "Novel-Genius"
 OutFile "${ROOT}\target\NovelGenius-Setup.exe"
 InstallDir "$PROGRAMFILES64\Novel-Genius"

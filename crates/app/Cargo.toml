@@ -1,5 +1,6 @@
 [package]
 name = "novel-genius-app"
+build = "build.rs"
 description = "Novel-Genius 桌面应用（GPUI）：打开小说、章节导航、元数据确认与 EPUB/MOBI 成书。"
 version.workspace = true
 edition.workspace = true
@@ -18,6 +19,9 @@ gpui_platform.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 rfd = "0.15"
+
+[build-dependencies]
+embed-resource = "3.0.12"
 
 # macOS 后端需 font-kit 才会启用 CoreText 文字渲染（与 gpui-probe 一致）。
 [target.'cfg(target_os = "macos")'.dependencies]
