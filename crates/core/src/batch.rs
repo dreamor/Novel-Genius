@@ -161,42 +161,50 @@ pub fn run_controlled_with_hooks(
     let total = job.inputs.len();
     let mut reports = Vec::with_capacity(total);
     // 逐书进度：优先沿用上次会话状态（续跑），否则从 Pending 开始。
-    let mut books: Vec<BookProgress> = job
-        .inputs
-        .iter()
-        .map(|input| {
-            let file = input.display().to_string();
-            let mut bp = hooks
-                .resume
-                .iter()
-                .find(|b| b.file == file)
-                .cloned()
-                .unwrap_or(BookProgress {
-                    file: file.clone(),
-                    ..BookProgress::default()
-                });
-            // NG-020：输入文件在上次处理后已修改 → 作废该书旧进度整体重处理，
-            // 绝不沿用旧的已完成阶段（避免旧 TXT 与新 EPUB 混用）。
-            if bp.stage != BookStage::Pending && (bp.input_size > 0 || bp.input_mtime > 0) {
-                if let Some((size, mtime)) = input_fingerprint(input) {
-                    if size != bp.input_size || mtime != bp.input_mtime {
-                        bp = BookProgress {
-                            file,
-                            message: "原始小说在上次处理后已修改，将重新处理".into(),
-                            ..BookProgress::default()
-                        };
+    // RefCell 便于发布阶段回调在 attempt_one 执行中即时落盘（NG-057）。
+    let books = std::cell::RefCell::new(
+        job.inputs
+            .iter()
+            .map(|input| {
+                let file = input.display().to_string();
+                let mut bp = hooks
+                    .resume
+                    .iter()
+                    .find(|b| b.file == file)
+                    .cloned()
+                    .unwrap_or(BookProgress {
+                        file: file.clone(),
+                        ..BookProgress::default()
+                    });
+                // NG-020/044：输入文件在上次处理后已修改 → 作废该书旧进度整体重处理，
+                // 绝不沿用旧的已完成阶段（避免旧 TXT 与新 EPUB 混用）。内容校验值
+                // 确保同大小同时间的修改也能识别；旧会话无校验值时退回大小+时间。
+                if bp.stage != BookStage::Pending
+                    && (bp.input_size > 0 || bp.input_mtime > 0 || bp.input_hash != 0)
+                {
+                    if let Some((size, mtime, hash)) = input_fingerprint(input) {
+                        let changed = size != bp.input_size
+                            || mtime != bp.input_mtime
+                            || (bp.input_hash != 0 && hash != bp.input_hash);
+                        if changed {
+                            bp = BookProgress {
+                                file,
+                                message: "原始小说在上次处理后已修改，将重新处理".into(),
+                                ..BookProgress::default()
+                            };
+                        }
                     }
                 }
-            }
-            bp
-        })
-        .collect();
+                bp
+            })
+            .collect::<Vec<BookProgress>>(),
+    );
     let persist = |books: &[BookProgress]| {
         if let Some(p) = &hooks.persist {
             p(books);
         }
     };
-    persist(&books);
+    persist(&books.borrow());
     // 统一服务层装配（报告 §7.2）：批处理与桌面/CLI 单本共用同一处理入口。
     let request = crate::service::ProcessingRequest::new(
         plan.clone(),
@@ -216,7 +224,8 @@ pub fn run_controlled_with_hooks(
     });
     for (i, input) in job.inputs.iter().enumerate() {
         if control.cancel.load(AtomicOrdering::Relaxed) {
-            for (remaining, book) in job.inputs[i..].iter().zip(&mut books[i..]) {
+            let mut b = books.borrow_mut();
+            for (remaining, book) in job.inputs[i..].iter().zip(&mut b[i..]) {
                 // NG-034：已完成的书保持 Done，不得因再取消被误标为取消。
                 if book.stage == BookStage::Done {
                     reports.push(BatchReport {
@@ -236,30 +245,42 @@ pub fn run_controlled_with_hooks(
                     chapters: 0,
                 });
             }
-            persist(&books);
+            drop(b);
+            persist(&books.borrow());
             break;
         }
         let file = input.display().to_string();
-        // 上次已完成的书：NG-035 校验产物仍存在才沿用，缺失则重新处理。
-        if books[i].stage == BookStage::Done {
-            let artifacts_ok = books[i]
+        // 上次已完成的书：NG-035/045 按执行配置校验全部预期产物仍存在才沿用，
+        // 缺失（TXT/EPUB/各 Kindle 格式/报告）则重新处理。
+        if books.borrow()[i].stage == BookStage::Done {
+            let artifacts_ok = books.borrow()[i]
                 .dir
                 .as_ref()
                 .map(|d| {
-                    d.join("book.txt").is_file()
-                        && (!job.export_epub || d.join("book.epub").is_file())
+                    // 仅校对（无导出）不产文件，视为有效。
+                    if !job.export_epub && job.formats.is_empty() {
+                        return true;
+                    }
+                    let mut ok = d.join("book.txt").is_file()
+                        && d.join("book.epub").is_file()
+                        && d.join("report.json").is_file();
+                    for &format in &job.formats {
+                        ok &= d.join(publication::filename(format)).is_file();
+                    }
+                    ok
                 })
                 .unwrap_or(false);
             if artifacts_ok {
+                let b = books.borrow();
                 reports.push(BatchReport {
                     file,
                     ok: true,
-                    message: books[i].message.clone(),
-                    chapters: books[i].chapters,
+                    message: b[i].message.clone(),
+                    chapters: b[i].chapters,
                 });
                 continue;
             }
-            books[i] = BookProgress {
+            books.borrow_mut()[i] = BookProgress {
                 file: file.clone(),
                 message: "已完成产物缺失，将重新处理".into(),
                 ..BookProgress::default()
@@ -267,29 +288,45 @@ pub fn run_controlled_with_hooks(
         }
         progress(i, total, &file);
         if let Some(message) = &converter_missing {
-            books[i].stage = BookStage::Failed;
-            books[i].message = message.clone();
+            {
+                let mut b = books.borrow_mut();
+                b[i].stage = BookStage::Failed;
+                b[i].message = message.clone();
+            }
             reports.push(BatchReport {
                 file,
                 ok: false,
                 message: message.clone(),
                 chapters: 0,
             });
-            persist(&books);
+            persist(&books.borrow());
             continue;
         }
         let mut state = BookState {
             outcome: None,
-            dir: books[i].dir.clone(),
-            publish: crate::workflow::PublishProgress::restore(books[i].publish.clone()),
+            dir: books.borrow()[i].dir.clone(),
+            publish: crate::workflow::PublishProgress::restore(books.borrow()[i].publish.clone()),
         };
-        // NG-020：记录本次处理的输入指纹，供续跑校验输入版本。
-        if let Some((size, mtime)) = input_fingerprint(input) {
-            books[i].input_size = size;
-            books[i].input_mtime = mtime;
+        // NG-020/044：记录本次处理的输入指纹（含内容校验值），供续跑校验输入版本。
+        if let Some((size, mtime, hash)) = input_fingerprint(input) {
+            let mut b = books.borrow_mut();
+            b[i].input_size = size;
+            b[i].input_mtime = mtime;
+            b[i].input_hash = hash;
         }
-        books[i].stage = BookStage::Running;
-        persist(&books);
+        books.borrow_mut()[i].stage = BookStage::Running;
+        persist(&books.borrow());
+        // NG-057：发布阶段回调即时落盘当前书的目录与阶段进度。
+        let stage_cb = |snap: &crate::workflow::PublishSnapshot, dir: Option<&Path>| {
+            {
+                let mut b = books.borrow_mut();
+                b[i].publish = snap.clone();
+                if let Some(d) = dir {
+                    b[i].dir = Some(d.to_path_buf());
+                }
+            }
+            persist(&books.borrow());
+        };
         let mut result = attempt_one(
             input,
             job,
@@ -298,11 +335,15 @@ pub fn run_controlled_with_hooks(
             options,
             &mut state,
             &control.cancel,
+            &stage_cb,
         );
         // NG-034：每次尝试后立即落盘目录与发布阶段，制作中异常退出也可续跑。
-        books[i].dir = state.dir.clone();
-        books[i].publish = state.publish.snapshot();
-        persist(&books);
+        {
+            let mut b = books.borrow_mut();
+            b[i].dir = state.dir.clone();
+            b[i].publish = state.publish.snapshot();
+        }
+        persist(&books.borrow());
         let mut attempt = 0;
         while result.is_err()
             && attempt < control.retries
@@ -318,16 +359,23 @@ pub fn run_controlled_with_hooks(
                 options,
                 &mut state,
                 &control.cancel,
+                &stage_cb,
             );
-            books[i].dir = state.dir.clone();
-            books[i].publish = state.publish.snapshot();
-            persist(&books);
+            {
+                let mut b = books.borrow_mut();
+                b[i].dir = state.dir.clone();
+                b[i].publish = state.publish.snapshot();
+            }
+            persist(&books.borrow());
         }
         match result {
             Ok((chapters, message)) => {
-                books[i].stage = BookStage::Done;
-                books[i].chapters = chapters;
-                books[i].message = message.clone();
+                {
+                    let mut b = books.borrow_mut();
+                    b[i].stage = BookStage::Done;
+                    b[i].chapters = chapters;
+                    b[i].message = message.clone();
+                }
                 reports.push(BatchReport {
                     file,
                     ok: true,
@@ -341,12 +389,15 @@ pub fn run_controlled_with_hooks(
                 } else {
                     e.to_string()
                 };
-                books[i].stage = if control.cancel.load(AtomicOrdering::Relaxed) {
-                    BookStage::Cancelled
-                } else {
-                    BookStage::Failed
-                };
-                books[i].message = message.clone();
+                {
+                    let mut b = books.borrow_mut();
+                    b[i].stage = if control.cancel.load(AtomicOrdering::Relaxed) {
+                        BookStage::Cancelled
+                    } else {
+                        BookStage::Failed
+                    };
+                    b[i].message = message.clone();
+                }
                 reports.push(BatchReport {
                     file,
                     ok: false,
@@ -355,7 +406,7 @@ pub fn run_controlled_with_hooks(
                 })
             }
         }
-        persist(&books);
+        persist(&books.borrow());
     }
     reports
 }
@@ -392,6 +443,7 @@ fn attempt_one(
     options: &ExportOptions,
     state: &mut BookState,
     cancel: &AtomicBool,
+    on_stage: &(dyn Fn(&crate::workflow::PublishSnapshot, Option<&Path>)),
 ) -> Result<(usize, String)> {
     if state.outcome.is_none() {
         let flow = workflow.as_ref().map_err(|e| Error::Edit(e.to_string()))?;
@@ -423,6 +475,11 @@ fn attempt_one(
     // 插图相对路径以该输入文件所在目录解析。
     let mut options = options.clone();
     options.image_base = input.parent().map(Path::to_path_buf);
+    // NG-057：每完成一个发布阶段即回调落盘（含当前输出目录）。
+    let dir_owned = dir.to_path_buf();
+    let stage_cb = |snap: &crate::workflow::PublishSnapshot| {
+        on_stage(snap, Some(dir_owned.as_path()));
+    };
     outcome.publish_staged(
         dir,
         &job.formats,
@@ -430,6 +487,7 @@ fn attempt_one(
         &options,
         &mut state.publish,
         Some(cancel),
+        Some(&stage_cb),
     )?;
     Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
 }
@@ -693,14 +751,20 @@ pub struct BookProgress {
     pub stage: BookStage,
     pub chapters: usize,
     pub message: String,
-    /// NG-020：开始处理时记录的输入文件指纹（字节数 + 修改时间 epoch 秒）。
-    /// 续跑时据此校验输入是否仍是上次那一版，避免旧 TXT 与新 EPUB 混用。
+    /// NG-020/044：开始处理时记录的输入文件指纹（字节数 + 修改时间 + 内容校验值）。
+    /// 续跑时据此校验输入是否仍是上次那一版，避免旧 TXT 与新 EPUB 混用；
+    /// 内容校验值确保同大小同时间的修改也能识别。
     pub input_size: u64,
     pub input_mtime: u64,
+    #[serde(default)]
+    pub input_hash: u64,
 }
 
 /// 输入文件指纹（字节数, 修改时间 epoch 秒）；不可读返回 None。
-pub fn input_fingerprint(path: &Path) -> Option<(u64, u64)> {
+/// 输入文件指纹（字节数, 修改时间 epoch 秒, 内容 FNV-1a 校验值）。
+/// NG-044：内容校验值为最终版本依据——同大小、同修改时间但内容变化也能识别；
+/// 大小/时间作为辅助。不可读返回 None。
+pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
@@ -708,7 +772,13 @@ pub fn input_fingerprint(path: &Path) -> Option<(u64, u64)> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    Some((meta.len(), mtime))
+    let bytes = fs::read(path).ok()?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in &bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some((meta.len(), mtime, h))
 }
 
 /// 批处理会话快照（报告 §10 任务列表持久化与续跑）：输入/输出/递归/结果，
@@ -1210,6 +1280,144 @@ mod tests {
             }
         }
         assert!(found_new, "重新处理须产出新正文");
+    }
+
+    /// NG-044：同大小、同修改时间但内容变化，续跑仍须识别并重新处理。
+    #[test]
+    fn resume_detects_same_size_same_mtime_content_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = in_dir.join("a.txt");
+        fs::write(&a, "第1章\n旧版正文。\n").unwrap();
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |b: &[BookProgress]| {
+                *sink.lock().unwrap() = b.to_vec();
+            })),
+        };
+        run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        let books = saved.lock().unwrap().clone();
+        assert_eq!(books[0].stage, BookStage::Done);
+        let orig_mtime = fs::metadata(&a).unwrap().modified().unwrap();
+        // 等长不同内容，并把修改时间还原为原值（模拟时间戳未变）。
+        fs::write(&a, "第1章\n新版正文。\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let mut seen = Vec::new();
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |i, _, f| seen.push((i, f.to_owned())),
+        );
+        assert_eq!(seen, vec![(0, a.display().to_string())], "内容变化须重处理");
+        assert!(reports[0].ok);
+        // 重处理分配新目录，扫描输出找到含新正文的产物。
+        let mut found = false;
+        for entry in fs::read_dir(&out_dir).unwrap() {
+            let txt = entry.unwrap().path().join("book.txt");
+            if let Ok(s) = fs::read_to_string(&txt) {
+                if s.contains("新版正文") {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "重处理须产出新正文");
+    }
+
+    /// NG-045：仅删除部分产物（EPUB），续跑须重新处理而非报告成功。
+    #[test]
+    fn resume_reprocesses_when_only_epub_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = write_input(&in_dir, "a.txt");
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |b: &[BookProgress]| {
+                *sink.lock().unwrap() = b.to_vec();
+            })),
+        };
+        run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        let books = saved.lock().unwrap().clone();
+        let dir = books[0].dir.clone().unwrap();
+        fs::remove_file(dir.join("book.epub")).unwrap(); // 只删 EPUB
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let mut seen = Vec::new();
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |i, _, f| seen.push((i, f.to_owned())),
+        );
+        assert_eq!(seen, vec![(0, a.display().to_string())], "EPUB 缺失须重处理");
+        assert!(reports[0].ok);
+        // 重处理分配新目录并重新生成 EPUB。
+        let regenerated = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .any(|d| d.join("book.epub").is_file());
+        assert!(regenerated, "须重新生成 EPUB");
     }
 
     /// NG-035：已完成的产物被手工删除，续跑须重新处理而非直接跳过。

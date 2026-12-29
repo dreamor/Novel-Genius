@@ -504,6 +504,7 @@ impl Outcome {
             options,
             &mut PublishProgress::default(),
             None,
+            None,
         )
     }
 
@@ -519,6 +520,7 @@ impl Outcome {
         options: &ExportOptions,
         progress: &mut PublishProgress,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_stage: Option<&(dyn Fn(&PublishSnapshot))>,
     ) -> Result<()> {
         // 续跑时输出目录可能已被用户删除：整体重置进度，重新发布。
         if progress.dir_created && !dir.is_dir() {
@@ -570,6 +572,9 @@ impl Outcome {
                     eprintln!("注意：{warning}");
                 }
                 progress.txt_checked = true;
+                if let Some(cb) = on_stage {
+                    cb(&progress.snapshot());
+                }
             }
 
             // 只有 EPUB 回读通过才交给 Calibre；每种格式生成后立即独立复查。
@@ -581,6 +586,9 @@ impl Outcome {
                     .verified
                     .insert("book.epub", "元数据、目录、章节与段落回读");
                 progress.epub_done = true;
+                if let Some(cb) = on_stage {
+                    cb(&progress.snapshot());
+                }
             }
             let epub = dir.join("book.epub");
             let exe = kindle::calibre::executable(converter);
@@ -594,6 +602,9 @@ impl Outcome {
                     Ok(()) => {
                         progress.verified.insert(name, "仅检查容器结构与版本");
                         progress.formats_done.push(format);
+                        if let Some(cb) = on_stage {
+                            cb(&progress.snapshot());
+                        }
                     }
                     Err(e) => failures.push(format!("{name}：{e}")),
                 }
@@ -735,7 +746,7 @@ mod tests {
             ..PublishProgress::default()
         };
         let err = outcome
-            .publish_staged(&dir, &[], None, &opts, &mut progress, None)
+            .publish_staged(&dir, &[], None, &opts, &mut progress, None, None)
             .unwrap_err();
         assert!(!err.to_string().is_empty());
         let report: serde_json::Value =
@@ -757,7 +768,7 @@ mod tests {
         let options = ExportOptions::default();
         let mut progress = PublishProgress::default();
         outcome
-            .publish_staged(&dir, &[], None, &options, &mut progress, None)
+            .publish_staged(&dir, &[], None, &options, &mut progress, None, None)
             .unwrap();
         assert!(progress.epub_done);
         let epub_bytes = fs::read(dir.join("book.epub")).unwrap();
@@ -774,6 +785,7 @@ mod tests {
                 Some(&missing),
                 &options,
                 &mut progress,
+                None,
                 None,
             )
             .unwrap_err();
@@ -792,7 +804,7 @@ mod tests {
         assert_eq!(report["ok"], false);
         // 失败阶段补齐后（此处去掉 Kindle 格式）同一进度可直接完成。
         outcome
-            .publish_staged(&dir, &[], None, &options, &mut progress, None)
+            .publish_staged(&dir, &[], None, &options, &mut progress, None, None)
             .unwrap();
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
