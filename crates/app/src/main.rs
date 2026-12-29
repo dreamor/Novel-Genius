@@ -76,6 +76,15 @@ impl Format {
             Self::All => &[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8],
         }
     }
+    /// 核心格式列表 → 界面枚举（[`Self::kinds`] 的逆；未知组合归入「全部」）。
+    fn from_kinds(kinds: &[KindleFormat]) -> Self {
+        match kinds {
+            [] => Self::Epub,
+            [KindleFormat::Dual] => Self::Mobi,
+            [KindleFormat::Kf8] => Self::Azw3,
+            _ => Self::All,
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {

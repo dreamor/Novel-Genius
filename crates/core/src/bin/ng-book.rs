@@ -11,7 +11,7 @@ use novel_genius_core::{
     kindle::{self, KindleFormat},
     legacy_import,
     model::{LengthSplitMode, OwnedBook},
-    project::Project,
+    project::{kindle_format_label, Project},
     publication, review,
     rulelib::RuleLibrary,
     service,
@@ -534,13 +534,8 @@ fn export_options(
             mime: mime.into(),
         }
     } else if !has("--cover") {
-        match extras.and_then(|e| e.cover.as_ref()) {
-            Some(c) => Cover::Image {
-                bytes: c.bytes.clone(),
-                mime: c.mime.clone(),
-            },
-            None => Cover::Text,
-        }
+        // 存档封面统一走核心解析（GUI/CLI 同一语义）。
+        extras.map(|e| e.cover()).unwrap_or_default()
     } else {
         Cover::Text
     };
@@ -550,15 +545,8 @@ fn export_options(
             "classic" => StyleOptions::classic(),
             _ => StyleOptions::simple(),
         }
-    } else if let Some(theme) = extras.and_then(|e| e.theme.as_deref()) {
-        match theme {
-            "webnovel" => StyleOptions::webnovel(),
-            "classic" => StyleOptions::classic(),
-            "custom" => extras
-                .and_then(|e| e.custom_style.clone())
-                .unwrap_or_default(),
-            _ => StyleOptions::simple(),
-        }
+    } else if let Some(e) = extras {
+        e.style_options()
     } else {
         StyleOptions::default()
     };
@@ -568,10 +556,8 @@ fn export_options(
         } else {
             EpubVersion::V2
         }
-    } else if extras.and_then(|e| e.epub_version) == Some(3) {
-        EpubVersion::V3
     } else {
-        EpubVersion::V2
+        extras.map(|e| e.version()).unwrap_or_default()
     };
     Ok(ExportOptions {
         version,
@@ -709,13 +695,11 @@ fn run(mut opts: Options) -> Result<()> {
         // NG-008：另存项目保留原存档的规则/方案/工作现场；导出配置未显式指定时继承。
         let saved = project.clone();
         if !opts.explicit.contains("--format") {
-            opts.formats = match project.extras.kindle_format.as_deref() {
-                Some("epub") => &[],
-                Some("mobi7") => &[KindleFormat::Mobi7],
-                Some("azw3") => &[KindleFormat::Kf8],
-                Some("all") => &[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8],
-                _ => &[KindleFormat::Dual],
-            };
+            // 存档格式标签统一走核心解析；未记录时 CLI 默认 MOBI 双格式。
+            opts.formats = project
+                .extras
+                .kindle_formats()
+                .unwrap_or(&[KindleFormat::Dual]);
         }
         let mut book = project.book;
         if let Some(t) = &opts.title {
@@ -933,15 +917,7 @@ fn run(mut opts: Options) -> Result<()> {
             project.extras.embed_font = Some(options.embed_font.is_some());
         }
         if has("--format") || saved_project.is_none() {
-            project.extras.kindle_format = Some(
-                match opts.formats {
-                    [] => "epub",
-                    [KindleFormat::Dual] => "mobi",
-                    [KindleFormat::Kf8] => "azw3",
-                    _ => "all",
-                }
-                .to_owned(),
-            );
+            project.extras.kindle_format = Some(kindle_format_label(opts.formats).to_owned());
         }
         // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
         let at = std::time::SystemTime::now()

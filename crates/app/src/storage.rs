@@ -294,12 +294,8 @@ impl AppView {
                     (None, Some(path)) => format!("字体缺失：{path}"),
                     _ => "未选择字体".into(),
                 };
-                v.export.theme = match p.extras.theme.as_deref() {
-                    Some("webnovel") => Theme::Webnovel,
-                    Some("classic") => Theme::Classic,
-                    Some("custom") => Theme::Custom,
-                    _ => Theme::Simple,
-                };
+                // 主题/版本/格式标签统一走核心解析（GUI/CLI/batch 同一语义）。
+                v.export.theme = p.extras.theme();
                 // 恢复自定义样式参数（报告 §8）。
                 if let Some(cs) = &p.extras.custom_style {
                     v.export.custom_size.update(cx, |f, cx| {
@@ -321,17 +317,9 @@ impl AppView {
                         f.set_value(cs.font_family.clone().unwrap_or_default(), cx)
                     });
                 }
-                v.export.epub_version = if p.extras.epub_version == Some(3) {
-                    EpubVersion::V3
-                } else {
-                    EpubVersion::V2
-                };
-                v.export.format = match p.extras.kindle_format.as_deref() {
-                    Some("mobi") => Format::Mobi,
-                    Some("azw3") => Format::Azw3,
-                    Some("all") => Format::All,
-                    _ => Format::Epub,
-                };
+                v.export.epub_version = p.extras.version();
+                // 未记录格式时桌面默认仅 EPUB（CLI 默认双格式，各自保留入口语义）。
+                v.export.format = Format::from_kinds(p.extras.kindle_formats().unwrap_or(&[]));
                 v.processing.review_pairs = p.extras.review_pairs.clone();
                 v.processing.pairs_enabled = false;
                 v.processing.pinyin_pairs = p.extras.pinyin_pairs.clone();
@@ -499,30 +487,15 @@ impl AppView {
             .as_ref()
             .map(|p| p.display().to_string());
         p.extras.audit_whitelist = self.audit.whitelist.clone();
-        p.extras.theme = Some(
-            match self.export.theme {
-                Theme::Webnovel => "webnovel",
-                Theme::Classic => "classic",
-                Theme::Custom => "custom",
-                _ => "simple",
-            }
-            .to_owned(),
-        );
+        p.extras.theme = Some(project::theme_label(self.export.theme).to_owned());
         p.extras.epub_version = Some(match self.export.epub_version {
             EpubVersion::V3 => 3,
             _ => 2,
         });
         p.extras.custom_style =
             (self.export.theme == Theme::Custom).then(|| self.custom_style_from_fields(cx));
-        p.extras.kindle_format = Some(
-            match self.export.format {
-                Format::Mobi => "mobi",
-                Format::Azw3 => "azw3",
-                Format::All => "all",
-                _ => "epub",
-            }
-            .to_owned(),
-        );
+        p.extras.kindle_format =
+            Some(project::kindle_format_label(self.export.format.kinds()).to_owned());
         p.extras.history = self.project.history.clone();
         // 审阅词清单、字体内嵌开关与最近整理戳随项目持久化（P1-04 / NG-009）。
         p.extras.review_terms = self.processing.review_terms.clone();

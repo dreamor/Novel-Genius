@@ -91,6 +91,87 @@ impl ProjectExtras {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }
+
+    /// 主题标签 → 枚举（缺失/未知回退 Simple）。GUI 与 CLI 共用，避免各自解析。
+    pub fn theme(&self) -> crate::epub_style::Theme {
+        match self.theme.as_deref() {
+            Some("webnovel") => crate::epub_style::Theme::Webnovel,
+            Some("classic") => crate::epub_style::Theme::Classic,
+            Some("custom") => crate::epub_style::Theme::Custom,
+            _ => crate::epub_style::Theme::Simple,
+        }
+    }
+
+    /// 电子书样式：预设主题用预设；custom 用 custom_style（缺失回退默认参数）。
+    pub fn style_options(&self) -> crate::epub_style::StyleOptions {
+        use crate::epub_style::{StyleOptions, Theme};
+        let mut style = match self.theme() {
+            Theme::Webnovel => StyleOptions::webnovel(),
+            Theme::Classic => StyleOptions::classic(),
+            Theme::Custom => self.custom_style.clone().unwrap_or_default(),
+            Theme::Simple => StyleOptions::simple(),
+        };
+        style.theme = self.theme();
+        style
+    }
+
+    /// EPUB 版本（缺失/非 3 一律 V2）。
+    pub fn version(&self) -> crate::epub::EpubVersion {
+        if self.epub_version == Some(3) {
+            crate::epub::EpubVersion::V3
+        } else {
+            crate::epub::EpubVersion::V2
+        }
+    }
+
+    /// 封面（缺失回退文字封面）。
+    pub fn cover(&self) -> crate::epub::Cover {
+        match &self.cover {
+            Some(c) => crate::epub::Cover::Image {
+                bytes: c.bytes.clone(),
+                mime: c.mime.clone(),
+            },
+            None => crate::epub::Cover::Text,
+        }
+    }
+
+    /// 输出格式列表。None=存档未记录（或标签未知），由入口自选默认
+    /// （桌面默认仅 EPUB，CLI 默认 MOBI 双格式）；其余按标签精确解析。
+    pub fn kindle_formats(&self) -> Option<&'static [crate::kindle::KindleFormat]> {
+        use crate::kindle::KindleFormat;
+        match self.kindle_format.as_deref() {
+            Some("epub") => Some(&[]),
+            Some("mobi") => Some(&[KindleFormat::Dual]),
+            Some("mobi7") => Some(&[KindleFormat::Mobi7]),
+            Some("azw3") => Some(&[KindleFormat::Kf8]),
+            Some("all") => Some(&[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8]),
+            _ => None,
+        }
+    }
+}
+
+/// 主题 → 存档标签（写入侧统一入口）。
+pub fn theme_label(theme: crate::epub_style::Theme) -> &'static str {
+    use crate::epub_style::Theme;
+    match theme {
+        Theme::Webnovel => "webnovel",
+        Theme::Classic => "classic",
+        Theme::Custom => "custom",
+        Theme::Simple => "simple",
+    }
+}
+
+/// 格式列表 → 存档标签（写入侧统一入口）。与 [`ProjectExtras::kindle_formats`]
+/// 互为往返：`mobi7` 单独成标签，不再被误存为 `all`。
+pub fn kindle_format_label(formats: &[crate::kindle::KindleFormat]) -> &'static str {
+    use crate::kindle::KindleFormat;
+    match formats {
+        [] => "epub",
+        [KindleFormat::Dual] => "mobi",
+        [KindleFormat::Mobi7] => "mobi7",
+        [KindleFormat::Kf8] => "azw3",
+        _ => "all",
+    }
 }
 
 /// 存档内的图片封面：MIME + 原始字节。
@@ -899,6 +980,55 @@ mod tests {
         // 未记录源路径时直接使用项目目录。
         p.source_path = None;
         assert_eq!(p.resource_base(&proj_file), projects);
+    }
+
+    #[test]
+    fn extras_export_mapping_round_trips_labels_for_gui_and_cli() {
+        use crate::epub_style::Theme;
+        use crate::kindle::KindleFormat;
+        let mut e = ProjectExtras::default();
+        // 缺省：Simple / V2 / 文字封面 / 格式未记录。
+        assert_eq!(e.theme(), Theme::Simple);
+        assert_eq!(e.version(), crate::epub::EpubVersion::V2);
+        assert_eq!(e.cover(), crate::epub::Cover::Text);
+        assert_eq!(e.kindle_formats(), None);
+        // 主题标签往返。
+        for theme in [Theme::Simple, Theme::Webnovel, Theme::Classic, Theme::Custom] {
+            e.theme = Some(theme_label(theme).to_owned());
+            assert_eq!(e.theme(), theme);
+            assert_eq!(e.style_options().theme, theme);
+        }
+        // custom 样式参数随存档恢复；缺失回退默认但主题仍为 Custom。
+        e.custom_style = None;
+        assert_eq!(e.style_options().theme, Theme::Custom);
+        let cs = crate::epub_style::StyleOptions {
+            font_size_percent: 150,
+            ..Default::default()
+        };
+        e.custom_style = Some(cs.clone());
+        assert_eq!(e.style_options().font_size_percent, 150);
+        // 版本。
+        e.epub_version = Some(3);
+        assert_eq!(e.version(), crate::epub::EpubVersion::V3);
+        e.epub_version = Some(2);
+        assert_eq!(e.version(), crate::epub::EpubVersion::V2);
+        // 格式标签往返：mobi7 不再被误存为 all（历史 bug）。
+        for kinds in [
+            &[][..],
+            &[KindleFormat::Dual][..],
+            &[KindleFormat::Mobi7][..],
+            &[KindleFormat::Kf8][..],
+            &[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8][..],
+        ] {
+            let label = kindle_format_label(kinds);
+            e.kindle_format = Some(label.to_owned());
+            assert_eq!(e.kindle_formats(), Some(kinds), "{label}");
+        }
+        // 未知标签回退 None，由入口自选默认。
+        e.kindle_format = Some("未知".into());
+        assert_eq!(e.kindle_formats(), None);
+        e.theme = Some("未知".into());
+        assert_eq!(e.theme(), Theme::Simple);
     }
 
     #[test]
