@@ -1385,6 +1385,7 @@ impl AppView {
         );
     }
     /// 整理结果提交（自动整理 / 整理并导出共用）：绑定修订、记录历史与最近整理戳。
+    #[allow(clippy::too_many_arguments)]
     fn commit_organized(
         &mut self,
         result: core::workflow::Outcome,

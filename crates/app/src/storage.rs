@@ -7,6 +7,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// 恢复快照：共享书稿 + 随行配置 + 可选编辑草稿覆盖（章下标, 正文）。
+type RecoverySnapshot = (
+    std::sync::Arc<OwnedBook>,
+    project::RecoveryParts,
+    Option<(usize, String)>,
+);
+
 /// 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」（NG-012 #12）。
 /// 显式 Some(false) 绝不因重载时恰好有字体字节而被翻回开启。
 fn embed_font_on_load(saved: Option<bool>, has_font_bytes: bool) -> bool {
@@ -579,14 +586,7 @@ impl AppView {
             None => book,
         }
     }
-    fn recovery_parts(
-        &self,
-        cx: &App,
-    ) -> Option<(
-        std::sync::Arc<OwnedBook>,
-        project::RecoveryParts,
-        Option<(usize, String)>,
-    )> {
+    fn recovery_parts(&self, cx: &App) -> Option<RecoverySnapshot> {
         let l = self.loaded.as_ref()?;
         // §8.3：取 O(1) 共享快照，编辑草稿作为独立覆盖数据返回，
         // 全书克隆推迟到后台保存任务，不在 UI 线程克隆整本书。
@@ -1509,7 +1509,7 @@ fn write_package(
     // NG-018：先在父目录内的临时目录完整制作，成功后整体改名发布到独立新子目录，
     // 绝不覆盖用户已有项目/素材；中途失败只清理临时目录，不在父目录留下半成品。
     let staging = tempfile::tempdir_in(parent)?;
-    let dest = staging.into_path(); // 取得路径所有权，禁止自动删除（随后改名发布）
+    let dest = staging.keep(); // 取得路径所有权，禁止自动删除（随后改名发布）
     let built = (|| -> core::Result<(Vec<String>, Vec<String>, String)> {
         let inv = core::epub::image_inventory(&p.book.as_book(), base);
         let mut copied = Vec::new();
@@ -1884,7 +1884,10 @@ mod tests {
             book,
             Default::default(),
             Default::default(),
-            EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
             Newline::Lf,
             None,
         );
@@ -1892,7 +1895,10 @@ mod tests {
         let pkg = dest.path().join("正文保护-可移植项目");
         let loaded = Project::load(&pkg.join("正文保护.ngproj")).unwrap();
         let body = &loaded.book.chapters[0].body;
-        assert!(body.contains("文件路径是 ../test.png。"), "普通正文被误改：{body}");
+        assert!(
+            body.contains("文件路径是 ../test.png。"),
+            "普通正文被误改：{body}"
+        );
         assert!(body.contains("![图](assets/0-test.png)"), "{body}");
         assert!(!body.contains("![图](../test.png)"), "{body}");
     }
@@ -1907,7 +1913,10 @@ mod tests {
                 book.clone(),
                 Default::default(),
                 Default::default(),
-                EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+                EncodingMeta {
+                    encoding: Encoding::Utf8,
+                    has_bom: false,
+                },
                 Newline::Lf,
                 None,
             )
@@ -1921,14 +1930,21 @@ mod tests {
         let summary = write_package(make(), dest.path(), None, None).unwrap();
         // 原项目与素材逐字保留。
         assert_eq!(fs::read(existing.join("书.ngproj")).unwrap(), b"SENTINEL");
-        assert_eq!(fs::read(existing.join("用户素材.txt")).unwrap(), b"USER DATA");
+        assert_eq!(
+            fs::read(existing.join("用户素材.txt")).unwrap(),
+            b"USER DATA"
+        );
         // 新打包落在编号递增的子目录。
         let pkg2 = dest.path().join("书-可移植项目-2");
         assert!(pkg2.join("书.ngproj").is_file(), "{summary}");
         assert!(summary.contains("书-可移植项目-2"), "{summary}");
         // 再次打包继续递增，不覆盖前两次。
         write_package(make(), dest.path(), None, None).unwrap();
-        assert!(dest.path().join("书-可移植项目-3").join("书.ngproj").is_file());
+        assert!(dest
+            .path()
+            .join("书-可移植项目-3")
+            .join("书.ngproj")
+            .is_file());
         assert_eq!(fs::read(existing.join("书.ngproj")).unwrap(), b"SENTINEL");
     }
 
