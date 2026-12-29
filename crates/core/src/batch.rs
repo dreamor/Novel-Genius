@@ -977,7 +977,9 @@ mod tests {
             collect_inputs_with_output(std::slice::from_ref(&root), true, &new_out).unwrap();
         assert_eq!(files, vec![original]);
         // 直接传入历史输出目录/其中文件同样排除。
-        assert!(collect_inputs(&[old_out.clone()], true).unwrap().is_empty());
+        assert!(collect_inputs(std::slice::from_ref(&old_out), true)
+            .unwrap()
+            .is_empty());
         assert!(
             collect_inputs(&[old_out.join("书名").join("book.txt")], false)
                 .unwrap()

@@ -70,6 +70,10 @@ pub struct ProjectExtras {
     pub history: Vec<ProcessingRecord>,
     /// 最近一次成功整理的有效配置指纹（P1-08：跨重启的重复执行防护）。
     pub last_organize: Option<OrganizeStamp>,
+    /// 用户手动重新定位的资源基准目录（报告 Phase 2：项目迁移后插图仍可解析）。
+    /// 存在且为目录时优先于源 TXT 目录/项目目录；None=自动定位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_base: Option<String>,
 }
 
 /// 一次成功整理的配置指纹与时间。指纹只覆盖**实际执行**的配置
@@ -120,6 +124,27 @@ pub struct Project {
     /// 附加工作现场（词对/拼音定义、封面、字体引用、导出配置）。
     #[serde(default, skip_serializing_if = "ProjectExtras::is_empty")]
     pub extras: ProjectExtras,
+}
+
+/// 词法规范化路径：去掉 `.`、就地消解 `..`（不触碰文件系统、不解符号链接），
+/// 使相对资源基准与项目目录拼接后得到稳定可比较的路径。
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// 编码 + BOM 状态对应的存档标签。
@@ -321,6 +346,17 @@ impl Project {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        // 手动重新定位优先（报告 Phase 2）：目录仍存在才生效，失效回退自动定位。
+        if let Some(dir) = self.extras.resource_base.as_deref().map(Path::new) {
+            let dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                lexical_clean(&project_dir.join(dir))
+            };
+            if dir.is_dir() {
+                return dir;
+            }
+        }
         if let Some(src) = self.source_path.as_deref().map(Path::new) {
             let src = if src.is_absolute() {
                 src.to_path_buf()
@@ -863,6 +899,37 @@ mod tests {
         // 未记录源路径时直接使用项目目录。
         p.source_path = None;
         assert_eq!(p.resource_base(&proj_file), projects);
+    }
+
+    #[test]
+    fn resource_base_manual_relocation_wins_and_falls_back_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let books = tmp.path().join("books");
+        let assets = tmp.path().join("assets");
+        let projects = tmp.path().join("projects");
+        for d in [&books, &assets, &projects] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let source = books.join("a.txt");
+        fs::write(&source, "第1章\n甲\n").unwrap();
+        let mut p = sample();
+        p.source_path = Some(source.display().to_string());
+        let proj_file = projects.join("a.ngproj");
+        // 手动重新定位优先于源 TXT 目录。
+        p.extras.resource_base = Some(assets.display().to_string());
+        assert_eq!(p.resource_base(&proj_file), assets);
+        // 相对路径按项目目录解析。
+        p.extras.resource_base = Some("../assets".into());
+        assert_eq!(p.resource_base(&proj_file), assets);
+        // 定位目录失效时回退自动定位（源目录仍在）。
+        p.extras.resource_base = Some("gone".into());
+        assert_eq!(p.resource_base(&proj_file), books);
+        // 旧存档无此字段：serde 默认 None，行为不变。
+        let json = serde_json::to_string(&p).unwrap();
+        let mut back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.extras.resource_base.as_deref(), Some("gone"));
+        back.extras.resource_base = None;
+        assert_eq!(back.resource_base(&proj_file), books);
     }
 
     #[test]

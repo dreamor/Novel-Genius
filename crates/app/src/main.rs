@@ -120,10 +120,16 @@ pub(crate) enum TaskState {
         progress: Option<(usize, usize)>,
         /// 是否批处理任务：批处理阶段/面板由统一任务状态派生（报告 §2.6）。
         batch: bool,
+        /// 任务开始时刻：状态栏显示已耗时（报告 §7.3）。
+        started: std::time::Instant,
+        /// 当前处理文件（批处理进度回调写入）。
+        file: String,
     },
     /// 取消中（仅批处理支持协作取消）。
     Cancelling,
     Completed,
+    /// 部分成功（批处理部分书失败，可续跑重试；报告 §7.3）。
+    PartialSuccess(String),
     Failed(String),
 }
 
@@ -131,6 +137,20 @@ impl TaskState {
     /// 并发门控：运行中/取消中视为忙。
     pub fn is_busy(&self) -> bool {
         matches!(self, Self::Running { .. } | Self::Cancelling)
+    }
+    /// 统一构造运行态：记录开始时刻，当前文件随后由进度回调填充。
+    pub(crate) fn running(
+        label: impl Into<String>,
+        progress: Option<(usize, usize)>,
+        batch: bool,
+    ) -> Self {
+        Self::Running {
+            label: label.into(),
+            progress,
+            batch,
+            started: std::time::Instant::now(),
+            file: String::new(),
+        }
     }
 }
 
@@ -332,6 +352,8 @@ pub(crate) struct ExportState {
     pub toc_collapsed: bool,
     /// 最近一次制作生成的 EPUB（供系统阅读器打开）。
     pub last_epub: Option<PathBuf>,
+    /// 手动重新定位的资源基准目录（随项目存档；None=自动定位）。
+    pub resource_base: Option<PathBuf>,
 }
 
 /// 项目与恢复生命周期状态（ProjectState/RecoveryState）。
@@ -348,6 +370,8 @@ pub(crate) struct ProjectState {
     pub cleanup_confirm: bool,
     /// 清理时保留最近 N 份。
     pub keep: usize,
+    /// 按书籍分组保留：每本书各保留最近 N 份（报告 Phase 2）。
+    pub keep_per_book: bool,
     pub save_sequence: u64,
     // 防抖中、写盘中或上次写入失败；只有最新快照真正落盘后才清除。
     pub recovery_pending: bool,
@@ -579,6 +603,7 @@ impl AppView {
                 sample_width: 0,
                 toc_collapsed: false,
                 last_epub: None,
+                resource_base: None,
             },
             audit: AuditState::new(),
             sandbox_out: String::new(),
@@ -619,6 +644,7 @@ impl AppView {
                 delete_confirm: None,
                 cleanup_confirm: false,
                 keep: 5,
+                keep_per_book: false,
                 save_sequence: 0,
                 recovery_pending: false,
                 edit_timer: None,
@@ -821,16 +847,29 @@ impl AppView {
             "空闲"
         }
     }
-    /// 任务详情（报告 §2.6）：运行标签/进度、取消中、失败原因，供状态栏展示。
+    /// 任务详情（报告 §2.6/§7.3）：标签/进度/当前文件/已耗时、取消中、
+    /// 部分成功与失败原因，供状态栏展示。
     fn task_detail(&self) -> Option<String> {
         match &self.task {
             TaskState::Running {
-                label, progress, ..
-            } => Some(match progress {
-                Some((done, total)) => format!("{label} · {done}/{total}"),
-                None => label.clone(),
-            }),
+                label,
+                progress,
+                started,
+                file,
+                ..
+            } => {
+                let mut s = match progress {
+                    Some((done, total)) => format!("{label} · {done}/{total}"),
+                    None => label.clone(),
+                };
+                if !file.is_empty() {
+                    s.push_str(&format!(" · {file}"));
+                }
+                s.push_str(&format!(" · 已耗时 {}s", started.elapsed().as_secs()));
+                Some(s)
+            }
             TaskState::Cancelling => Some("取消中…".into()),
+            TaskState::PartialSuccess(s) => Some(format!("部分成功：{s}")),
             TaskState::Failed(e) => Some(format!("失败：{e}")),
             _ => None,
         }
@@ -895,6 +934,12 @@ impl AppView {
             return false;
         }
         let body = text::normalize_to_lf(self.editor.read(cx).value());
+        let chapter_title = self
+            .active()
+            .and_then(|b| b.chapters.get(self.selected))
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        let chapter_no = self.selected + 1;
         let Some(l) = &mut self.loaded else {
             return false;
         };
@@ -906,6 +951,11 @@ impl AppView {
                 self.project.dirty = true;
                 if changed {
                     self.invalidate_search();
+                    // 手工编辑入处理历史（Phase 2：完整记录手工编辑）。
+                    self.record_processing(
+                        "手工编辑",
+                        &format!("第 {chapter_no} 章「{chapter_title}」正文修改"),
+                    );
                 }
                 self.save_recovery(cx);
                 true
@@ -1061,7 +1111,7 @@ impl AppView {
             self.select(i, cx);
             self.selected_set = set;
         } else if multi_select_mod(mods) {
-            // 在既有多���集合上切换成员；select 的单选重置不影响其余成员。
+            // 在既有多选集合上切换成员；select 的单选重置不影响其余成员。
             let mut set = std::mem::take(&mut self.selected_set);
             self.select(i, cx);
             if !set.remove(&i) {
@@ -1135,11 +1185,7 @@ impl AppView {
         if self.busy() {
             return;
         }
-        self.task = TaskState::Running {
-            label: label.to_owned(),
-            progress: None,
-            batch: false,
-        };
+        self.task = TaskState::running(label, None, false);
         self.report(label, cx);
         let task = cx.background_executor().spawn(async move { job() });
         cx.spawn(async move |this, cx| {
@@ -1152,6 +1198,8 @@ impl AppView {
                     }
                     Err(e) => {
                         this.task = TaskState::Failed(e.to_string());
+                        // 失败也入处理历史（报告 Phase 2：完整记录失败）。
+                        this.record_processing("任务失败", &e.to_string());
                         this.restore_audit_plan(cx);
                         this.report(e.to_string(), cx)
                     }

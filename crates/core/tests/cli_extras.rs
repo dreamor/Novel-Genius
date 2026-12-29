@@ -330,8 +330,10 @@ fn rich_project(src: &Path) -> (OwnedBook, RuleLibrary, Plan) {
         literals: vec!["旧词".into()],
         literals_enabled: true,
     };
-    let mut plan = Plan::default();
-    plan.indent = Some("　　".into());
+    let plan = Plan {
+        indent: Some("　　".into()),
+        ..Default::default()
+    };
     let mut proj = Project::from_book(
         book.clone(),
         rules.clone(),

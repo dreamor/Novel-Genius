@@ -152,11 +152,7 @@ impl AppView {
         if !self.idle() {
             return;
         }
-        self.task = TaskState::Running {
-            label: "选择文件".into(),
-            progress: None,
-            batch: false,
-        };
+        self.task = TaskState::running("选择文件", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let file = if save {
@@ -274,11 +270,19 @@ impl AppView {
                     Cover::Text => "文字封面".into(),
                 };
                 v.export.font_path = p.extras.font_path.clone();
-                v.export.font_bytes = p
-                    .extras
-                    .font_path
-                    .as_ref()
-                    .and_then(|path| fs::read(path).ok());
+                v.export.resource_base = p.extras.resource_base.as_ref().map(PathBuf::from);
+                // 相对字体路径按项目文件目录解析（可移植项目素材随存档迁移）。
+                v.export.font_bytes = p.extras.font_path.as_ref().and_then(|fp| {
+                    let fp = Path::new(fp);
+                    let resolved = if fp.is_relative() {
+                        path.parent()
+                            .map(|d| d.join(fp))
+                            .unwrap_or_else(|| fp.to_path_buf())
+                    } else {
+                        fp.to_path_buf()
+                    };
+                    fs::read(resolved).ok()
+                });
                 // 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」。
                 v.export.embed_font = p.extras.embed_font.unwrap_or(v.export.font_bytes.is_some());
                 v.export.font_label = match (&v.export.font_bytes, &v.export.font_path) {
@@ -489,6 +493,11 @@ impl AppView {
             Cover::Text => None,
         };
         p.extras.font_path = self.export.font_path.clone();
+        p.extras.resource_base = self
+            .export
+            .resource_base
+            .as_ref()
+            .map(|p| p.display().to_string());
         p.extras.audit_whitelist = self.audit.whitelist.clone();
         p.extras.theme = Some(
             match self.export.theme {
@@ -693,18 +702,21 @@ impl AppView {
         }
         cx.notify();
     }
-    /// 保留最近 N 份恢复存档（份数可配置），清理更旧的；同样需要二次确认。
+    /// 清理候选：全局模式保留最近 N 份；按书籍模式每本书各保留最近 N 份
+    /// （报告 Phase 2：多书交替编辑时旧书存档不被新书挤掉）。
+    pub(super) fn cleanup_candidates(&self) -> Vec<PathBuf> {
+        cleanup_paths(
+            &self.project.recoveries,
+            self.project.keep,
+            self.project.keep_per_book,
+        )
+    }
+    /// 保留最近 N 份恢复存档（份数可配置，可按书籍分组），清理更旧的；需二次确认。
     pub(super) fn request_recovery_cleanup(&mut self, cx: &mut Context<Self>) {
         if self.project.cleanup_confirm {
             self.project.cleanup_confirm = false;
             let keep = self.project.keep;
-            let old: Vec<PathBuf> = self
-                .project
-                .recoveries
-                .iter()
-                .skip(keep)
-                .map(|i| i.path.clone())
-                .collect();
+            let old = self.cleanup_candidates();
             let mut n = 0;
             for p in old {
                 if fs::remove_file(&p).is_ok() {
@@ -712,16 +724,20 @@ impl AppView {
                 }
             }
             self.project.recoveries = project::recovery_infos();
-            self.report(format!("已清理 {n} 份旧恢复存档（保留最近 {keep} 份）"), cx);
+            let scope = if self.project.keep_per_book {
+                format!("每本书各保留最近 {keep} 份")
+            } else {
+                format!("保留最近 {keep} 份")
+            };
+            self.report(format!("已清理 {n} 份旧恢复存档（{scope}）"), cx);
         } else {
             self.project.cleanup_confirm = true;
-            self.report(
-                format!(
-                    "再次点击确认：保留最近 {} 份恢复存档，删除其余",
-                    self.project.keep
-                ),
-                cx,
-            );
+            let scope = if self.project.keep_per_book {
+                format!("每本书各保留最近 {} 份", self.project.keep)
+            } else {
+                format!("保留最近 {} 份", self.project.keep)
+            };
+            self.report(format!("再次点击确认：{scope}恢复存档，删除其余"), cx);
         }
         cx.notify();
     }
@@ -841,11 +857,7 @@ impl AppView {
         )))
     }
     pub(super) fn pick_output(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择输出位置".into(),
-            progress: None,
-            batch: false,
-        };
+        self.task = TaskState::running("选择输出位置", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let out = rfd::AsyncFileDialog::new().pick_folder().await;
@@ -859,10 +871,87 @@ impl AppView {
         })
         .detach();
     }
+    /// 手动重新定位插图资源目录（报告 Phase 2）：项目迁移后素材仍可解析。
+    pub(super) fn pick_resource_base(&mut self, cx: &mut Context<Self>) {
+        if self.loaded.is_none() || !self.idle() {
+            return;
+        }
+        self.task = TaskState::running("选择资源目录", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                if let Some(f) = out {
+                    v.export.resource_base = Some(f.path().to_owned());
+                    // 旧清单基于旧基准，立即作废，提示重新扫描。
+                    v.image_list.clear();
+                    v.settings_changed(cx);
+                    v.report(
+                        format!(
+                            "资源目录已定位：{}（请重新扫描插图清单）",
+                            f.path().display()
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// 取消手动定位，恢复自动语义（源 TXT 目录优先，项目目录兜底）。
+    pub(super) fn reset_resource_base(&mut self, cx: &mut Context<Self>) {
+        self.export.resource_base = None;
+        self.image_list.clear();
+        self.settings_changed(cx);
+        self.report("已恢复资源目录自动定位（请重新扫描插图清单）", cx);
+    }
+    /// 打包可移植项目（报告 Phase 2）：项目 + 全部可嵌入插图 + 字体复制到同一目录，
+    /// 绝对/越界引用改写为包内相对路径，整目录拷贝到任何机器都能打开并成书。
+    pub(super) fn package_portable(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(p) = self.snapshot(cx) else {
+            return;
+        };
+        let base = self.image_base();
+        let font_bytes = self.export.font_bytes.clone();
+        self.task = TaskState::running("选择打包目录", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                let Some(f) = out else {
+                    cx.notify();
+                    return;
+                };
+                let dest = f.path().to_owned();
+                v.work(
+                    "打包可移植项目…",
+                    cx,
+                    move || write_package(p, &dest, base.as_deref(), font_bytes.as_deref()),
+                    |v, summary, cx| {
+                        v.record_processing("打包可移植项目", &summary);
+                        v.report(summary, cx);
+                    },
+                );
+            });
+        })
+        .detach();
+    }
     /// 插图基准目录：与核心 [`Project::resource_base`] 同一语义——优先存档记录的
     /// 源 TXT 目录（仍存在时），否则退回项目文件所在目录；不因另存项目而漂移。
     pub(super) fn image_base(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
+        // 手动重新定位优先（报告 Phase 2）：与核心 Project::resource_base 同语义。
+        if let Some(dir) = &self.export.resource_base {
+            if dir.is_dir() {
+                return Some(dir.clone());
+            }
+        }
         if let Some(source) = l.source.as_deref() {
             // 相对源路径先按项目目录解析，避免进程工作目录漂移误判资源基准（NG-005）。
             let resolved = if source.is_relative() && !self.project.label.is_empty() {
@@ -1377,13 +1466,21 @@ impl AppView {
             },
             |v, dir, cx| {
                 v.export.last_epub = Some(dir.join("book.epub"));
-                v.report(
-                    format!(
-                        "完成：{}（EPUB 回读检查通过：元数据、目录、章节与段落）",
-                        dir.display()
-                    ),
-                    cx,
+                let summary = format!(
+                    "完成：{}（EPUB 回读检查通过：元数据、目录、章节与段落）",
+                    dir.display()
                 );
+                // 统一制作结果展示（Phase 2）：导出也进入结果面板，
+                // 与整理结果共用输出目录/打开阅读器/回读说明入口。
+                let revision = v.loaded.as_ref().map_or(0, |l| l.doc.revision());
+                v.last_result = Some(workflow::OrganizeResult {
+                    lines: vec![summary.clone()],
+                    output: Some(dir),
+                    revision,
+                    committed: false,
+                });
+                v.record_processing("导出成书", &summary);
+                v.report(summary, cx);
             },
         );
     }
@@ -1526,11 +1623,7 @@ impl AppView {
         self.write_json(json, "plan.json", cx);
     }
     pub(super) fn batch_pick_inputs(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择输入文件".into(),
-            progress: None,
-            batch: false,
-        };
+        self.task = TaskState::running("选择输入文件", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let files = rfd::AsyncFileDialog::new()
@@ -1548,11 +1641,7 @@ impl AppView {
         .detach();
     }
     pub(super) fn batch_pick_out(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择输出目录".into(),
-            progress: None,
-            batch: false,
-        };
+        self.task = TaskState::running("选择输出目录", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let out = rfd::AsyncFileDialog::new().pick_folder().await;
@@ -1725,11 +1814,18 @@ impl AppView {
                 if v.batch_running() {
                     // 取消中保持 Cancelling 阶段，不被进度定时器覆盖（报告 §2.6）。
                     if !v.batch_cancelling() {
-                        let (i, total, _) = v.batch.progress.lock().unwrap().clone();
+                        let (i, total, file) = v.batch.progress.lock().unwrap().clone();
+                        // 保留任务开始时刻，已耗时不被进度刷新重置（报告 §7.3）。
+                        let started = match &v.task {
+                            TaskState::Running { started, .. } => *started,
+                            _ => std::time::Instant::now(),
+                        };
                         v.task = TaskState::Running {
                             label: "批处理".into(),
                             progress: Some((i + 1, total)),
                             batch: true,
+                            started,
+                            file,
                         };
                     }
                     cx.notify();
@@ -1764,15 +1860,24 @@ impl AppView {
             },
             move |v, reports, cx| {
                 let n = reports.iter().filter(|r| r.ok).count();
+                let total = reports.len();
                 let cancelled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
-                v.report(
-                    if cancelled {
-                        format!("批处理已取消：成功 {n}/{}", reports.len())
-                    } else {
-                        format!("批处理成功 {n}/{}", reports.len())
-                    },
-                    cx,
-                );
+                let summary = if cancelled {
+                    format!("批处理已取消：成功 {n}/{total}")
+                } else {
+                    format!("批处理成功 {n}/{total}")
+                };
+                // 统一任务终态（报告 §7.3）：全部失败不得显示为完成；
+                // 部分成功单列，提示可续跑重试。
+                v.task = if cancelled || total == 0 || n == total {
+                    TaskState::Completed
+                } else if n == 0 {
+                    TaskState::Failed(format!("批处理全部失败（{total} 本），详见批处理面板"))
+                } else {
+                    TaskState::PartialSuccess(format!("{n}/{total} 本成功，其余可续跑重试"))
+                };
+                v.record_processing("批处理", &summary);
+                v.report(summary, cx);
                 v.batch.reports = reports.clone();
                 let books = v.batch.books_slot.lock().unwrap().clone();
                 v.batch.finished = !cancelled;
@@ -1789,11 +1894,7 @@ impl AppView {
             },
         );
         // 批处理标记交由统一任务状态派生（报告 §2.6）；定时器随后刷新进度。
-        self.task = TaskState::Running {
-            label: "批处理".into(),
-            progress: Some((1, total)),
-            batch: true,
-        };
+        self.task = TaskState::running("批处理", Some((1, total)), true);
     }
     /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
     pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {
@@ -1837,11 +1938,7 @@ impl AppView {
     }
     /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
     pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择目录".into(),
-            progress: None,
-            batch: false,
-        };
+        self.task = TaskState::running("选择目录", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let dir = rfd::AsyncFileDialog::new().pick_folder().await;
@@ -1889,6 +1986,166 @@ impl AppView {
     }
 }
 
+/// 恢复存档清理候选（纯逻辑）：入参须新→旧排序。
+/// 全局模式保留最近 keep 份；按书籍模式每本书各保留最近 keep 份，
+/// 无标题的存档按文件名（不含扩展名）归组。
+fn cleanup_paths(
+    recoveries: &[project::RecoveryInfo],
+    keep: usize,
+    per_book: bool,
+) -> Vec<PathBuf> {
+    if per_book {
+        let mut groups: std::collections::BTreeMap<String, Vec<&project::RecoveryInfo>> =
+            std::collections::BTreeMap::new();
+        for info in recoveries {
+            let title = info.title.clone().unwrap_or_else(|| {
+                info.path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            groups.entry(title).or_default().push(info);
+        }
+        // 全局新→旧，分组后组内仍保持新→旧。
+        groups
+            .values()
+            .flat_map(|g| g.iter().skip(keep).map(|i| i.path.clone()))
+            .collect()
+    } else {
+        recoveries
+            .iter()
+            .skip(keep)
+            .map(|i| i.path.clone())
+            .collect()
+    }
+}
+
+/// 可移植项目打包的纯逻辑（无 UI 依赖，可单测）：
+/// - 可嵌入插图按安全相对路径复制进包；绝对路径/含 `..` 的引用复制到 assets/
+///   并改写正文引用为包内相对路径（长引用优先替换，避免前缀误改写）；
+/// - 字体字节写入 fonts/，存档改为包内相对引用；缺失则清除引用并注明；
+/// - 清除 source_path 与手动资源基准，打开时自动定位到项目所在目录（自包含）；
+/// - 生成 打包清单.txt 记录复制/改写/缺失明细。
+fn write_package(
+    mut p: Project,
+    dest: &Path,
+    base: Option<&Path>,
+    font_bytes: Option<&[u8]>,
+) -> core::Result<String> {
+    use std::path::Component;
+    fs::create_dir_all(dest)?;
+    let inv = core::epub::image_inventory(&p.book.as_book(), base);
+    let mut copied = Vec::new();
+    let mut missing = Vec::new();
+    let mut rewrites: Vec<(String, String)> = Vec::new();
+    for (idx, (raw, ok)) in inv.iter().enumerate() {
+        if !ok {
+            missing.push(raw.clone());
+            continue;
+        }
+        let rp = Path::new(raw);
+        let src = if rp.is_absolute() {
+            rp.to_path_buf()
+        } else {
+            base.map(|b| b.join(rp)).unwrap_or_else(|| rp.to_path_buf())
+        };
+        let safe = rp.is_relative()
+            && rp
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        let rel: PathBuf = if safe {
+            rp.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .collect()
+        } else {
+            let fname = rp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".into());
+            Path::new("assets").join(format!("{idx}-{fname}"))
+        };
+        let target = dest.join(&rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &target)?;
+        let rel_str = rel.to_string_lossy().into_owned();
+        if rel_str != *raw {
+            rewrites.push((raw.clone(), rel_str.clone()));
+        }
+        copied.push(format!("{raw} → {rel_str}"));
+    }
+    rewrites.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    for ch in &mut p.book.chapters {
+        for (from, to) in &rewrites {
+            if ch.body.contains(from.as_str()) {
+                ch.body = ch.body.replace(from.as_str(), to);
+            }
+        }
+    }
+    let mut font_note = "无字体".to_owned();
+    if let Some(fp) = p.extras.font_path.clone() {
+        if let Some(bytes) = font_bytes {
+            let fname = Path::new(&fp)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "font.ttf".into());
+            let rel = format!("fonts/{fname}");
+            fs::create_dir_all(dest.join("fonts"))?;
+            fs::write(dest.join(&rel), bytes)?;
+            p.extras.font_path = Some(rel.clone());
+            font_note = format!("已打包 {rel}");
+        } else {
+            p.extras.font_path = None;
+            font_note = "字体文件缺失，未打包（嵌入已停用）".into();
+        }
+    }
+    p.source_path = None;
+    p.extras.resource_base = None;
+    let name: String = p
+        .book
+        .title
+        .chars()
+        .map(|c| {
+            if "\\/:*?\"<>|".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim();
+    let name = if name.is_empty() { "book" } else { name };
+    let proj = dest.join(format!("{name}.ngproj"));
+    p.save(&proj)?;
+    let mut manifest = format!(
+        "Novel-Genius 可移植项目打包清单\n项目：{}\n插图（{} 项）：\n",
+        proj.display(),
+        copied.len()
+    );
+    for line in &copied {
+        manifest.push_str(&format!("  {line}\n"));
+    }
+    manifest.push_str(&format!("字体：{font_note}\n"));
+    if !missing.is_empty() {
+        manifest.push_str(&format!(
+            "缺失/不可嵌入插图（{} 项，正文引用保留字面）：\n",
+            missing.len()
+        ));
+        for m in &missing {
+            manifest.push_str(&format!("  {m}\n"));
+        }
+    }
+    fs::write(dest.join("打包清单.txt"), manifest)?;
+    Ok(format!(
+        "已打包到 {}：插图复制 {} 项、缺失 {} 项；字体：{font_note}；详见 打包清单.txt",
+        dest.display(),
+        copied.len(),
+        missing.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1916,5 +2173,126 @@ mod tests {
         let bytes = b"\xEF\xBB\xBFtxt";
         assert!(parse_txt(path, bytes, Some(Encoding::Big5)).is_err());
         assert_eq!(parse_txt(path, bytes, None).unwrap().book.to_text(), "txt");
+    }
+
+    fn info(path: &str, title: Option<&str>) -> project::RecoveryInfo {
+        project::RecoveryInfo {
+            path: PathBuf::from(path),
+            title: title.map(str::to_owned),
+            modified: None,
+            bytes: 0,
+        }
+    }
+
+    #[test]
+    fn cleanup_paths_global_and_per_book_retention() {
+        // 新→旧：书A 3 份、书B 2 份、无标题 1 份。
+        let list = vec![
+            info("/r/a1.ngproj", Some("书A")),
+            info("/r/b1.ngproj", Some("书B")),
+            info("/r/a2.ngproj", Some("书A")),
+            info("/r/a3.ngproj", Some("书A")),
+            info("/r/b2.ngproj", Some("书B")),
+            info("/r/recovery-x.ngproj", None),
+        ];
+        // 全局保留 2 份：只留最新的 a1、b1。
+        let old = cleanup_paths(&list, 2, false);
+        assert_eq!(old.len(), 4);
+        assert!(!old.contains(&PathBuf::from("/r/a1.ngproj")));
+        assert!(!old.contains(&PathBuf::from("/r/b1.ngproj")));
+        // 按书籍各保留 2 份：书A 删 a3，书B 全留，无标题按文件名归组全留。
+        let old = cleanup_paths(&list, 2, true);
+        assert_eq!(old, vec![PathBuf::from("/r/a3.ngproj")]);
+        // 每书保留 5 份时无可清理；全局保留 6 份（全部）时无可清理。
+        assert!(cleanup_paths(&list, 5, true).is_empty());
+        assert!(cleanup_paths(&list, 6, false).is_empty());
+    }
+
+    #[test]
+    fn write_package_is_self_contained_and_rewrites_unsafe_refs() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        // 素材：安全相对路径 pic/a.png、越界 ../up.png、绝对路径 abs.png、缺失 gone.png。
+        // 基准目录取 src/base，使 ../up.png 恰好解析到 src/up.png。
+        let base = src.path().join("base");
+        fs::create_dir_all(base.join("pic")).unwrap();
+        fs::write(base.join("pic/a.png"), b"png-a").unwrap();
+        fs::write(src.path().join("up.png"), b"png-up").unwrap();
+        fs::write(src.path().join("abs.png"), b"png-abs").unwrap();
+        let abs = src.path().join("abs.png").display().to_string();
+        let text =
+            format!("第1章 起\n![A](pic/a.png)\n![U](../up.png)\n![X]({abs})\n![G](gone.png)\n");
+        let book = OwnedBook::from_text(&text, "书/名:*?", None, None).unwrap();
+        let mut p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            Some(Path::new("/源/书.txt")),
+        );
+        p.extras.font_path = Some("/旧机器/font.ttf".into());
+        p.extras.resource_base = Some("/旧机器/素材".into());
+        let summary = write_package(p, dest.path(), Some(&base), Some(b"font-bytes")).unwrap();
+        assert!(summary.contains("缺失 1 项"), "{summary}");
+        // 文件名净化：非法字符替换为下划线。
+        let proj = dest.path().join("书_名___.ngproj");
+        assert!(proj.is_file(), "{}", proj.display());
+        // 安全相对路径原样保留；越界/绝对引用进 assets/ 并改写正文。
+        assert_eq!(fs::read(dest.path().join("pic/a.png")).unwrap(), b"png-a");
+        let loaded = Project::load(&proj).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("![A](pic/a.png)"), "{body}");
+        assert!(!body.contains("../up.png"), "{body}");
+        assert!(!body.contains(&abs), "{body}");
+        assert!(body.contains("![G](gone.png)"), "缺失引用保留字面：{body}");
+        let assets: Vec<_> = fs::read_dir(dest.path().join("assets"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(assets.len(), 2, "{assets:?}");
+        for a in &assets {
+            assert!(body.contains(&a.file_name().unwrap().to_string_lossy().into_owned()));
+        }
+        // 字体进 fonts/ 并改为包内相对引用；自包含：无源路径、无手动基准。
+        assert_eq!(
+            fs::read(dest.path().join("fonts/font.ttf")).unwrap(),
+            b"font-bytes"
+        );
+        assert_eq!(loaded.extras.font_path.as_deref(), Some("fonts/font.ttf"));
+        assert!(loaded.source_path.is_none());
+        assert!(loaded.extras.resource_base.is_none());
+        // 打包后的项目以包目录为基准可解析全部插图（除缺失项）。
+        let missing = core::epub::missing_images(&loaded.book.as_book(), Some(dest.path()));
+        assert_eq!(missing, vec!["gone.png".to_owned()]);
+        let manifest = fs::read_to_string(dest.path().join("打包清单.txt")).unwrap();
+        assert!(manifest.contains("gone.png"));
+        assert!(manifest.contains("fonts/font.ttf"));
+    }
+
+    #[test]
+    fn write_package_without_font_clears_missing_font_reference() {
+        let dest = tempfile::tempdir().unwrap();
+        let book = OwnedBook::from_text("第1章 起\n正文\n", "书", None, None).unwrap();
+        let mut p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            None,
+        );
+        p.extras.font_path = Some("/不存在/font.ttf".into());
+        let summary = write_package(p, dest.path(), None, None).unwrap();
+        assert!(summary.contains("字体文件缺失"), "{summary}");
+        let loaded = Project::load(&dest.path().join("书.ngproj")).unwrap();
+        assert!(loaded.extras.font_path.is_none());
+        assert!(!dest.path().join("fonts").exists());
     }
 }

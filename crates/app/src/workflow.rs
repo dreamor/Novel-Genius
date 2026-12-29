@@ -2412,7 +2412,7 @@ pub(crate) struct BookStats {
     pub stats: String,
 }
 
-/// 复现 refresh 的全书重负载：告警分析、逐章非空白字数、���符/汉字/行计数、标记集合。
+/// 复现 refresh 的全书重负载：告警分析、逐章非空白字数、字符/汉字/行计数、标记集合。
 /// 只读克隆快照，不触碰正式文档，故无修订冲突。
 pub(crate) fn compute_stats(book: &OwnedBook) -> BookStats {
     let count = book.chapters.len();

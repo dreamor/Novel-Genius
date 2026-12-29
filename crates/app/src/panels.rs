@@ -1871,12 +1871,34 @@ impl AppView {
                 })
             })
             .child(heading("插图资源"))
-            .child(row().child(button(
-                cx,
-                "扫描插图清单",
-                self.loaded.is_some(),
-                Self::scan_image_list,
-            )))
+            .child(
+                row()
+                    .child(button(
+                        cx,
+                        "扫描插图清单",
+                        self.loaded.is_some(),
+                        Self::scan_image_list,
+                    ))
+                    .child(button(
+                        cx,
+                        "重新定位资源目录",
+                        self.loaded.is_some(),
+                        Self::pick_resource_base,
+                    ))
+                    .child(button(
+                        cx,
+                        "恢复自动定位",
+                        self.export.resource_base.is_some(),
+                        Self::reset_resource_base,
+                    )),
+            )
+            .child(note(match &self.export.resource_base {
+                Some(dir) => format!("资源目录（手动定位）：{}", dir.display()),
+                None => match self.image_base() {
+                    Some(b) => format!("资源目录（自动）：{}", b.display()),
+                    None => "资源目录：未定位（相对路径插图将无法嵌入）".to_owned(),
+                },
+            }))
             .when(self.image_list.is_empty(), |d| {
                 d.child(note("尚未扫描（正文无插图引用时清单为空）。"))
             })
@@ -2051,8 +2073,17 @@ impl AppView {
                         self.loaded.is_some(),
                         Self::save_project_as,
                     ))
-                    .child(button(cx, "加载项目", true, Self::load_project)),
+                    .child(button(cx, "加载项目", true, Self::load_project))
+                    .child(button(
+                        cx,
+                        "打包可移植项目",
+                        self.loaded.is_some(),
+                        Self::package_portable,
+                    )),
             )
+            .child(note(
+                "打包：项目 + 插图 + 字体复制到同一目录，整目录拷走即可在任何机器打开并成书。",
+            ))
             .child(note(if self.project.dirty {
                 "有未正式保存的修改（●）。Cmd/Ctrl+S 保存，Cmd/Ctrl+Shift+S 另存为。"
             } else {
@@ -2165,14 +2196,20 @@ impl AppView {
                         [("3", 3usize), ("5", 5), ("10", 10), ("20", 20)],
                         |v, n| v.project.keep = n,
                     ))
+                    .child(toggle(
+                        cx,
+                        "按书籍保留（每本书各保留最近 N 份）",
+                        self.project.keep_per_book,
+                        |v| v.project.keep_per_book = !v.project.keep_per_book,
+                    ))
                     .child(row().child(button(
                         cx,
                         if self.project.cleanup_confirm {
                             "确认清理"
                         } else {
-                            "清��旧存档"
+                            "清理旧存档"
                         },
-                        self.project.recoveries.len() > self.project.keep,
+                        !self.cleanup_candidates().is_empty(),
                         Self::request_recovery_cleanup,
                     )))
             })
@@ -2467,7 +2504,7 @@ impl AppView {
                         "输入 {} 项 → {}\n{}",
                         self.batch.inputs.len(),
                         self.batch.out.as_ref().map_or_else(
-                            || "（未选���输出目录）".into(),
+                            || "（未选择输出目录）".into(),
                             |p| p.display().to_string(),
                         ),
                         self.rule_summary()

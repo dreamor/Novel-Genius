@@ -3004,6 +3004,7 @@ dependencies = [
  "regex",
  "rfd",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

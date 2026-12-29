@@ -2068,7 +2068,7 @@ const S2T: &[(char, char)] = &[
     ('龟', '龜'),
 ];
 
-/// 转换方向。作�����整理方案的可选末步（默认关闭）。
+/// 转换方向。作为整理方案的可选末步（默认关闭）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Variant {
     /// 繁→简。
