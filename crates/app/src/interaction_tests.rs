@@ -723,3 +723,36 @@ fn easypub_migration_applies_mapped_items_only(cx: &mut TestAppContext) {
         assert!(v.status.contains(".NET 方言"));
     });
 }
+
+/// NG-021/023：审核命中精确定位正文正确行；同类修复覆盖同一行全部命中。
+#[gpui::test]
+fn audit_fix_kind_covers_all_occurrences_and_locates_correct_line(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "审核.txt", "第1章\n甲,乙,丙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let i = v
+            .audit
+            .hits
+            .iter()
+            .position(|h| h.label == "半角标点符号")
+            .expect("半角命中");
+        v.jump_to_audit_hit(i, cx);
+        let (ch, r) = v.audit_focus.clone().expect("正文高亮");
+        assert_eq!(ch, 0);
+        let body = &v.loaded.as_ref().unwrap().doc.book().chapters[0].body;
+        assert_eq!(&body[r.clone()], ",");
+        assert!(r.end <= body.find('\n').unwrap(), "定位到了错误行");
+    });
+    view.update(cx, |v, cx| v.fix_audit_kind("半角标点符号", cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let body = &v.loaded.as_ref().unwrap().doc.book().chapters[0].body;
+        assert_eq!(body, "甲，乙，丙。\n", "同类修复须覆盖两处半角逗号");
+    });
+}
