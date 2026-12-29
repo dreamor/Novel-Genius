@@ -884,7 +884,7 @@ fn run(mut opts: Options) -> Result<()> {
         if is_project { source.parent() } else { None },
     )?;
     // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
-    options.image_base = Some(resource_base);
+    options.image_base = Some(resource_base.clone());
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
     if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");
@@ -934,10 +934,18 @@ fn run(mut opts: Options) -> Result<()> {
         );
         let has = |flag: &str| opts.explicit.contains(flag);
         if let Some(saved) = &saved_project {
-            // NG-008：另存保留原存档的规则/方案/工作现场（extras/视图状态/历史），
-            // 只有显式 CLI 开关才覆盖对应部分。
-            if !has("--rules") && !has("--custreg") && !has("--remove") {
-                project.rules = saved.rules.clone();
+            // NG-008/NG-052：另存保留原规则库。--rules 整套替换；--custreg 追加
+            // 正则不丢原定义；--remove 只改删除清单不丢正则；均未显式则全量继承。
+            if !has("--rules") {
+                let mut rules = saved.rules.clone();
+                if has("--custreg") {
+                    rules.rules.extend(library.rules.iter().cloned());
+                }
+                if has("--remove") {
+                    rules.literals = library.literals.clone();
+                    rules.literals_enabled = library.literals_enabled;
+                }
+                project.rules = rules;
             }
             // NG-008/NG-026：另存保留原方案。显式整套方案（--plan/--auto）整体
             // 替换；局部开关（--convert/--convert-phrases/--easypub-migrate）只
@@ -1009,6 +1017,15 @@ fn run(mut opts: Options) -> Result<()> {
         }
         if has("--format") || saved_project.is_none() {
             project.extras.kindle_format = Some(kindle_format_label(opts.formats).to_owned());
+        }
+        // NG-046：跨目录另存时把资源基准固定为原资源目录（绝对路径），
+        // 避免可移植项目另存后相对插图漂移到新目录、误用同名图。
+        let orig_base = fs::canonicalize(&resource_base).unwrap_or_else(|_| resource_base.clone());
+        let target_parent = path.parent().unwrap_or(Path::new("."));
+        let target_canon =
+            fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
+        if target_canon != orig_base {
+            project.extras.resource_base = Some(orig_base.display().to_string());
         }
         // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
         let at = std::time::SystemTime::now()

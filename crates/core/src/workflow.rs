@@ -167,12 +167,12 @@ impl Workflow {
         let mut plan = plan.clone();
         let mut rules = library.clone();
         let mut remove_blank = false;
-        // 仅把定义完全相同的内置预设提升为结构操作，不能只按可编辑名称匹配。
+        // NG-054：仅按执行语义（表达式/替换/方言）识别内置预设并提升为结构操作，
+        // 不依赖可编辑的展示名称——改名不改变行为/指纹/授权。
         for preset in builtin_presets().iter().filter(|p| matches!(p.id, 29 | 31)) {
             let expected = RuleEntry::from(preset.to_rule());
             for r in rules.rules.iter_mut().filter(|r| r.enabled) {
-                if r.name == expected.name
-                    && r.pattern == expected.pattern
+                if r.pattern == expected.pattern
                     && r.replacement == expected.replacement
                     && r.legacy == expected.legacy
                 {
@@ -260,18 +260,29 @@ impl Workflow {
                     .collect();
             }
             for (wrong, right) in &self.pairs {
-                let hits = c.body.matches(wrong).count();
-                if hits != 0 {
-                    c.body = c.body.replace(wrong, right);
-                    corrections += hits;
+                if wrong.is_empty() || !c.body.contains(wrong.as_str()) {
+                    continue;
                 }
+                // NG-040：词对替换保护图片路径/HTML/URL，只替换普通正文与 alt。
+                let count = std::cell::Cell::new(0usize);
+                c.body = crate::epub::transform_preserving_structure(&c.body, |s| {
+                    count.set(count.get() + s.matches(wrong.as_str()).count());
+                    s.replace(wrong.as_str(), right)
+                });
+                corrections += count.get();
             }
             // 拼音还原：仅用户确认词表整段命中，只动正文，先于简繁转换。
             if !self.pinyin_pairs.is_empty() {
-                let (restored, n) = crate::review::pinyin_restore(&c.body, &self.pinyin_pairs);
-                if n != 0 {
+                let pinyin_pairs = &self.pinyin_pairs;
+                let count = std::cell::Cell::new(0usize);
+                let restored = crate::epub::transform_preserving_structure(&c.body, |s| {
+                    let (r, n) = crate::review::pinyin_restore(s, pinyin_pairs);
+                    count.set(count.get() + n);
+                    r
+                });
+                if count.get() != 0 {
                     c.body = restored;
-                    corrections += n;
+                    corrections += count.get();
                 }
             }
         }
@@ -493,6 +504,7 @@ impl Outcome {
             options,
             &mut PublishProgress::default(),
             None,
+            None,
         )
     }
 
@@ -500,6 +512,7 @@ impl Outcome {
     /// 首次调用独占创建目录；重试沿用同一目录，TXT/EPUB 已发布则不重写，
     /// 已转换成功的格式不再转换。每次尝试结束都覆盖更新 report.json。
     /// `cancel` 置位后终止当前外部转换并保留已发布产物。
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_staged(
         &self,
         dir: &Path,
@@ -508,6 +521,7 @@ impl Outcome {
         options: &ExportOptions,
         progress: &mut PublishProgress,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_stage: Option<&dyn Fn(&PublishSnapshot)>,
     ) -> Result<()> {
         // 续跑时输出目录可能已被用户删除：整体重置进度，重新发布。
         if progress.dir_created && !dir.is_dir() {
@@ -559,6 +573,9 @@ impl Outcome {
                     eprintln!("注意：{warning}");
                 }
                 progress.txt_checked = true;
+                if let Some(cb) = on_stage {
+                    cb(&progress.snapshot());
+                }
             }
 
             // 只有 EPUB 回读通过才交给 Calibre；每种格式生成后立即独立复查。
@@ -570,6 +587,9 @@ impl Outcome {
                     .verified
                     .insert("book.epub", "元数据、目录、章节与段落回读");
                 progress.epub_done = true;
+                if let Some(cb) = on_stage {
+                    cb(&progress.snapshot());
+                }
             }
             let epub = dir.join("book.epub");
             let exe = kindle::calibre::executable(converter);
@@ -583,6 +603,9 @@ impl Outcome {
                     Ok(()) => {
                         progress.verified.insert(name, "仅检查容器结构与版本");
                         progress.formats_done.push(format);
+                        if let Some(cb) = on_stage {
+                            cb(&progress.snapshot());
+                        }
                     }
                     Err(e) => failures.push(format!("{name}：{e}")),
                 }
@@ -724,7 +747,7 @@ mod tests {
             ..PublishProgress::default()
         };
         let err = outcome
-            .publish_staged(&dir, &[], None, &opts, &mut progress, None)
+            .publish_staged(&dir, &[], None, &opts, &mut progress, None, None)
             .unwrap_err();
         assert!(!err.to_string().is_empty());
         let report: serde_json::Value =
@@ -746,7 +769,7 @@ mod tests {
         let options = ExportOptions::default();
         let mut progress = PublishProgress::default();
         outcome
-            .publish_staged(&dir, &[], None, &options, &mut progress, None)
+            .publish_staged(&dir, &[], None, &options, &mut progress, None, None)
             .unwrap();
         assert!(progress.epub_done);
         let epub_bytes = fs::read(dir.join("book.epub")).unwrap();
@@ -763,6 +786,7 @@ mod tests {
                 Some(&missing),
                 &options,
                 &mut progress,
+                None,
                 None,
             )
             .unwrap_err();
@@ -781,7 +805,7 @@ mod tests {
         assert_eq!(report["ok"], false);
         // 失败阶段补齐后（此处去掉 Kindle 格式）同一进度可直接完成。
         outcome
-            .publish_staged(&dir, &[], None, &options, &mut progress, None)
+            .publish_staged(&dir, &[], None, &options, &mut progress, None, None)
             .unwrap();
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();

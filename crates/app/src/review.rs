@@ -3,6 +3,15 @@
 use super::panels::{button, clickable, column, heading, note, pager, row};
 use super::*;
 
+/// NG-051：白名单条目匹配。新格式「类别::命中内容」按类别+内容精确匹配；
+/// 旧格式整行文本（无 `::`）向后兼容，匹配任意类别的该行。
+fn whitelist_matches(entry: &str, label: &str, text: &str) -> bool {
+    match entry.split_once("::") {
+        Some((l, t)) => l == label && t == text,
+        None => entry == text,
+    }
+}
+
 impl AppView {
     /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与可定位问题清单，不改正文。
     pub(super) fn run_audit(&mut self, cx: &mut Context<Self>) {
@@ -28,14 +37,30 @@ impl AppView {
                     .into_iter()
                     .filter(|h| {
                         let t = h.text.trim();
-                        !v.audit.whitelist.iter().any(|w| w == t)
-                            && !v.audit.global_whitelist.iter().any(|w| w == t)
+                        !v.audit
+                            .whitelist
+                            .iter()
+                            .any(|w| whitelist_matches(w, h.label, t))
+                            && !v
+                                .audit
+                                .global_whitelist
+                                .iter()
+                                .any(|w| whitelist_matches(w, h.label, t))
                     })
                     .collect();
                 v.audit.hit_page = 0;
                 v.audit_focus = None;
-                let hits: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-                v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
+                let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+                // NG-050：分别记录待处理与已忽略，统计与清单一致。
+                v.audit.ignored = total.saturating_sub(v.audit.hits.len());
+                v.report(
+                    format!(
+                        "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（只读，未改正文）",
+                        v.audit.hits.len(),
+                        v.audit.ignored
+                    ),
+                    cx,
+                );
             },
         );
     }
@@ -150,12 +175,13 @@ impl AppView {
             self.report("请先确认或取消当前预览，再做同类修复", cx);
             return;
         }
-        let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        let mut edits: Vec<(usize, std::ops::Range<usize>, String, String)> = Vec::new();
         let mut skipped = 0usize;
         for h in self.audit.hits.iter().filter(|h| h.label == label) {
             let one = h.span.clone().and_then(|span| {
-                core::review::replacement_for(h.label, &h.text[span]).and_then(|rep| {
-                    Self::hit_body_range(h.field, h.range.as_ref()).map(|r| (h.chapter, r, rep))
+                core::review::replacement_for(h.label, &h.text[span.clone()]).and_then(|rep| {
+                    Self::hit_body_range(h.field, h.range.as_ref())
+                        .map(|r| (h.chapter, r, rep, h.text[span].to_owned()))
                 })
             });
             match one {
@@ -169,31 +195,47 @@ impl AppView {
         }
         // 从后往前替换避免字节位移；同章重叠区间只保留靠后的一条。
         edits.sort_by_key(|e| std::cmp::Reverse((e.0, e.1.start)));
-        let mut kept: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
-        for (ch, r, rep) in edits {
-            if let Some((lch, lr, _)) = kept.last() {
+        let mut kept: Vec<(usize, std::ops::Range<usize>, String, String)> = Vec::new();
+        for (ch, r, rep, before) in edits {
+            if let Some((lch, lr, _, _)) = kept.last() {
                 if *lch == ch && r.end > lr.start {
                     skipped += 1;
                     continue;
                 }
             }
-            kept.push((ch, r, rep));
+            kept.push((ch, r, rep, before));
         }
-        let n = kept.len();
         self.preview_job(
             move |mut book| {
-                for (ch, r, rep) in kept {
-                    book.chapters[ch].body.replace_range(r, &rep);
+                // NG-043：逐处校验原文仍等于命中文字才替换；编辑后过期坐标
+                // （区间越界/文字已变）拒绝提交，与单点修复同一保护。
+                let mut applied = 0usize;
+                let mut stale = 0usize;
+                for (ch, r, rep, before) in kept {
+                    let Some(body) = book.chapters.get_mut(ch).map(|c| &mut c.body) else {
+                        stale += 1;
+                        continue;
+                    };
+                    if body.get(r.clone()) == Some(before.as_str()) {
+                        body.replace_range(r, &rep);
+                        applied += 1;
+                    } else {
+                        stale += 1;
+                    }
                 }
-                let summary = if skipped > 0 {
-                    format!("同类修复：{label} · {n} 处（另有 {skipped} 处需人工）")
-                } else {
-                    format!("同类修复：{label} · {n} 处")
-                };
+                if applied == 0 {
+                    return Err(core::Error::Edit(
+                        "审核命中已过期（正文已修改），请重新审核后再修复".into(),
+                    ));
+                }
+                let mut summary = format!("同类修复：{label} · {applied} 处");
+                if skipped + stale > 0 {
+                    summary.push_str(&format!("（另有 {} 处需人工/已过期）", skipped + stale));
+                }
                 Ok((
                     book,
                     summary,
-                    vec![format!("共替换 {n} 处，未套用排版方案")],
+                    vec![format!("共替换 {applied} 处，未套用排版方案")],
                 ))
             },
             cx,
@@ -203,6 +245,7 @@ impl AppView {
     pub(super) fn ignore_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.audit.hits.len() {
             self.audit.hits.remove(i);
+            self.audit.ignored += 1;
             self.audit.hit_page = self
                 .audit
                 .hit_page
@@ -214,10 +257,13 @@ impl AppView {
     pub(super) fn whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(h) = self.audit.hits.get(i) {
             let text = h.text.trim().to_owned();
-            if !text.is_empty() && !self.audit.whitelist.contains(&text) {
-                self.audit.whitelist.push(text);
+            // NG-051：白名单绑定类别+命中内容，避免整行误过滤其他类别问题。
+            let entry = format!("{}::{text}", h.label);
+            if !text.is_empty() && !self.audit.whitelist.contains(&entry) {
+                self.audit.whitelist.push(entry);
             }
             self.audit.hits.remove(i);
+            self.audit.ignored += 1;
             self.audit.hit_page = self
                 .audit
                 .hit_page
@@ -232,14 +278,16 @@ impl AppView {
             return;
         };
         let text = h.text.trim().to_owned();
-        if !text.is_empty() && !self.audit.global_whitelist.contains(&text) {
-            self.audit.global_whitelist.push(text);
+        let entry = format!("{}::{text}", h.label);
+        if !text.is_empty() && !self.audit.global_whitelist.contains(&entry) {
+            self.audit.global_whitelist.push(entry);
         }
         if let Err(e) = storage::save_global_whitelist(&self.audit.global_whitelist) {
             self.report(format!("长期白名单保存失败：{e}"), cx);
             return;
         }
         self.audit.hits.remove(i);
+        self.audit.ignored += 1;
         self.audit.hit_page = self
             .audit
             .hit_page
@@ -355,8 +403,12 @@ impl AppView {
             ))
             .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
         if !self.audit.findings.is_empty() {
-            let hits: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
-            col = col.child(note(format!("共 {hits} 处命中（检测→建议修复→预览）：")));
+            let total: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
+            col = col.child(note(format!(
+                "共 {total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（检测→建议修复→预览）：",
+                self.audit.hits.len(),
+                self.audit.ignored
+            )));
             for fix in &self.audit.fixes {
                 let entry = self.audit.findings.iter().find(|(l, _, _)| l == fix.label);
                 let count = entry.map_or(0, |(_, n, _)| *n);

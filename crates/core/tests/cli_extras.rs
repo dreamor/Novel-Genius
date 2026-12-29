@@ -801,3 +801,152 @@ fn portable_relative_font_resolves_from_project_dir_not_cwd() {
         "相对字体须从项目目录嵌入而非进程 CWD"
     );
 }
+
+/// NG-040：简繁转换不得修改中文图片文件名；存在繁体同名图也不误嵌。
+#[test]
+fn s2t_convert_preserves_chinese_image_filename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("书");
+    fs::create_dir_all(&src_dir).unwrap();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(src_dir.join("插图 01.png"), png).unwrap();
+    // 干扰项：另一张繁体文件名的不同图片，转换后不得被误嵌。
+    fs::write(src_dir.join("插圖 01.png"), b"WRONG TRADITIONAL IMAGE").unwrap();
+    let src = src_dir.join("小说.txt");
+    fs::write(&src, "第1章 起\n甲出门了。\n![图](插图 01.png)\n").unwrap();
+    let out = tmp.path().join("out");
+    let result = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--convert", "s2t"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    // 正文路径保留简体文件名，alt 可转繁。
+    let txt = fs::read_to_string(out.join("book.txt")).unwrap();
+    assert!(txt.contains("![圖](插图 01.png)"), "{txt}");
+    assert!(!txt.contains("插圖 01.png"), "路径不得被转换：{txt}");
+    // 嵌入的是原简体文件名的正确图片。
+    let mut zip = zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut img = Vec::new();
+    zip.by_name("OEBPS/images/img0.png")
+        .unwrap()
+        .read_to_end(&mut img)
+        .unwrap();
+    assert_eq!(img, png, "简繁转换后须嵌入原图而非繁体同名图");
+}
+
+/// NG-052：--remove 只增删除清单，另存不丢原正则规则定义。
+#[test]
+fn save_project_remove_keeps_regex_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let book = OwnedBook::from_text("第1章 甲\n正文甲\n", "书", None, None).unwrap();
+    let mut rules = RuleLibrary::default();
+    rules.rules.push(RuleEntry {
+        name: "用户正则".into(),
+        pattern: "甲".into(),
+        replacement: Some("乙".into()),
+        enabled: false,
+        legacy: false,
+        group: String::new(),
+    });
+    let proj = Project::from_book(
+        book,
+        rules,
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        Some(&src),
+    );
+    proj.save(&src).unwrap();
+    let remove = tmp.path().join("remove.txt");
+    fs::write(&remove, "跳过此词\n").unwrap();
+    let out = tmp.path().join("out");
+    let copy = tmp.path().join("副本.ngproj");
+    let result = command(&src)
+        .arg(&out)
+        .args([
+            "--format",
+            "epub",
+            "--remove",
+            remove.to_str().unwrap(),
+            "--save-project",
+            copy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&copy).unwrap();
+    assert_eq!(loaded.rules.rules.len(), 1, "原正则规则不得丢失");
+    assert_eq!(loaded.rules.rules[0].name, "用户正则");
+    assert!(loaded.rules.literals.contains(&"跳过此词".to_string()));
+    assert!(loaded.rules.literals_enabled);
+}
+
+/// NG-046：可移植项目跨目录另存固定资源基准，重开仍用原图不误用同名图。
+#[test]
+fn save_as_cross_dir_pins_resource_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects = tmp.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(projects.join("插图 01.png"), png).unwrap();
+    let book = OwnedBook::from_text("第1章 起\n![图](插图 01.png)\n", "书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        None, // 可移植：无源路径，资源相对项目目录
+    );
+    let src = projects.join("pack.ngproj");
+    p.save(&src).unwrap();
+    let copies = tmp.path().join("copies");
+    fs::create_dir_all(&copies).unwrap();
+    fs::write(copies.join("插图 01.png"), b"WRONG IMAGE").unwrap();
+    let out = tmp.path().join("out");
+    let dst = copies.join("pack.ngproj");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(&projects)
+        .arg(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&dst).unwrap();
+    assert!(
+        loaded.extras.resource_base.is_some(),
+        "跨目录另存须固定资源基准"
+    );
+    // 从 copies 重开导出，仍用 projects/ 的正确图。
+    let out2 = tmp.path().join("out2");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(&copies)
+        .arg(&dst)
+        .arg(&out2)
+        .args(["--format", "epub"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let mut zip = zip::ZipArchive::new(fs::File::open(out2.join("book.epub")).unwrap()).unwrap();
+    let mut img = Vec::new();
+    zip.by_name("OEBPS/images/img0.png")
+        .unwrap()
+        .read_to_end(&mut img)
+        .unwrap();
+    assert_eq!(img, png, "跨目录另存后须仍用原图而非同名图");
+}

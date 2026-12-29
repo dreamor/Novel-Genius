@@ -209,6 +209,39 @@ pub fn rewrite_image_refs(body: &str, map: &std::collections::HashMap<String, St
     out
 }
 
+/// 受保护的结构化内容：图片引用、HTML 标签、URL（NG-040）。
+/// 正文文本整理（简繁/词对/拼音等）只作用于这些结构之外的普通文本。
+static PROTECTED_SPAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|https?://[^\s<>)）\]]+").unwrap()
+});
+
+/// NG-040：对正文施加文本变换 `f`，但保护结构化内容不被修改——
+/// 图片引用的**文件路径**逐字保留（alt 描述可随 `f` 转换），HTML 标签与
+/// URL 整体保留。避免简繁转换把「插图 01.png」改成「插圖 01.png」导致
+/// 找不到图或误嵌同名图。普通正文片段照常应用 `f`。
+pub fn transform_preserving_structure(body: &str, f: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0;
+    for m in PROTECTED_SPAN.captures_iter(body) {
+        let whole = m.get(0).expect("必有整体匹配");
+        out.push_str(&f(&body[last..whole.start()]));
+        match (m.get(1), m.get(2)) {
+            (Some(alt), Some(path)) => {
+                // 图片引用：alt 可转换，路径绝不转换。
+                out.push_str("![");
+                out.push_str(&f(alt.as_str()));
+                out.push_str("](");
+                out.push_str(path.as_str());
+                out.push(')');
+            }
+            _ => out.push_str(whole.as_str()),
+        }
+        last = whole.end();
+    }
+    out.push_str(&f(&body[last..]));
+    out
+}
+
 /// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
 /// 未解析的引用保留字面（转义后），绝不丢字。
 /// 行内解析段：文本（待转义）、已解析插图、白名单成对标签、换行。
@@ -966,6 +999,24 @@ mod tests {
     use roxmltree::{Document, ParsingOptions};
     use std::io::{Cursor, Read};
     use zip::ZipArchive;
+
+    /// NG-040：文本变换保护图片路径/URL/HTML，alt 与普通正文可转换。
+    #[test]
+    fn transform_preserves_image_paths_urls_html() {
+        let body = "甲出门了。\n![图](插图 01.png)\n访问 https://example.com/图 与 <b>标签</b>";
+        let out = transform_preserving_structure(body, crate::convert::to_traditional);
+        assert!(
+            out.contains("![圖](插图 01.png)"),
+            "alt 转换路径保留：{out}"
+        );
+        assert!(out.contains("https://example.com/图"), "URL 保留：{out}");
+        assert!(
+            out.contains("<b>") && out.contains("</b>"),
+            "HTML 标签保留：{out}"
+        );
+        assert!(out.contains("甲出門了。"), "普通正文转换：{out}");
+        assert!(!out.contains("插圖 01.png"), "路径不得被转换：{out}");
+    }
 
     /// NG-019：仅改写图片引用内部路径，普通正文与 alt 逐字保留。
     #[test]

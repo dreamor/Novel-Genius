@@ -548,8 +548,13 @@ impl AppView {
             embed_font: Some(self.export.embed_font),
             // NG-025：仅当整理记录仍对应当前书稿修订才持久化为有效标记；
             // 整理后又手工修改的书稿，重开后不得误判为「已整理」。
+            // NG-047：编辑草稿未提交且与正式章不同，恢复书稿叠加了草稿，
+            // 整理标记相对恢复内容已失效，同样不持久化为有效。
             last_organize: self.last_organize.as_ref().and_then(|r| {
                 let current = self.loaded.as_ref()?.doc.revision();
+                if self.pending_draft_differs(cx) {
+                    return None;
+                }
                 (r.revision == current).then(|| project::OrganizeStamp {
                     fingerprint: r.fingerprint.clone(),
                     at: r.at,
@@ -571,17 +576,40 @@ impl AppView {
     /// 零拷贝；编辑态只克隆一次书稿合并稳定草稿，后台保存不再克隆全书。
     /// §8.3：把编辑草稿覆盖到共享书稿快照上。仅在确有草稿时克隆一次，
     /// 供后台保存任务调用，避免 UI 线程克隆整本书。
+    /// NG-047：编辑态草稿（稳定值）是否与正式章正文不同（忽略结构性行尾换行）。
+    fn pending_draft_differs(&self, cx: &App) -> bool {
+        if !self.edit_mode {
+            return false;
+        }
+        let editor = self.editor.read(cx);
+        let stable = if editor.composing() {
+            self.draft.as_str()
+        } else {
+            editor.value()
+        };
+        let Some(l) = &self.loaded else {
+            return false;
+        };
+        let Some(ch) = l.doc.book().chapters.get(self.selected) else {
+            return false;
+        };
+        let trim = |s: &str| s.trim_end_matches(['\n', '\r']).to_owned();
+        trim(&text::normalize_to_lf(stable)) != trim(&ch.body)
+    }
     fn apply_draft_overlay(
         book: std::sync::Arc<OwnedBook>,
         overlay: Option<(usize, String)>,
     ) -> std::sync::Arc<OwnedBook> {
         match overlay {
             Some((idx, body)) => {
-                let mut b = (*book).clone();
-                if let Some(ch) = b.chapters.get_mut(idx) {
-                    ch.body = body;
+                // NG-041：复用 Document::replace_body 的统一章节边界保护——
+                // 非末章草稿补结构性换行，避免与下一章标题粘连；标题无换行时
+                // 首次写正文补分隔符。克隆在后台执行，不阻塞 UI 线程。
+                let mut doc = Document::new((*book).clone());
+                match doc.replace_body(idx, &body) {
+                    Ok(_) => std::sync::Arc::new(doc.into_book()),
+                    Err(_) => book,
                 }
-                std::sync::Arc::new(b)
             }
             None => book,
         }
@@ -1516,6 +1544,9 @@ fn write_package(
         let mut missing = Vec::new();
         let mut rewrites: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // NG-053：已复制目标 → 来源真实路径，用于等价路径复用与冲突判定。
+        let mut copied_targets: std::collections::HashMap<PathBuf, PathBuf> =
+            std::collections::HashMap::new();
         for (idx, (raw, ok)) in inv.iter().enumerate() {
             if !ok {
                 missing.push(raw.clone());
@@ -1543,17 +1574,30 @@ fn write_package(
                 Path::new("assets").join(format!("{idx}-{fname}"))
             };
             let target = dest.join(&rel);
-            if let Some(dir) = target.parent() {
-                fs::create_dir_all(dir)?;
+            let src_key = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+            if let Some(prev_src) = copied_targets.get(&target) {
+                // 同一来源的等价路径（test.png 与 ./test.png）复用已复制资源；
+                // 不同来源指向同一目标才是真冲突。
+                if *prev_src != src_key {
+                    return Err(core::Error::Book(format!(
+                        "不同来源图片指向同一包内路径，冲突：{}",
+                        target.display()
+                    )));
+                }
+            } else {
+                if let Some(dir) = target.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                // 临时目录全新，目标必不存在；防御性拒绝覆盖任何已有文件。
+                if target.exists() {
+                    return Err(core::Error::Book(format!(
+                        "打包目标已存在，拒绝覆盖：{}",
+                        target.display()
+                    )));
+                }
+                fs::copy(&src, &target)?;
+                copied_targets.insert(target.clone(), src_key);
             }
-            // 临时目录全新，目标必不存在；防御性拒绝覆盖任何已有文件。
-            if target.exists() {
-                return Err(core::Error::Book(format!(
-                    "打包目标已存在，拒绝覆盖：{}",
-                    target.display()
-                )));
-            }
-            fs::copy(&src, &target)?;
             // 包内引用一律正斜杠（Markdown/EPUB 路径语法）。
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if rel_str != *raw {
@@ -1946,6 +1990,38 @@ mod tests {
             .join("书.ngproj")
             .is_file());
         assert_eq!(fs::read(existing.join("书.ngproj")).unwrap(), b"SENTINEL");
+    }
+
+    /// NG-053：同一文件的等价路径（test.png 与 ./test.png）复用已复制资源，不报冲突。
+    #[test]
+    fn write_package_reuses_equivalent_image_paths() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let base = src.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("test.png"), b"png-test").unwrap();
+        let text = "第1章 起\n![图一](test.png)\n![图二](./test.png)\n";
+        let book = OwnedBook::from_text(text, "等价书", None, None).unwrap();
+        let p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            None,
+        );
+        let summary = write_package(p, dest.path(), Some(&base), None).unwrap();
+        assert!(!summary.contains("冲突"), "{summary}");
+        let pkg = dest.path().join("等价书-可移植项目");
+        assert_eq!(fs::read(pkg.join("test.png")).unwrap(), b"png-test");
+        let loaded = Project::load(&pkg.join("等价书.ngproj")).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("![图一](test.png)"), "{body}");
+        assert!(body.contains("![图二](test.png)"), "{body}");
+        assert!(core::epub::missing_images(&loaded.book.as_book(), Some(&pkg)).is_empty());
     }
 
     #[test]

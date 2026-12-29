@@ -858,9 +858,11 @@ impl AppView {
         self.search.invalidate();
     }
     pub(super) fn find(&mut self, cx: &mut Context<Self>) {
-        self.find_inner(false, cx);
+        self.find_inner(None, cx);
     }
-    fn find_inner(&mut self, keep_index: bool, cx: &mut Context<Self>) {
+    /// NG-049：`resume_index` 显式指定重查后停靠的命中下标（替换当前后保持
+    /// 下一处），不依赖可能被 refresh 清零的 search.index。
+    fn find_inner(&mut self, resume_index: Option<usize>, cx: &mut Context<Self>) {
         // 查找前先落当前章草稿，保证命中基于最新正文（P0-02）；组字中拒绝。
         if self.edit_mode {
             self.select(self.selected, cx);
@@ -868,7 +870,6 @@ impl AppView {
                 return;
             }
         }
-        let old_index = self.search.index;
         self.invalidate_search();
         let r = search_rule(self.search_field.read(cx).value(), None, self.use_regex);
         let Some(l) = &self.loaded else {
@@ -898,11 +899,9 @@ impl AppView {
                     v.report("未找到匹配", cx);
                     return;
                 }
-                let index = if keep_index {
-                    old_index.min(v.search.matches.len() - 1)
-                } else {
-                    0
-                };
+                let index = resume_index
+                    .map(|i| i.min(v.search.matches.len() - 1))
+                    .unwrap_or(0);
                 v.jump_to_match(index, cx);
             },
         );
@@ -1006,6 +1005,9 @@ impl AppView {
         };
         let snapshot = l.doc.snapshot();
         let revision = l.doc.revision();
+        // NG-049：提交前记录当前命中下标；refresh 会清零 search.index，
+        // 重查后按此下标停靠下一处（替换处已移除，同下标即原下一处）。
+        let resume_index = self.search.index;
         self.work(
             "替换中…",
             cx,
@@ -1022,7 +1024,7 @@ impl AppView {
                 match l.doc.commit(revision, next) {
                     Ok(true) => {
                         v.committed("已替换当前命中", cx);
-                        v.find_inner(true, cx);
+                        v.find_inner(Some(resume_index), cx);
                     }
                     Ok(false) => v.report("替换结果与原文相同", cx),
                     Err(e) => v.report(e.to_string(), cx),

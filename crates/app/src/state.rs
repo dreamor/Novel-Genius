@@ -256,6 +256,8 @@ pub(crate) struct AuditState {
     pub fixes: Vec<core::review::AuditFix>,
     pub hits: Vec<core::review::AuditHit>,
     pub hit_page: usize,
+    /// NG-050：已忽略（白名单过滤 + 手动忽略）数量，供统计与清单一致展示。
+    pub ignored: usize,
     /// 白名单（命中行文本）：扫描时过滤，随项目存档（忽略本书）。
     pub whitelist: Vec<String>,
     /// 长期白名单：跨项目共用，存用户配置目录，启动时加载（报告 §6.2 忽略粒度）。
@@ -269,6 +271,7 @@ impl AuditState {
             fixes: Vec::new(),
             hits: Vec::new(),
             hit_page: 0,
+            ignored: 0,
             whitelist: Vec::new(),
             global_whitelist: storage::load_global_whitelist(),
         }
@@ -278,6 +281,7 @@ impl AuditState {
         self.fixes.clear();
         self.hits.clear();
         self.hit_page = 0;
+        self.ignored = 0;
     }
 }
 
@@ -388,4 +392,6 @@ pub(crate) struct BatchState {
     pub resume_config: Option<core::batch::BatchConfig>,
     /// 续跑专用：会话保存的逐书进度（Done 跳过，其余沿用同一输出目录续跑）。
     pub resume_books: Vec<core::batch::BookProgress>,
+    /// NG-058：会话保存失败标志（后台钩子置位），面板持续警告续跑可能不可用。
+    pub session_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }

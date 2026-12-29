@@ -176,7 +176,8 @@ impl Plan {
                 if let Some(h) = &mut c.heading {
                     *h = conv(h);
                 }
-                c.body = conv(&c.body);
+                // NG-040：简繁转换保护图片路径/HTML/URL，只转换普通正文与 alt。
+                c.body = crate::epub::transform_preserving_structure(&c.body, conv);
             }
         }
         let changed = book

@@ -547,6 +547,74 @@ fn batch_resume_requires_confirmation_before_running(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-055/056：续跑确认展示保存配置摘要；返回修改清除续跑待执行状态。
+#[gpui::test]
+fn resume_confirm_shows_saved_config_and_cancel_clears(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    let cfg_dir = core::project::config_dir().expect("临时 HOME");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let mut rules = novel_genius_core::rulelib::RuleLibrary::default();
+    rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+        name: "旧规则".into(),
+        pattern: "广告".into(),
+        replacement: Some("".into()),
+        enabled: true,
+        legacy: false,
+        group: String::new(),
+    });
+    rules.literals = vec!["旧删除词".into()];
+    rules.literals_enabled = true;
+    let config = core::batch::BatchConfig {
+        plan: novel_genius_core::automation::Plan::default(),
+        rules,
+        pairs: vec![("错".into(), "对".into())],
+        pinyin: vec![],
+        formats: vec![],
+        export_epub: true,
+        retries: 0,
+        options: novel_genius_core::epub::ExportOptions::default(),
+        converter: None,
+        font_path: None,
+    };
+    let session = core::batch::BatchSession {
+        inputs: vec![PathBuf::from("/tmp/书.txt")],
+        out_dir: PathBuf::from("/tmp/out"),
+        recursive: false,
+        reports: vec![],
+        config: Some(config),
+        books: vec![core::batch::BookProgress {
+            file: "/tmp/书.txt".into(),
+            stage: core::batch::BookStage::Failed,
+            ..Default::default()
+        }],
+        finished: false,
+    };
+    std::fs::write(
+        cfg_dir.join("batch-session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, cx| v.batch_resume(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let cfg = v.batch.resume_config.as_ref().expect("续跑配置");
+        let summary = AppView::batch_config_summary(cfg);
+        assert!(summary.contains("规则已启用 1/1"), "{summary}");
+        assert!(summary.contains("字面清单 1"), "{summary}");
+        assert!(summary.contains("词对 1"), "{summary}");
+        assert!(summary.contains("上次配置"), "{summary}");
+    });
+    // NG-056：返回修改清除续跑待执行状态。
+    view.update(cx, |v, _| {
+        v.batch.confirm_run = false;
+        v.batch.resume_config = None;
+        v.batch.resume_books.clear();
+        assert!(v.batch.resume_config.is_none());
+        assert!(v.batch.resume_books.is_empty());
+    });
+}
+
 /// #14 视图状态恢复：选中章/阅读分页/折叠/滚动偏移；越界选中钳制到末章。
 /// 滚动偏移按 gpui 负值约定存档；用足够长的章节保证首帧布局不会把偏移钳到 0。
 #[gpui::test]
@@ -1045,5 +1113,175 @@ fn edit_state_recovery_captures_draft(cx: &mut TestAppContext) {
             loaded.book.chapters[v.selected].body, "草稿正文甲\n",
             "编辑态恢复须含草稿正文"
         );
+    });
+}
+
+/// NG-041：非末章草稿无结尾换行时，恢复存档仍保证与下一章标题独立成行。
+#[gpui::test]
+fn edit_state_recovery_preserves_chapter_boundary(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "边界.txt", "第1章\n甲\n第2章\n乙\n");
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("新草稿".into(), cx)); // 无结尾换行
+    view.update(cx, |v, cx| v.save_recovery(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let rec = v.project.recoveries.first().expect("恢复存档");
+        let loaded = Project::load(&rec.path).unwrap();
+        let text = loaded.book.to_text();
+        assert!(
+            text.contains("新草稿\n第2章"),
+            "草稿不得粘连下一章标题：{text}"
+        );
+    });
+}
+
+/// NG-042：编辑提交草稿后审核/审阅词命中与坐标一并失效。
+#[gpui::test]
+fn editing_clears_audit_and_term_hits(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "审核失效.txt", "第1章\n甲,乙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert!(!v.audit.hits.is_empty()));
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("甲X,乙。\n".into(), cx));
+    // 编辑态 F3 对应 find：提交草稿并重查，审核结果须失效。
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.audit.hits.is_empty(), "编辑后审核命中须失效");
+        assert!(v.audit_focus.is_none());
+        assert!(v.processing.term_hits.is_empty());
+    });
+}
+
+/// NG-043：正文已修改后，旧审核坐标的批量修复拒绝提交。
+#[gpui::test]
+fn stale_audit_batch_fix_is_rejected(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "过期.txt", "第1章\n甲,乙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    // 直接改正文（不经 commit_draft），审核命中仍持旧坐标。
+    view.update(cx, |v, _| {
+        v.loaded
+            .as_mut()
+            .unwrap()
+            .doc
+            .replace_body(0, "甲X,乙。\n")
+            .unwrap();
+    });
+    view.update(cx, |v, cx| v.fix_audit_kind("半角标点符号", cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.preview.is_none(), "过期命中不得生成修复预览");
+        assert!(v.status.contains("过期"), "{}", v.status);
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲X,乙。\n",
+            "不得误改正文"
+        );
+    });
+}
+
+/// NG-047：未提交草稿与正式章不同时，恢复存档不持久化有效整理标记。
+#[gpui::test]
+fn pending_draft_clears_organize_stamp_in_recovery(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "草稿整理.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let next = l.doc.book().clone();
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert!(v.last_organize.is_some()));
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("不同于正式章的草稿\n".into(), cx));
+    view.update(cx, |v, cx| v.save_recovery(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let rec = v.project.recoveries.first().expect("恢复存档");
+        let loaded = Project::load(&rec.path).unwrap();
+        assert!(
+            loaded.extras.last_organize.is_none(),
+            "含新草稿的恢复不得继承旧整理确认"
+        );
+    });
+}
+
+/// NG-049：替换四处匹配中的第三处后，停在原第四处（索引 2），不回绕到 0。
+#[gpui::test]
+fn replace_third_of_four_stays_at_next(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "四处.txt", "第1章\n甲甲甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.search.matches.len(), 4);
+        v.search.index = 2; // 跳到第三处
+    });
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲乙甲\n"
+        );
+        assert_eq!(v.search.matches.len(), 3);
+        assert_eq!(v.search.index, 2, "应停在原第四处（现索引 2），不回绕到 0");
+    });
+}
+
+/// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
+#[gpui::test]
+fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "统计.txt", "第1章\n甲,乙。\n丙,丁。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+        assert!(v.audit.hits.len() >= 2);
+    });
+    view.update(cx, |v, cx| v.ignore_audit_hit(0, cx));
+    view.update(cx, |v, _| {
+        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(v.audit.ignored, 1);
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
     });
 }

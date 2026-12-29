@@ -251,3 +251,27 @@ fn report_detail_lines_breaks_down_changes_and_exceptions() {
     assert!(joined.contains("需注意"), "{joined}");
     assert!(joined.contains("重号"), "{joined}");
 }
+
+/// NG-054：内置空行规则改名后仍按执行语义提升为结构操作（行为/指纹不受名称影响）。
+#[test]
+fn renamed_builtin_blank_rule_still_promoted() {
+    use novel_genius_core::{
+        automation::Plan, preset::builtin_presets, rulelib::RuleEntry, workflow::Workflow,
+    };
+    let preset = builtin_presets().iter().find(|p| p.id == 29).unwrap();
+    let mut entry = RuleEntry::from(preset.to_rule());
+    entry.name = "我改名的空行规则".into();
+    entry.enabled = true;
+    let mut lib = RuleLibrary::default();
+    lib.rules.push(entry);
+    let book = OwnedBook::from_text("第1章 起\n甲\n\n\n乙\n", "书", None, None).unwrap();
+    let out = Workflow::new(&Plan::default(), &lib, vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    assert!(
+        !out.book.chapters[0].body.contains("\n\n"),
+        "改名后仍应删除空行：{}",
+        out.book.chapters[0].body
+    );
+}

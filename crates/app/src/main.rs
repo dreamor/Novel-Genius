@@ -328,6 +328,7 @@ impl AppView {
                 confirm_run: false,
                 resume_config: None,
                 resume_books: Vec::new(),
+                session_save_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             input_encoding: None,
             pending_open: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -594,6 +595,12 @@ impl AppView {
                 self.project.dirty = true;
                 if changed {
                     self.invalidate_search();
+                    // NG-042：正文位置相关的分析结果一并失效（审核/审阅词命中/
+                    // 字符坐标），避免编辑后沿用旧坐标误改正文。
+                    self.audit.clear_results();
+                    self.audit_focus = None;
+                    self.processing.term_hits.clear();
+                    self.processing.term_hit_page = 0;
                     // 手工编辑入处理历史（Phase 2：完整记录手工编辑）。
                     self.record_processing(
                         "手工编辑",
