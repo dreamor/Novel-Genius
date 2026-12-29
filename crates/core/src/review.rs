@@ -463,7 +463,79 @@ const BRACKETS: [(char, char); 10] = [
 
 /// 不规则标点：同一全角标点连续重复（，，/。。等）。
 /// 合法省略号 `……` 与破折号 `——` 不在集合内，天然豁免。
+/// 复杂组合（省略号/破折号变体、点号叠用）另见 [`complex_punct_run`]，同计本类。
 const IRREG_PUNCT: &[char] = &['，', '。', '；', '：', '！', '？'];
+
+/// 复杂组合标点（报告 §8.1）：省略号变体字符集（… 与半角/全角点号混用）。
+const ELLIPSIS_CHARS: &[char] = &['…', '.', '．'];
+/// 复杂组合标点：破折号变体字符集（— ― － – ─ -）。
+const DASH_CHARS: &[char] = &['—', '―', '－', '–', '─', '-'];
+/// 复杂组合标点：句末/句内点号集合，用于邻接叠用检查。
+const TERMINAL_CHARS: &[char] = &['。', '，', '、', '；', '：', '！', '？'];
+
+/// 复杂组合标点 run 是否处于中文语境（run 任一侧紧邻汉字）。
+/// 英文省略号/em dash/连字符（well-known、Hmm…）不受影响。
+fn han_adjacent(cs: &[char], start: usize, end: usize) -> bool {
+    (start > 0 && han(cs[start - 1])) || (end < cs.len() && han(cs[end]))
+}
+
+/// 复杂组合标点检查：从 i 开始的不规范标点 run，返回 run 结束下标；规范则 None。
+/// 规则（保守，只提示不改写）：
+/// - 省略号：纯 `…` run 须恰好 2 个；点号 run ≥3 个或与 `…` 混用须中文语境；
+/// - 破折号：`——`（恰好 2 个 U+2014）豁免；单个 —/混用/其他变体须中文语境；
+///   单个半角连字符歧义太大（连接号/外文名），不提示；
+/// - 点号叠用：两个不同点号邻接（。！/，。/。：等）；`！？`/`？！` 表情叠用豁免，
+///   同字符连续重复由 [`IRREG_PUNCT`] 检查负责。
+fn complex_punct_run(cs: &[char], i: usize) -> Option<usize> {
+    let c = cs[i];
+    if TERMINAL_CHARS.contains(&c) {
+        let n = *cs.get(i + 1)?;
+        if TERMINAL_CHARS.contains(&n) && n != c && !matches!((c, n), ('！', '？') | ('？', '！'))
+        {
+            return Some(i + 2);
+        }
+        return None;
+    }
+    if ELLIPSIS_CHARS.contains(&c) {
+        // 只在 run 起点检查，避免把合法「……」的第二个字符当作单个 …。
+        if i > 0 && ELLIPSIS_CHARS.contains(&cs[i - 1]) {
+            return None;
+        }
+        let mut j = i;
+        while j < cs.len() && ELLIPSIS_CHARS.contains(&cs[j]) {
+            j += 1;
+        }
+        let run = &cs[i..j];
+        if run.iter().all(|&ch| ch == '…') {
+            // 纯省略号：标准写法恰好 2 个；中文语境的单个/3 个以上才提示。
+            return (run.len() != 2 && han_adjacent(cs, i, j)).then_some(j);
+        }
+        // 点号 run 或混用：中文语境且（≥3 个点号或含 …）才提示。
+        if han_adjacent(cs, i, j) && (run.len() >= 3 || run.contains(&'…')) {
+            return Some(j);
+        }
+        return None;
+    }
+    if DASH_CHARS.contains(&c) {
+        // 只在 run 起点检查，避免把合法「——」的第二个字符当作单个 —。
+        if i > 0 && DASH_CHARS.contains(&cs[i - 1]) {
+            return None;
+        }
+        let mut j = i;
+        while j < cs.len() && DASH_CHARS.contains(&cs[j]) {
+            j += 1;
+        }
+        let run = &cs[i..j];
+        if run.len() == 2 && run.iter().all(|&ch| ch == '—') {
+            return None;
+        }
+        if run.len() == 1 && run[0] == '-' {
+            return None;
+        }
+        return han_adjacent(cs, i, j).then_some(j);
+    }
+    None
+}
 
 /// 硬回车判定的「句末」集合：句末点号、省略号/破折号及各类闭引号/闭括号。
 /// 行尾是闭引号/闭括号时视为正常收句（真正的句末标点在其内侧）。
@@ -671,6 +743,12 @@ fn scan(text: &str) -> (Vec<Tally>, Vec<(usize, String)>) {
                 while j < cs.len() && cs[j] == c {
                     j += 1;
                 }
+                tallies[I_IRREG].hit(line_no, line);
+                i = j;
+                continue;
+            }
+            // 复杂组合标点（报告 §8.1）：省略号/破折号变体与点号叠用，按段计。
+            if let Some(j) = complex_punct_run(&cs, i) {
                 tallies[I_IRREG].hit(line_no, line);
                 i = j;
                 continue;
