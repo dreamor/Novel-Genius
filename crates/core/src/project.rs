@@ -26,6 +26,43 @@ use std::{
 /// 当前存档格式版本。读取高于此版本的文件会报错，不做向前兼容猜测。
 pub const PROJECT_VERSION: u32 = 1;
 
+/// 附加工作现场（V1 兼容扩展字段，旧存档加载时全部缺省）。
+/// 只保存定义与素材，不保存执行授权：词对/拼音恢复后仍默认停用，
+/// 与规则库「保存定义、恢复须重新授权」的约定一致。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectExtras {
+    /// 错字/敏感词替换对定义（恢复后默认停用）。
+    pub review_pairs: Vec<(String, String)>,
+    /// 拼音→汉字确认词表定义（恢复后默认停用）。
+    pub pinyin_pairs: Vec<(String, String)>,
+    /// 图片封面（打包进存档，跨目录不丢失）。
+    pub cover: Option<ProjectCover>,
+    /// 字体文件路径（轻量引用：打开时存在才加载，缺失明确提示）。
+    pub font_path: Option<String>,
+    /// 电子书主题：simple | webnovel | classic。
+    pub theme: Option<String>,
+    /// EPUB 版本：2 | 3。
+    pub epub_version: Option<u8>,
+    /// 输出格式：epub | mobi | azw3 | all。
+    pub kindle_format: Option<String>,
+    /// 审核问题白名单（按命中行文本精确匹配，扫描时过滤）。
+    pub audit_whitelist: Vec<String>,
+}
+
+impl ProjectExtras {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// 存档内的图片封面：MIME + 原始字节。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCover {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 /// 项目存档。`encoding`/`newline` 用小写标签字符串保存（见 [`encoding_label`]），
 /// 便于人工查看与跨版本演进。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +84,9 @@ pub struct Project {
     /// 可选视图状态（光标/选区/滚动等），由 UI 层自定义结构，核心只透传。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_state: Option<serde_json::Value>,
+    /// 附加工作现场（词对/拼音定义、封面、字体引用、导出配置）。
+    #[serde(default, skip_serializing_if = "ProjectExtras::is_empty")]
+    pub extras: ProjectExtras,
 }
 
 /// 编码 + BOM 状态对应的存档标签。
@@ -146,6 +186,7 @@ impl Project {
             rules,
             plan,
             view_state: None,
+            extras: ProjectExtras::default(),
         }
     }
 
@@ -207,6 +248,28 @@ impl Project {
         }
     }
 
+    /// 插图等资源的基准目录：优先使用存档记录的源 TXT 所在目录（仍存在时），
+    /// 否则退回项目文件所在目录。项目另存到其他目录后，资源解析不随存档漂移。
+    /// 桌面、CLI 与批处理共用本方法，避免同一项目在不同入口得到不同插图结果。
+    pub fn resource_base(&self, project_path: &Path) -> PathBuf {
+        if let Some(dir) = self
+            .source_path
+            .as_deref()
+            .map(Path::new)
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if dir.is_dir() {
+                return dir.to_path_buf();
+            }
+        }
+        project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     /// 拼接书籍文本并按存档记录的源换行还原（LF 规范文本 → 源风格）。
     pub fn source_text(&self) -> Result<String> {
         Ok(text::restore_newline(
@@ -221,9 +284,11 @@ impl Project {
     }
 
     pub fn from_json(s: &str) -> Result<Self> {
-        let project: Self =
+        let mut project: Self =
             serde_json::from_str(s).map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))?;
         project.validate()?;
+        // 旧存档无章节 ID：加载时补齐，折叠等跨修订引用才稳定。
+        project.book.ensure_ids();
         Ok(project)
     }
 }
@@ -375,6 +440,70 @@ fn recoveries_in(dir: &Path) -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
+/// 恢复存档摘要：只读文件头与属性，不加载全书正文，供列表展示。
+#[derive(Debug, Clone)]
+pub struct RecoveryInfo {
+    pub path: PathBuf,
+    /// 从存档头部解析的书名（解析失败为 None，仍显示文件名）。
+    pub title: Option<String>,
+    pub modified: Option<std::time::SystemTime>,
+    pub bytes: u64,
+}
+
+/// 列出恢复候选的摘要（新→旧）。标题取 JSON 头部 `"title"` 字段
+/// （书稿正文之前），避免为展示列表读取几十 MB 的全文。
+pub fn recovery_infos() -> Vec<RecoveryInfo> {
+    summarize_recoveries(recoveries())
+}
+
+fn summarize_recoveries(paths: Vec<PathBuf>) -> Vec<RecoveryInfo> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let meta = fs::metadata(&path).ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let title = fs::File::open(&path).ok().and_then(|mut f| {
+                use std::io::Read;
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = f.read(&mut buf).ok()?;
+                let head = String::from_utf8_lossy(&buf[..n]);
+                parse_head_title(&head)
+            });
+            RecoveryInfo {
+                path,
+                title,
+                modified,
+                bytes,
+            }
+        })
+        .collect()
+}
+
+/// 从存档 JSON 头部提取 book.title；只处理字符串转义，不做完整解析。
+fn parse_head_title(head: &str) -> Option<String> {
+    let key = head.find("\"title\"")?;
+    let rest = &head[key + "\"title\"".len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
 /// 最近文件列表路径。
 pub fn recent_path() -> Option<std::path::PathBuf> {
     config_dir().map(|d| d.join("recent.json"))
@@ -419,6 +548,7 @@ mod tests {
             replacement: Some("乙".into()),
             enabled: true,
             legacy: false,
+            group: String::new(),
         });
         rules.literals.push("广告".into());
         let meta = EncodingMeta {
@@ -614,6 +744,82 @@ mod tests {
             assert!(restored.plan.apply(&mut restored.book).is_err());
             assert_eq!(restored.book, p.book);
         }
+    }
+
+    #[test]
+    fn extras_round_trip_and_old_projects_default_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = sample();
+        p.extras.review_pairs = vec![("自已".into(), "自己".into())];
+        p.extras.pinyin_pairs = vec![("dēng".into(), "灯".into())];
+        p.extras.cover = Some(ProjectCover {
+            mime: "image/png".into(),
+            bytes: vec![1, 2, 3],
+        });
+        p.extras.font_path = Some("/tmp/字体.ttf".into());
+        p.extras.theme = Some("webnovel".into());
+        p.extras.epub_version = Some(3);
+        p.extras.kindle_format = Some("mobi".into());
+        let path = dir.path().join("extras.ngproj");
+        p.save(&path).unwrap();
+        let back = Project::load(&path).unwrap();
+        assert_eq!(back.extras, p.extras);
+        // 旧存档（无 extras 字段）加载缺省为空，不报错。
+        let mut old = serde_json::to_value(sample()).unwrap();
+        old.as_object_mut().unwrap().remove("extras");
+        let old_path = dir.path().join("old.ngproj");
+        fs::write(&old_path, old.to_string()).unwrap();
+        let loaded = Project::load(&old_path).unwrap();
+        assert!(loaded.extras.is_empty());
+        // 空 extras 不写入 JSON（保持旧格式字节兼容）。
+        let json = sample().to_json().unwrap();
+        assert!(!json.contains("extras"));
+    }
+
+    #[test]
+    fn resource_base_prefers_recorded_source_dir_then_project_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let books = tmp.path().join("books");
+        let projects = tmp.path().join("projects");
+        fs::create_dir_all(&books).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        let source = books.join("a.txt");
+        fs::write(&source, "第1章\n甲\n").unwrap();
+        let mut p = sample();
+        p.source_path = Some(source.display().to_string());
+        let proj_file = projects.join("a.ngproj");
+        // 项目另存到其他目录后，插图仍以记录的源 TXT 目录解析。
+        assert_eq!(p.resource_base(&proj_file), books);
+        // 源目录已不存在时退回项目文件所在目录。
+        fs::remove_file(&source).unwrap();
+        fs::remove_dir(&books).unwrap();
+        assert_eq!(p.resource_base(&proj_file), projects);
+        // 未记录源路径时直接使用项目目录。
+        p.source_path = None;
+        assert_eq!(p.resource_base(&proj_file), projects);
+    }
+
+    #[test]
+    fn recovery_infos_show_title_without_loading_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        let mut p = sample();
+        p.book.title = "恢复的书名".into();
+        recovery.save(0, &p).unwrap();
+        let infos = summarize_recoveries(recoveries_in(dir.path()));
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].title.as_deref(), Some("恢复的书名"));
+        assert!(infos[0].bytes > 0);
+        assert!(infos[0].modified.is_some());
+        // 头部解析支持转义；损坏文件不 panic，标题为 None。
+        assert_eq!(
+            parse_head_title(r#"{"book": {"title": "甲\"乙\\丙"}}"#),
+            Some("甲\"乙\\丙".to_owned())
+        );
+        assert_eq!(parse_head_title("{ broken"), None);
+        fs::write(dir.path().join("recovery-坏.ngproj"), "{").unwrap();
+        let infos = summarize_recoveries(recoveries_in(dir.path()));
+        assert!(infos.iter().any(|i| i.title.is_none()));
     }
 
     #[test]

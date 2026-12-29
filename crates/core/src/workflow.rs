@@ -373,14 +373,40 @@ fn check_txt(book: &OwnedBook, text: &str) -> TxtRoundTrip {
     }
 }
 
-fn convert_and_check(exe: &Path, epub: &Path, dest: &Path, format: KindleFormat) -> Result<()> {
-    kindle::calibre::convert_epub(exe, epub, dest, format)?;
+fn convert_and_check(
+    exe: &Path,
+    epub: &Path,
+    dest: &Path,
+    format: KindleFormat,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    kindle::calibre::convert_epub_controlled(
+        exe,
+        epub,
+        dest,
+        format,
+        cancel,
+        kindle::calibre::DEFAULT_TIMEOUT,
+    )?;
     let info =
         kindle::inspect(&fs::read(dest)?).map_err(|e| Error::Book(format!("容器复查失败：{e}")))?;
     if info.format != format {
         return Err(Error::Book("实际版本与请求不符".into()));
     }
     Ok(())
+}
+
+/// 单本书的发布进度。失败重试复用同一输出目录：已完成的阶段不重做，
+/// 只重跑失败阶段（如仅 AZW3 转换失败时，不重新读取、整理和打包整本书）。
+#[derive(Default)]
+pub struct PublishProgress {
+    dir_created: bool,
+    txt_checked: bool,
+    pub epub_done: bool,
+    pub formats_done: Vec<KindleFormat>,
+    txt_roundtrip: Option<TxtRoundTrip>,
+    warnings: Vec<String>,
+    verified: BTreeMap<&'static str, &'static str>,
 }
 
 impl Outcome {
@@ -392,61 +418,97 @@ impl Outcome {
         converter: Option<&Path>,
         options: &ExportOptions,
     ) -> Result<()> {
-        if let Some(parent) = dir.parent() {
-            fs::create_dir_all(parent)?;
+        self.publish_staged(
+            dir,
+            formats,
+            converter,
+            options,
+            &mut PublishProgress::default(),
+            None,
+        )
+    }
+
+    /// 与 [`Outcome::publish`] 相同，但按 `progress` 跳过已完成阶段：
+    /// 首次调用独占创建目录；重试沿用同一目录，TXT/EPUB 已发布则不重写，
+    /// 已转换成功的格式不再转换。每次尝试结束都覆盖更新 report.json。
+    /// `cancel` 置位后终止当前外部转换并保留已发布产物。
+    pub fn publish_staged(
+        &self,
+        dir: &Path,
+        formats: &[KindleFormat],
+        converter: Option<&Path>,
+        options: &ExportOptions,
+        progress: &mut PublishProgress,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        if !progress.dir_created {
+            if let Some(parent) = dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::create_dir(dir)?;
+            progress.dir_created = true;
         }
-        fs::create_dir(dir)?;
-        let mut verified = BTreeMap::new();
-        let mut warnings = Vec::new();
-        let mut txt_roundtrip = None;
         let result = (|| -> Result<()> {
-            let txt = self.book.to_text();
-            let path = dir.join("book.txt");
-            write_new(&path, txt.as_bytes())?;
-            let read = fs::read_to_string(&path)?;
-            if read != txt {
-                return Err(Error::Book("TXT 回读内容不符".into()));
-            }
-            drop(txt);
-            verified.insert("book.txt", "UTF-8 逐字节回读");
-            let check = check_txt(&self.book, &read);
-            if !check.boundaries_match {
-                warnings.push(format!(
-                    "TXT 默认分章（{} 章）未还原已确认的标题与正文边界（{} 章），电子书仍沿用已确认结构。",
-                    check.default_chapters, self.book.chapters.len()
-                ));
-            }
-            txt_roundtrip = Some(check);
-            if !formats.is_empty() {
-                if self.report.author_missing {
-                    warnings.push(
-                        "未填写作者，Kindle 可能显示 Unknown。可用 --author 指定署名。".into(),
-                    );
+            if !progress.txt_checked {
+                let txt = self.book.to_text();
+                let path = dir.join("book.txt");
+                write_new(&path, txt.as_bytes())?;
+                let read = fs::read_to_string(&path)?;
+                if read != txt {
+                    return Err(Error::Book("TXT 回读内容不符".into()));
                 }
-                let zero_width = read.matches('\u{200b}').count();
-                if zero_width > 0 {
-                    warnings.push(format!(
-                        "原文含 {zero_width} 个 U+200B 零宽空格，Kindle 转换或回读时可能丢失。"
+                drop(txt);
+                progress.verified.insert("book.txt", "UTF-8 逐字节回读");
+                let check = check_txt(&self.book, &read);
+                if !check.boundaries_match {
+                    progress.warnings.push(format!(
+                        "TXT 默认分章（{} 章）未还原已确认的标题与正文边界（{} 章），电子书仍沿用已确认结构。",
+                        check.default_chapters, self.book.chapters.len()
                     ));
                 }
-            }
-            drop(read);
-            for warning in &warnings {
-                eprintln!("注意：{warning}");
+                progress.txt_roundtrip = Some(check);
+                if !formats.is_empty() {
+                    if self.report.author_missing {
+                        progress.warnings.push(
+                            "未填写作者，Kindle 可能显示 Unknown。可用 --author 指定署名。".into(),
+                        );
+                    }
+                    let zero_width = read.matches('\u{200b}').count();
+                    if zero_width > 0 {
+                        progress.warnings.push(format!(
+                            "原文含 {zero_width} 个 U+200B 零宽空格，Kindle 转换或回读时可能丢失。"
+                        ));
+                    }
+                }
+                drop(read);
+                for warning in &progress.warnings {
+                    eprintln!("注意：{warning}");
+                }
+                progress.txt_checked = true;
             }
 
             // 只有 EPUB 回读通过才交给 Calibre；每种格式生成后立即独立复查。
-            publication::write_outputs(&self.book.as_book(), dir, &[], None, options)?;
+            if !progress.epub_done {
+                publication::write_outputs(&self.book.as_book(), dir, &[], None, options)?;
+                let epub = dir.join("book.epub");
+                verify::epub(&epub, &self.book, options)?;
+                progress
+                    .verified
+                    .insert("book.epub", "元数据、目录、章节与段落回读");
+                progress.epub_done = true;
+            }
             let epub = dir.join("book.epub");
-            verify::epub(&epub, &self.book, options)?;
-            verified.insert("book.epub", "元数据、目录、章节与段落回读");
             let exe = kindle::calibre::executable(converter);
             let mut failures = Vec::new();
             for &format in formats {
+                if progress.formats_done.contains(&format) {
+                    continue;
+                }
                 let name = publication::filename(format);
-                match convert_and_check(&exe, &epub, &dir.join(name), format) {
+                match convert_and_check(&exe, &epub, &dir.join(name), format, cancel) {
                     Ok(()) => {
-                        verified.insert(name, "仅检查容器结构与版本");
+                        progress.verified.insert(name, "仅检查容器结构与版本");
+                        progress.formats_done.push(format);
                     }
                     Err(e) => failures.push(format!("{name}：{e}")),
                 }
@@ -456,16 +518,24 @@ impl Outcome {
             }
             Ok(())
         })();
+        let images =
+            crate::epub::collect_images(&self.book.as_book(), options.image_base.as_deref());
+        let image_report = serde_json::json!({
+            "expected": images.items.len() + images.missing.len(),
+            "embedded": images.items.len(),
+            "missing": images.missing,
+        });
         let json = serde_json::json!({
             "summary": self.report.summary(), "processing": self.report,
-            "verified": verified, "ok": result.is_ok(),
-            "txt_roundtrip": txt_roundtrip, "warnings": warnings,
+            "verified": progress.verified, "ok": result.is_ok(),
+            "txt_roundtrip": progress.txt_roundtrip, "warnings": progress.warnings,
+            "images": image_report,
             "error": result.as_ref().err().map(ToString::to_string),
         });
-        write_new(
-            &dir.join("report.json"),
-            &serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?,
-        )?;
+        // 重试会多次写报告：同目录临时文件原子覆盖，不留半份 JSON。
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?)?;
+        tmp.persist(dir.join("report.json")).map_err(|e| e.error)?;
         result.map_err(|e| Error::Book(format!("{e}；部分产物及报告：{}", dir.display())))
     }
 }
@@ -496,6 +566,114 @@ mod tests {
         assert!(!raw.contains("私有标题"));
         assert_eq!(outcome.book, book);
         assert!(report["verified"]["book.epub"].is_string());
+    }
+
+    #[test]
+    fn publish_rejects_missing_images_and_reports_embedded_counts() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("books");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("image.png"), b"png-bytes").unwrap();
+        let book = OwnedBook::from_text("第1章\n![插图](image.png)\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        // 错误基准目录（如项目另存后误用项目目录）：明确失败并列出缺失引用。
+        let wrong = tmp.path().join("projects");
+        fs::create_dir_all(&wrong).unwrap();
+        let opts = ExportOptions {
+            image_base: Some(wrong),
+            ..ExportOptions::default()
+        };
+        let dir = tmp.path().join("out1");
+        let err = outcome.publish(&dir, &[], None, &opts).unwrap_err();
+        assert!(err.to_string().contains("image.png"), "{err}");
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["images"]["expected"], 1);
+        assert_eq!(report["images"]["embedded"], 0);
+        assert_eq!(report["images"]["missing"][0], "image.png");
+        assert!(!dir.join("book.epub").exists());
+        // 正确基准目录：插图嵌入，预期/实际数量一致。
+        let opts = ExportOptions {
+            image_base: Some(src),
+            ..ExportOptions::default()
+        };
+        let dir = tmp.path().join("out2");
+        outcome.publish(&dir, &[], None, &opts).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["images"]["expected"], 1);
+        assert_eq!(report["images"]["embedded"], 1);
+        assert!(report["images"]["missing"].as_array().unwrap().is_empty());
+        let file = fs::File::open(dir.join("book.epub")).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut html = String::new();
+        zip.by_name("OEBPS/chapter0.html")
+            .unwrap()
+            .read_to_string(&mut html)
+            .unwrap();
+        assert!(
+            html.contains(r#"<img src="images/img0.png" alt="插图"/>"#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn publish_staged_resumes_without_repeating_finished_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let dir = tmp.path().join("out");
+        let options = ExportOptions::default();
+        let mut progress = PublishProgress::default();
+        outcome
+            .publish_staged(&dir, &[], None, &options, &mut progress, None)
+            .unwrap();
+        assert!(progress.epub_done);
+        let epub_bytes = fs::read(dir.join("book.epub")).unwrap();
+        let txt_mtime = fs::metadata(dir.join("book.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        // 转换阶段失败（转换器不存在）：沿用同一目录，TXT/EPUB 不重写。
+        let missing = tmp.path().join("不存在-ebook-convert");
+        let err = outcome
+            .publish_staged(
+                &dir,
+                &[KindleFormat::Kf8],
+                Some(&missing),
+                &options,
+                &mut progress,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("book.azw3"), "{err}");
+        assert_eq!(fs::read(dir.join("book.epub")).unwrap(), epub_bytes);
+        assert_eq!(
+            fs::metadata(dir.join("book.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            txt_mtime
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3); // 仅 txt/epub/report，转换临时文件已清理
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        // 失败阶段补齐后（此处去掉 Kindle 格式）同一进度可直接完成。
+        outcome
+            .publish_staged(&dir, &[], None, &options, &mut progress, None)
+            .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], true);
     }
 
     #[test]

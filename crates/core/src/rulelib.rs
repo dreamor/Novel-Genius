@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleEntry {
     pub name: String,
     pub pattern: String,
@@ -17,9 +17,12 @@ pub struct RuleEntry {
     pub enabled: bool,
     #[serde(default)]
     pub legacy: bool,
+    /// 用户分组标签（空=未分组）；仅用于组织与过滤，不影响执行。
+    #[serde(default)]
+    pub group: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleLibrary {
     #[serde(default)]
     pub rules: Vec<RuleEntry>,
@@ -42,6 +45,7 @@ impl From<Rule> for RuleEntry {
             replacement,
             enabled: false,
             legacy: rule.dialect == Dialect::TxtFormat,
+            group: String::new(),
         }
     }
 }
@@ -132,9 +136,88 @@ impl RuleLibrary {
     }
 }
 
+/// 规则方案目录（config_dir/rule-profiles）。
+pub fn rule_profiles_dir() -> Option<std::path::PathBuf> {
+    crate::project::config_dir().map(|d| d.join("rule-profiles"))
+}
+
+/// 方案名清洗：拒绝空名与路径字符，防目录穿越。
+fn sanitize_profile_name(name: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty()
+        || n == "."
+        || n == ".."
+        || n.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+    {
+        return Err(Error::Book("方案名不能为空或含路径字符".into()));
+    }
+    Ok(n.to_owned())
+}
+
+/// 列出已保存的规则方案名（排序）。
+pub fn list_rule_profiles() -> Vec<String> {
+    let Some(dir) = rule_profiles_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+            {
+                p.file_stem().map(|s| s.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// 保存规则方案（覆盖同名）。
+pub fn save_rule_profile(name: &str, rules: &RuleLibrary) -> Result<()> {
+    let dir = rule_profiles_dir().ok_or_else(|| Error::Book("无法确定配置目录".into()))?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.json", sanitize_profile_name(name)?));
+    std::fs::write(path, rules.to_json()?)?;
+    Ok(())
+}
+
+/// 加载规则方案。这是用户显式切换到自己保存的方案，保留其启用状态；
+/// 与「导入外部文件默认关闭」（[`RuleLibrary::from_json`]）的安全语义区分。
+pub fn load_rule_profile(name: &str) -> Result<RuleLibrary> {
+    let dir = rule_profiles_dir().ok_or_else(|| Error::Book("无法确定配置目录".into()))?;
+    let path = dir.join(format!("{}.json", sanitize_profile_name(name)?));
+    let s = std::fs::read_to_string(&path)?;
+    serde_json::from_str(&s).map_err(|e| Error::Book(format!("规则方案 JSON 无效: {e}")))
+}
+
+/// 删除规则方案。
+pub fn delete_rule_profile(name: &str) -> Result<()> {
+    let dir = rule_profiles_dir().ok_or_else(|| Error::Book("无法确定配置目录".into()))?;
+    let path = dir.join(format!("{}.json", sanitize_profile_name(name)?));
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_name_rejects_empty_and_path_chars() {
+        assert!(sanitize_profile_name("我的方案").is_ok());
+        for bad in [
+            "", "  ", ".", "..", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b",
+        ] {
+            assert!(sanitize_profile_name(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn imported_rules_require_explicit_enablement() {
         let mut lib = RuleLibrary::default();

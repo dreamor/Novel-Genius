@@ -110,7 +110,8 @@ impl Default for BatchControl {
 
 /// 完整批处理：在 [`run_with_pairs`] 基础上支持用户拼音词表、协作取消与失败重试
 /// （见 [`BatchControl`]）。规则只编译一次；输入只读；单文件失败/取消只记入报告，
-/// 不 panic、不中断整批。
+/// 不 panic、不中断整批。每本书只分配一个输出目录，重试按阶段续跑（见
+/// [`crate::workflow::PublishProgress`]），不重复生成半成品目录。
 pub fn run_controlled(
     job: &BatchJob,
     converter: Option<&Path>,
@@ -124,6 +125,15 @@ pub fn run_controlled(
     let mut reports = Vec::with_capacity(total);
     let workflow =
         Workflow::new(plan, &job.rules, pairs).map(|flow| flow.with_pinyin(control.pinyin.clone()));
+    // 转换器缺失是确定性错误：整批立即失败，不逐本尝试、不重试、不产出半成品。
+    let converter_missing = (!job.formats.is_empty()
+        && crate::kindle::calibre::locate(converter).is_none())
+    .then(|| {
+        format!(
+            "未找到 Calibre 转换器 ebook-convert（指定路径：{}）。请安装 Calibre 或指定正确路径；仅导出 EPUB 可去掉 Kindle 格式。",
+            converter.map_or_else(|| "自动探测".to_owned(), |p| p.display().to_string())
+        )
+    });
     for (i, input) in job.inputs.iter().enumerate() {
         if control.cancel.load(AtomicOrdering::Relaxed) {
             for remaining in &job.inputs[i..] {
@@ -138,18 +148,41 @@ pub fn run_controlled(
         }
         let file = input.display().to_string();
         progress(i, total, &file);
-        let run_once = || match &workflow {
-            Ok(flow) => process_one(input, job, flow, converter, options),
-            Err(e) => Err(Error::Edit(e.to_string())),
-        };
-        let mut result = run_once();
+        if let Some(message) = &converter_missing {
+            reports.push(BatchReport {
+                file,
+                ok: false,
+                message: message.clone(),
+                chapters: 0,
+            });
+            continue;
+        }
+        let mut state = BookState::default();
+        let mut result = attempt_one(
+            input,
+            job,
+            &workflow,
+            converter,
+            options,
+            &mut state,
+            &control.cancel,
+        );
         let mut attempt = 0;
         while result.is_err()
             && attempt < control.retries
             && !control.cancel.load(AtomicOrdering::Relaxed)
+            && matches!(&result, Err(e) if !deterministic_error(e))
         {
             attempt += 1;
-            result = run_once();
+            result = attempt_one(
+                input,
+                job,
+                &workflow,
+                converter,
+                options,
+                &mut state,
+                &control.cancel,
+            );
         }
         match result {
             Ok((chapters, message)) => reports.push(BatchReport {
@@ -171,6 +204,80 @@ pub fn run_controlled(
         }
     }
     reports
+}
+
+/// 确定性错误：重试必然得到同样结果（编码损坏、规则编译失败、转换器无法启动、
+/// 插图缺失、编辑冲突等），直接报告用户，不消耗重试次数。
+fn deterministic_error(e: &Error) -> bool {
+    match e {
+        Error::Encoding(_) | Error::Import { .. } | Error::RegexCompile { .. } | Error::Edit(_) => {
+            true
+        }
+        Error::Book(m) => {
+            m.contains("规则编译失败") || m.contains("无法启动") || m.contains("插图无法嵌入")
+        }
+        _ => false,
+    }
+}
+
+/// 单本书的跨尝试状态：整理结果与输出目录只产生一次，发布进度按阶段累积。
+#[derive(Default)]
+struct BookState {
+    outcome: Option<crate::workflow::Outcome>,
+    dir: Option<PathBuf>,
+    publish: crate::workflow::PublishProgress,
+}
+
+/// 一次尝试：未完成的阶段才执行。读取/解码/整理只做一次；输出目录只分配一次；
+/// TXT/EPUB/各格式按 [`crate::workflow::PublishProgress`] 跳过已完成部分。
+fn attempt_one(
+    input: &Path,
+    job: &BatchJob,
+    workflow: &Result<Workflow>,
+    converter: Option<&Path>,
+    options: &ExportOptions,
+    state: &mut BookState,
+    cancel: &AtomicBool,
+) -> Result<(usize, String)> {
+    if state.outcome.is_none() {
+        let flow = workflow.as_ref().map_err(|e| Error::Edit(e.to_string()))?;
+        let bytes = fs::read(input)?;
+        let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
+        let normalized = text::normalize_to_lf(&decoded);
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "book".to_owned());
+        let (title, author) = publication::suggest_metadata(&stem, &normalized);
+        let owned = OwnedBook::from_text(&normalized, &title, author.as_deref(), None)?;
+        state.outcome = Some(flow.run(owned)?);
+    }
+    let outcome = state.outcome.as_ref().expect("outcome prepared");
+    let chapters = outcome.book.chapters.len();
+    let summary = outcome.report.summary();
+    if !job.export_epub && job.formats.is_empty() {
+        return Ok((chapters, format!("校对完成（未导出），{summary}")));
+    }
+    if state.dir.is_none() {
+        let stem = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "book".to_owned());
+        state.dir = Some(fresh_output_dir(&job.out_dir, &stem));
+    }
+    let dir = state.dir.as_ref().expect("dir allocated");
+    // 插图相对路径以该输入文件所在目录解析。
+    let mut options = options.clone();
+    options.image_base = input.parent().map(Path::to_path_buf);
+    outcome.publish_staged(
+        dir,
+        &job.formats,
+        converter,
+        &options,
+        &mut state.publish,
+        Some(cancel),
+    )?;
+    Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
 }
 
 /// 文件名自然排序：数字段按数值比较（「第2章」<「第10章」），其余按字符；
@@ -212,19 +319,60 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 /// 把输入路径展开为去重、自然排序的 TXT 文件列表：目录按 `recursive` 递归收集，
 /// 文件直接纳入；仅保留 `.txt`（不区分大小写）。输入不存在时报错。
+///
+/// 这是不掌握输出目录的兼容入口。导出批处理应使用
+/// [`collect_inputs_with_output`]，避免把上一轮 `book.txt` 当作新输入。
 pub fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>> {
+    collect_inputs_inner(inputs, recursive, None)
+}
+
+/// 与 [`collect_inputs`] 相同，但排除当前输出目录及其全部子目录。
+///
+/// 输入目录与输出目录相同、输入位于输出目录内，或目录通过符号链接指向输出目录时，
+/// 都不会收集其中的 TXT。另外，直接传入输出目录内的文件也会被排除。
+/// `out_dir` 应传本次 [`BatchJob::out_dir`]，而不是某本书的动态输出子目录。
+pub fn collect_inputs_with_output(
+    inputs: &[PathBuf],
+    recursive: bool,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    collect_inputs_inner(inputs, recursive, Some(out_dir))
+}
+
+fn collect_inputs_inner(
+    inputs: &[PathBuf],
+    recursive: bool,
+    out_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let out_dir = out_dir.map(normalized_path);
     let mut files = Vec::new();
     let mut visited = std::collections::HashSet::new();
     for input in inputs {
-        if input.is_dir() {
-            collect_dir(input, recursive, &mut files, &mut visited)?;
+        if out_dir
+            .as_deref()
+            .is_some_and(|out| normalized_path(input).starts_with(out))
+        {
+            continue;
+        } else if input.is_dir() {
+            collect_dir(
+                input,
+                recursive,
+                &mut files,
+                &mut visited,
+                out_dir.as_deref(),
+            )?;
         } else if input.is_file() {
             files.push(input.clone());
         } else {
             return Err(Error::Book(format!("输入不存在：{}", input.display())));
         }
     }
-    files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")));
+    files.retain(|p| {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+            && out_dir
+                .as_deref()
+                .is_none_or(|out| !normalized_path(p).starts_with(out))
+    });
     files.sort_by(|a, b| {
         let an = a
             .file_name()
@@ -245,9 +393,13 @@ fn collect_dir(
     recursive: bool,
     out: &mut Vec<PathBuf>,
     visited: &mut std::collections::HashSet<PathBuf>,
+    out_dir: Option<&Path>,
 ) -> Result<()> {
     // 以规范路径去重，防止符号链接环导致无限递归。
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if out_dir.is_some_and(|out| canon.starts_with(out)) {
+        return Ok(());
+    }
     if !visited.insert(canon) {
         return Ok(());
     }
@@ -255,7 +407,7 @@ fn collect_dir(
         let path = entry?.path();
         if path.is_dir() {
             if recursive {
-                collect_dir(&path, true, out, visited)?;
+                collect_dir(&path, true, out, visited, out_dir)?;
             }
         } else if path.is_file() {
             out.push(path);
@@ -264,39 +416,35 @@ fn collect_dir(
     Ok(())
 }
 
-/// 单文件流程。返回 (章数, 结果说明)。输入只读。
-fn process_one(
-    input: &Path,
-    job: &BatchJob,
-    flow: &Workflow,
-    converter: Option<&Path>,
-    options: &ExportOptions,
-) -> Result<(usize, String)> {
-    let bytes = fs::read(input)?;
-    let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
-    let normalized = text::normalize_to_lf(&decoded);
-    let stem = input
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "book".to_owned());
-    let (title, author) = publication::suggest_metadata(&stem, &normalized);
-    let owned = OwnedBook::from_text(&normalized, &title, author.as_deref(), None)?;
-    let outcome = flow.run(owned)?;
-    let chapters = outcome.book.chapters.len();
-    let summary = outcome.report.summary();
-    if !job.export_epub && job.formats.is_empty() {
-        return Ok((chapters, format!("校对完成（未导出），{summary}")));
+/// 已有路径用真实路径比较；尚不存在的输出目录则至少消除相对路径和 `.`/`..`，
+/// 保证下一轮创建产物后能与前一次的绝对路径判断保持一致。
+fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
     }
-    let dir = fresh_output_dir(&job.out_dir, &stem);
-    // 插图相对路径以该输入文件所在目录解析。
-    let mut options = options.clone();
-    options.image_base = input.parent().map(Path::to_path_buf);
-    outcome.publish(&dir, &job.formats, converter, &options)?;
-    Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
 /// 选择不存在的输出子目录：`out_dir/<stem>` 已占用时依次尝试 `-2`、`-3`…
 /// `publication::export` 自身还会再次拒绝已存在目录，竞争窗口内也不会覆盖。
+/// 每本书只在首次尝试时分配一次；失败重试沿用同一目录续跑失败阶段。
 fn fresh_output_dir(out_dir: &Path, stem: &str) -> PathBuf {
     let base = out_dir.join(stem);
     if !base.exists() {
@@ -337,6 +485,7 @@ mod tests {
             replacement: Some("您好".into()),
             enabled: true,
             legacy: false,
+            group: String::new(),
         });
         rules
     }
@@ -461,6 +610,7 @@ mod tests {
             replacement: Some("x".into()),
             enabled: true,
             legacy: false,
+            group: String::new(),
         });
         let out_dir = tmp.path().join("out");
         let job = BatchJob {
@@ -536,6 +686,156 @@ mod tests {
         assert_eq!(deep[2].file_name().unwrap(), "第10章.txt");
         // 不存在报错
         assert!(collect_inputs(&[tmp.path().join("无")], false).is_err());
+    }
+
+    #[test]
+    fn collect_inputs_with_output_excludes_same_nested_and_direct_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("books");
+        let source = root.join("原稿");
+        let out = root.join("输出");
+        let nested = out.join("书名").join("更深层");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        let original = write_input(&source, "原稿.txt");
+        let previous = nested.join("previous.txt");
+        write_input(&out.join("书名"), "book.txt");
+        fs::write(&previous, "第1章\n旧产物\n").unwrap();
+        let mut similar_prefix = out.as_os_str().to_owned();
+        similar_prefix.push("-旧版");
+        let similar_prefix = PathBuf::from(similar_prefix);
+        fs::create_dir_all(&similar_prefix).unwrap();
+        let sibling = write_input(&similar_prefix, "另一本.txt");
+
+        let files = collect_inputs_with_output(std::slice::from_ref(&root), true, &out).unwrap();
+        assert_eq!(files, vec![original, sibling]);
+        assert!(
+            collect_inputs_with_output(std::slice::from_ref(&out), true, &out)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            collect_inputs_with_output(std::slice::from_ref(&nested), true, &out)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(collect_inputs_with_output(&[previous], true, &out)
+            .unwrap()
+            .is_empty());
+
+        // 相同真实路径即使写法不同，也不能绕过输出目录排除。
+        let equivalent = root.join("原稿").join("..").join("输出");
+        assert!(collect_inputs_with_output(&[equivalent], true, &out)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn recursive_batches_with_output_do_not_grow_inputs_over_three_rounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("books");
+        let source = root.join("原稿");
+        fs::create_dir_all(&source).unwrap();
+        let original = write_input(&source, "原稿.txt");
+        let out = root.join("输出");
+
+        for round in 1..=3 {
+            let inputs =
+                collect_inputs_with_output(std::slice::from_ref(&root), true, &out).unwrap();
+            assert_eq!(inputs, vec![original.clone()]);
+            let job = BatchJob {
+                inputs,
+                rules: RuleLibrary::default(),
+                out_dir: out.clone(),
+                formats: vec![],
+                export_epub: true,
+            };
+            let reports = run(&job, None, |_, _, _| {});
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].ok, "{}", reports[0].message);
+
+            // 原稿始终只导出一份；旧产物不会被下一轮重新处理。
+            let all_txt = collect_inputs(std::slice::from_ref(&root), true).unwrap();
+            assert_eq!(all_txt.len(), round + 1);
+            let stem = if round == 1 {
+                "原稿".into()
+            } else {
+                format!("原稿-{round}")
+            };
+            assert!(out.join(stem).join("book.txt").exists());
+        }
+    }
+
+    #[test]
+    fn missing_converter_fails_fast_without_retry_or_partial_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = write_input(tmp.path(), "a.txt");
+        let out = tmp.path().join("retry");
+        let job = BatchJob {
+            inputs: vec![input],
+            rules: RuleLibrary::default(),
+            out_dir: out.clone(),
+            formats: vec![KindleFormat::Kf8],
+            export_epub: true,
+        };
+        let reports = run_controlled(
+            &job,
+            Some(&tmp.path().join("不存在-ebook-convert")),
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl {
+                retries: 2,
+                ..BatchControl::default()
+            },
+            |_, _, _| {},
+        );
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].ok);
+        assert!(
+            reports[0].message.contains("Calibre"),
+            "{}",
+            reports[0].message
+        );
+        // 确定性错误不重试，也不生成 a/、a-2/、a-3/ 之类的半成品目录。
+        assert!(
+            !reports[0].message.contains("重试"),
+            "{}",
+            reports[0].message
+        );
+        assert!(!out.exists() || fs::read_dir(&out).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn deterministic_decode_error_is_not_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("坏编码.txt");
+        fs::write(&bad, [0xFF, 0xFE, 0x41]).unwrap();
+        let job = BatchJob {
+            inputs: vec![bad],
+            rules: RuleLibrary::default(),
+            out_dir: tmp.path().join("out"),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports = run_controlled(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl {
+                retries: 3,
+                ..BatchControl::default()
+            },
+            |_, _, _| {},
+        );
+        assert!(!reports[0].ok);
+        assert!(
+            !reports[0].message.contains("重试"),
+            "{}",
+            reports[0].message
+        );
     }
 
     #[test]

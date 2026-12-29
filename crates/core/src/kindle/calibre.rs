@@ -87,12 +87,28 @@ fn command(exe: &Path, input: &Path, output: &Path, format: KindleFormat) -> Com
 }
 
 /// 在目标文件所在目录暂存。只发布通过基本容器校验且与请求格式一致的结果。
-/// 转换失败不删除输入的 EPUB，也不覆盖已有目标。外部转换过程是阻塞式的。
+/// 转换失败不删除输入的 EPUB，也不覆盖已有目标。默认超时 30 分钟、无取消标志。
 pub fn convert_epub(
     exe: &Path,
     epub: &Path,
     destination: &Path,
     format: KindleFormat,
+) -> Result<KindleInfo> {
+    convert_epub_controlled(exe, epub, destination, format, None, DEFAULT_TIMEOUT)
+}
+
+/// 外部转换默认超时：大型书籍转换可能需要数分钟，超时视为失败并保留 EPUB。
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 可管理的转换执行：支持超时与协作取消。超时/取消会终止子进程，
+/// 保留输入 EPUB 与已有目标，错误信息附带转换器 stderr 尾部供诊断。
+pub fn convert_epub_controlled(
+    exe: &Path,
+    epub: &Path,
+    destination: &Path,
+    format: KindleFormat,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
 ) -> Result<KindleInfo> {
     let suffix = if format == KindleFormat::Kf8 {
         "azw3"
@@ -116,15 +132,63 @@ pub fn convert_epub(
         .suffix(&format!(".{suffix}"))
         .tempfile_in(dir)?
         .into_temp_path();
-    let status = command(exe, &source, &temp, format).status().map_err(|e| {
-        Error::Book(format!(
-            "无法启动 {}：{e}。可用 --converter 指定本机 Calibre 的 ebook-convert，或用 --format epub 仅生成 EPUB。",
-            exe.display()
-        ))
-    })?;
+    let mut child = command(exe, &source, &temp, format)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            Error::Book(format!(
+                "无法启动 {}：{e}。可用 --converter 指定本机 Calibre 的 ebook-convert，或用 --format epub 仅生成 EPUB。",
+                exe.display()
+            ))
+        })?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Book(format!(
+                        "Calibre 转换 {format:?} 已取消；EPUB 已保留：{}",
+                        epub.display()
+                    )));
+                }
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Book(format!(
+                        "Calibre 转换 {format:?} 超时（{} 秒）已终止；EPUB 已保留：{}",
+                        timeout.as_secs(),
+                        epub.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                return Err(Error::Book(format!("等待 Calibre 转换失败：{e}")));
+            }
+        }
+    };
     if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            use std::io::Read;
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        let tail: String = stderr
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         return Err(Error::Book(format!(
-            "Calibre 转换 {format:?} 失败：{status}"
+            "Calibre 转换 {format:?} 失败：{status}{}{}",
+            if tail.trim().is_empty() { "" } else { "；" },
+            tail.trim()
         )));
     }
     let info = inspect(&fs::read(&temp)?)
@@ -195,6 +259,58 @@ mod tests {
                 .iter()
                 .any(|p| p.ends_with("/Applications/calibre.app/Contents/MacOS/ebook-convert")));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convert_timeout_and_cancel_kill_child_and_preserve_input() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let input = dir.join("book.epub");
+        fs::write(&input, b"source").unwrap();
+        let exe = dir.join("fake-convert");
+        fs::write(&exe, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = dir.join("book.mobi");
+        // 超时：终止子进程，保留输入，不发布目标。
+        let err = convert_epub_controlled(
+            &exe,
+            &input,
+            &out,
+            KindleFormat::Dual,
+            None,
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("超时"), "{err}");
+        assert!(!out.exists());
+        assert_eq!(fs::read(&input).unwrap(), b"source");
+        // 取消：同样终止并保留输入。
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let err = convert_epub_controlled(
+            &exe,
+            &input,
+            &out,
+            KindleFormat::Dual,
+            Some(&cancel),
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("已取消"), "{err}");
+        assert!(!out.exists());
+        // 暂存文件不残留。
+        assert!(fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().starts_with("ng-convert-")));
     }
 
     #[test]

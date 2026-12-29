@@ -84,6 +84,9 @@ pub(crate) struct ImageItem {
 pub(crate) struct Images {
     pub items: Vec<ImageItem>,
     pub by_path: HashMap<String, usize>,
+    /// 无法嵌入的插图引用（文件缺失/不可读/空文件/格式不支持/无基准目录），
+    /// 按首次出现顺序去重。导出前据此明确报错，不再静默保留字面。
+    pub missing: Vec<String>,
 }
 
 /// 按扩展名给出 EPUB 核心图片 MIME；非核心类型返回 None（保留字面，不嵌入）。
@@ -99,48 +102,83 @@ fn image_mime(path: &Path) -> Option<&'static str> {
 }
 
 /// 扫描全书正文的插图引用，解析存在的核心图片并去重收集。
-/// 相对路径以 `base` 解析；缺失/不支持/读失败的引用不收集（渲染时保留字面文本）。
+/// 相对路径以 `base` 解析；缺失/不支持/读失败的引用记入 `missing`
+/// （渲染时保留字面文本，不丢字；导出入口会先据 `missing` 拒绝成书）。
 pub(crate) fn collect_images(book: &Book<'_>, base: Option<&Path>) -> Images {
     let mut images = Images::default();
     for chapter in &book.chapters {
         let body: &str = chapter.body;
         for cap in IMAGE_REF.captures_iter(body) {
             let raw = cap.get(2).unwrap().as_str();
-            if images.by_path.contains_key(raw) {
+            if images.by_path.contains_key(raw) || images.missing.iter().any(|m| m == raw) {
                 continue;
             }
             let path = Path::new(raw);
             let resolved = if path.is_absolute() {
-                path.to_path_buf()
-            } else if let Some(base) = base {
-                base.join(path)
+                Some(path.to_path_buf())
             } else {
-                continue;
+                base.map(|base| base.join(path))
             };
-            let Some(mime) = image_mime(&resolved) else {
-                continue;
-            };
-            let Ok(bytes) = fs::read(&resolved) else {
-                continue;
-            };
-            if bytes.is_empty() {
-                continue;
-            }
-            let ext = resolved
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("png")
-                .to_ascii_lowercase();
-            let idx = images.items.len();
-            images.items.push(ImageItem {
-                href: format!("images/img{idx}.{ext}"),
-                mime,
-                bytes,
+            let embedded = resolved.and_then(|resolved| {
+                let mime = image_mime(&resolved)?;
+                let bytes = fs::read(&resolved).ok()?;
+                if bytes.is_empty() {
+                    return None;
+                }
+                let ext = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png")
+                    .to_ascii_lowercase();
+                Some((mime, ext, bytes))
             });
-            images.by_path.insert(raw.to_owned(), idx);
+            match embedded {
+                Some((mime, ext, bytes)) => {
+                    let idx = images.items.len();
+                    images.items.push(ImageItem {
+                        href: format!("images/img{idx}.{ext}"),
+                        mime,
+                        bytes,
+                    });
+                    images.by_path.insert(raw.to_owned(), idx);
+                }
+                None => images.missing.push(raw.to_owned()),
+            }
         }
     }
     images
+}
+
+/// 导出前检查：返回无法嵌入的插图引用（缺失/不可读/格式不支持/无基准目录）。
+/// 空列表表示全部插图引用都可嵌入（或正文根本没有插图引用）。
+pub fn missing_images(book: &Book<'_>, base: Option<&Path>) -> Vec<String> {
+    collect_images(book, base).missing
+}
+
+/// 插图资源清单：全部插图引用（去重、按出现顺序）及是否可嵌入，
+/// 供书籍面板展示与导出前核对。
+pub fn image_inventory(book: &Book<'_>, base: Option<&Path>) -> Vec<(String, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for chapter in &book.chapters {
+        for cap in IMAGE_REF.captures_iter(chapter.body) {
+            let raw = cap.get(2).unwrap().as_str();
+            if !seen.insert(raw.to_owned()) {
+                continue;
+            }
+            let path = Path::new(raw);
+            let resolved = if path.is_absolute() {
+                Some(path.to_path_buf())
+            } else {
+                base.map(|b| b.join(path))
+            };
+            let ok = resolved.is_some_and(|p| {
+                image_mime(&p).is_some() && fs::read(&p).map(|b| !b.is_empty()).unwrap_or(false)
+            });
+            out.push((raw.to_owned(), ok));
+        }
+    }
+    out
 }
 
 /// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
@@ -1395,7 +1433,14 @@ mod tests {
         owned.chapters[0].level = 0;
         owned.chapters[2].level = 2;
         let book = owned.as_book();
-        assert_eq!(OwnedBook::from_book(&book), owned);
+        // from_book 会分配新的稳定 ID：逐字与层级一致即可，ID 不参与比较。
+        let round = OwnedBook::from_book(&book);
+        assert_eq!(round.to_text(), owned.to_text());
+        assert_eq!(round.chapters.len(), owned.chapters.len());
+        for (a, b) in round.chapters.iter().zip(&owned.chapters) {
+            assert_eq!(a.level, b.level);
+            assert_eq!(a.title, b.title);
+        }
         for options in [
             ExportOptions {
                 include_ncx: false, // EPUB2 不允许省略 NCX。
@@ -1443,6 +1488,47 @@ mod tests {
         ] {
             assert!(text.contains(label), "遗漏 {label}");
         }
+    }
+
+    #[test]
+    fn image_inventory_lists_all_refs_with_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("有.png"), b"png").unwrap();
+        let owned = crate::model::OwnedBook::from_text(
+            "第1章\n![a](有.png)\n![b](缺.png)\n![a](有.png)\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let inv = image_inventory(&owned.as_book(), Some(tmp.path()));
+        assert_eq!(
+            inv,
+            vec![("有.png".to_owned(), true), ("缺.png".to_owned(), false)]
+        );
+    }
+
+    #[test]
+    fn collect_images_reports_missing_and_unsupported_references() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("有.png"), b"png-bytes").unwrap();
+        fs::write(tmp.path().join("空.png"), b"").unwrap();
+        let owned = crate::model::OwnedBook::from_text(
+            "第1章\n![有](有.png)\n![缺](缺.png)\n![空](空.png)\n![格式](图.webp)\n![有](有.png)\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let book = owned.as_book();
+        let images = collect_images(&book, Some(tmp.path()));
+        assert_eq!(images.items.len(), 1);
+        assert_eq!(images.missing, vec!["缺.png", "空.png", "图.webp"]);
+        // 无基准目录时相对路径全部无法解析，同样逐项列出。
+        assert_eq!(
+            missing_images(&book, None),
+            vec!["有.png", "缺.png", "空.png", "图.webp"]
+        );
     }
 
     #[test]

@@ -206,6 +206,11 @@ impl Field {
         &self.content
     }
 
+    /// 是否正在输入法组字（marked 文本未上屏）。
+    pub fn composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     /// 选区移动、程序化同步（包括多行数据的单行显示）及 IME 组字均不算编辑。
     pub fn committed_change(&self, original: &str) -> Option<&str> {
         (self.marked_range.is_none() && self.value() != first_line(original))

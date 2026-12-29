@@ -8,6 +8,16 @@ fn book(text: &str) -> OwnedBook {
     OwnedBook::from_text(text, "测试", None, None).unwrap()
 }
 
+/// 内容一致比较：稳定 ID 每次解析重新分配，不参与跨解析比较。
+fn same_content(a: &OwnedBook, b: &OwnedBook) -> bool {
+    a.title == b.title
+        && a.author == b.author
+        && a.chapters.len() == b.chapters.len()
+        && a.chapters.iter().zip(&b.chapters).all(|(x, y)| {
+            x.title == y.title && x.heading == y.heading && x.body == y.body && x.level == y.level
+        })
+}
+
 #[test]
 fn auto_export_and_reopen_preserves_heading_and_body_boundaries() {
     let dir = tempfile::tempdir().unwrap();
@@ -19,7 +29,7 @@ fn auto_export_and_reopen_preserves_heading_and_body_boundaries() {
     auto_organize(&mut b).unwrap();
     std::fs::write(&dst, b.to_text()).unwrap();
     let reopened = book(&std::fs::read_to_string(dst).unwrap());
-    assert_eq!(reopened, b);
+    assert!(same_content(&reopened, &b));
     assert_eq!(reopened.chapters.len(), 2);
     assert_eq!(reopened.chapters[0].body.trim(), "第一章正文");
     assert_eq!(reopened.chapters[1].body.trim(), "第二章正文");
@@ -68,7 +78,7 @@ fn confirmed_cuts_preserve_prose_that_looks_like_a_heading() {
         b.to_text(),
         "第1章 开端\n第一章正文\n第2章 出发\n第二章正文\n"
     );
-    assert_eq!(split(&b.to_text()), b);
+    assert!(same_content(&split(&b.to_text()), &b));
 }
 
 #[test]
@@ -80,7 +90,7 @@ fn sorted_eof_with_empty_body_or_final_section_gets_correct_eol() {
             let mut b = book(&input);
             assert_eq!(reorder(&mut b).unwrap(), 2);
             assert_eq!(b.to_text(), expected);
-            assert_eq!(book(&expected), b);
+            assert!(same_content(&book(&expected), &b));
             assert_eq!(reorder(&mut b).unwrap(), 0);
             assert_eq!(b.to_text(), expected);
         }

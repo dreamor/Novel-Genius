@@ -356,3 +356,20 @@ pub fn preset_plan(name: &str) -> Option<Plan> {
         _ => None,
     }
 }
+
+/// 预设对应的电子书样式（报告 5.1 完整制作方案矩阵）。
+/// 保守/智能/Kindle 用简洁样式，网文精校用网文护眼样式。
+pub fn preset_theme(name: &str) -> Option<crate::epub_style::Theme> {
+    use crate::epub_style::Theme;
+    match name {
+        "智能整理" | "保守整理" | "Kindle成书" => Some(Theme::Simple),
+        "网文精校" => Some(Theme::Webnovel),
+        _ => None,
+    }
+}
+
+/// 预设是否默认输出 Kindle 格式（报告 5.1）。Kindle成书默认 EPUB+MOBI，
+/// 其余预设默认仅 EPUB（TXT 始终随附）。用户仍可在导出页改格式。
+pub fn preset_kindle(name: &str) -> bool {
+    name == "Kindle成书"
+}

@@ -43,6 +43,7 @@ fn twenty_rules() -> RuleLibrary {
             replacement: repl.map(|s| (*s).to_owned()),
             enabled: true,
             legacy: false,
+            group: String::new(),
         });
     }
     lib
@@ -107,4 +108,71 @@ fn real_book_within_generous_budget() -> Result<(), Box<dyn std::error::Error>> 
 
     assert_eq!(trad.chars().count(), whole.chars().count());
     Ok(())
+}
+
+/// 合成小说：n 章，每章约 chars_per_chapter 字（含空格/实体/省略号，触发排版）。
+fn synthetic(n_chapters: usize, chars_per_chapter: usize) -> String {
+    let sentence = "他走进房间，看见桌上放着一封信。  窗外下着雨，#28783; 光透过玻璃照进来……\n";
+    let per = sentence.chars().count();
+    let reps = (chars_per_chapter / per).max(1);
+    let mut s = String::with_capacity(n_chapters * chars_per_chapter * 3);
+    for i in 1..=n_chapters {
+        s.push_str(&format!("第{i}章 标题{i}\n"));
+        for _ in 0..reps {
+            s.push_str(sentence);
+        }
+    }
+    s
+}
+
+/// 合成大书基准：分章逐字保真 + 自动整理 + 告警分析计时。上限刻意宽松（debug 可过）。
+fn run_synthetic(label: &str, target_mb: usize) {
+    let chars = target_mb * 1_000_000 / 3;
+    let per_chapter = 3000;
+    let n = chars / per_chapter;
+    let text = synthetic(n, per_chapter);
+    eprintln!("{label}: {} 章 · {:.1} MB", n, text.len() as f64 / 1e6);
+
+    let start = Instant::now();
+    let book = OwnedBook::from_text(&text, "合成书", None, None).unwrap();
+    let split = start.elapsed();
+    eprintln!("分章：{split:?}");
+    assert_eq!(book.chapters.len(), n);
+    assert_eq!(book.to_text(), text, "分章丢字");
+
+    let start = Instant::now();
+    let outcome = Workflow::new(&automation::auto_plan(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book.clone())
+        .unwrap();
+    let organize = start.elapsed();
+    eprintln!("自动整理：{organize:?}");
+    assert!(outcome.report.after.chapters >= n);
+
+    let start = Instant::now();
+    let _ = heading::analyze(&outcome.book);
+    let analyze = start.elapsed();
+    eprintln!("告警分析：{analyze:?}");
+
+    assert!(split.as_secs() < 120, "分章超时：{split:?}");
+    assert!(organize.as_secs() < 600, "整理超时：{organize:?}");
+    assert!(analyze.as_secs() < 120, "告警分析超时：{analyze:?}");
+}
+
+#[test]
+#[ignore = "合成大书基准：cargo test --release -p novel-genius-core --test perf -- --ignored --nocapture"]
+fn synthetic_10mb() {
+    run_synthetic("10MB", 10);
+}
+
+#[test]
+#[ignore = "合成大书基准：cargo test --release -p novel-genius-core --test perf -- --ignored --nocapture"]
+fn synthetic_30mb() {
+    run_synthetic("30MB", 30);
+}
+
+#[test]
+#[ignore = "合成大书基准：cargo test --release -p novel-genius-core --test perf -- --ignored --nocapture"]
+fn synthetic_100mb() {
+    run_synthetic("100MB", 100);
 }

@@ -1,4 +1,5 @@
 //! 全文替换、规则及章节操作都先生成独立快照，确认时只提交一次。
+use super::panels::{button, clickable, note, pager, row};
 use super::*;
 use novel_genius_core::rules::{Pipeline, Rule};
 
@@ -12,6 +13,53 @@ pub(super) struct Preview {
     skipped: std::collections::BTreeMap<usize, core::model::OwnedChapter>,
     metadata_changed: bool,
     selected_before: usize,
+    /// 整理类预览确认提交后记入 last_organize，供重复执行防护。
+    organize: Option<OrganizeRecord>,
+    /// 非结构预览的逐章行级差异段（懒计算缓存），供逐处接受/拒绝。
+    diffs: std::collections::BTreeMap<usize, Vec<DiffSeg>>,
+    /// 已拒绝的差异段（章 -> 段下标）；确认时这些段恢复原文。
+    rejected: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+}
+
+/// 行级差异段：Equal 为两侧共享文本；Change 为一次连续修改（旧/新文本）。
+#[derive(Debug, Clone)]
+pub(super) enum DiffSeg {
+    Equal(String),
+    Change { old: String, new: String },
+}
+
+/// 把行级 diff 归并为共享段与修改段，逐字覆盖两侧文本。
+fn compute_diff(old: &str, new: &str) -> Vec<DiffSeg> {
+    let changes = core::diff::diff_lines(old, new);
+    let mut segs = Vec::new();
+    let mut k = 0;
+    while k < changes.len() {
+        if changes[k].tag == core::diff::ChangeTag::Equal {
+            let start = k;
+            while k < changes.len() && changes[k].tag == core::diff::ChangeTag::Equal {
+                k += 1;
+            }
+            segs.push(DiffSeg::Equal(
+                changes[start..k].iter().map(|c| c.value.clone()).collect(),
+            ));
+        } else {
+            let mut old_s = String::new();
+            let mut new_s = String::new();
+            while k < changes.len() && changes[k].tag != core::diff::ChangeTag::Equal {
+                match changes[k].tag {
+                    core::diff::ChangeTag::Delete => old_s.push_str(&changes[k].value),
+                    core::diff::ChangeTag::Insert => new_s.push_str(&changes[k].value),
+                    core::diff::ChangeTag::Equal => {}
+                }
+                k += 1;
+            }
+            segs.push(DiffSeg::Change {
+                old: old_s,
+                new: new_s,
+            });
+        }
+    }
+    segs
 }
 
 impl Preview {
@@ -24,8 +72,19 @@ impl Preview {
         selected_before: usize,
     ) -> Self {
         let old = &current.book().chapters;
-        let changed = (0..old.len().max(next.chapters.len()))
-            .filter(|&i| old.get(i) != next.chapters.get(i))
+        // 按稳定章节 ID 比较（报告 4.2 问题四）：删除/移动中间章节后，
+        // 仅位置平移而内容未变的章节不再被误标为「有变化」。
+        let old_by_id: std::collections::HashMap<u64, &core::model::OwnedChapter> =
+            old.iter().map(|c| (c.id, c)).collect();
+        let changed = next
+            .chapters
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| match old_by_id.get(&c.id) {
+                Some(o) => o != c,
+                None => true,
+            })
+            .map(|(i, _)| i)
             .collect();
         Self {
             version: current.revision(),
@@ -38,6 +97,9 @@ impl Preview {
             examples,
             selected_before,
             skipped: Default::default(),
+            organize: None,
+            diffs: Default::default(),
+            rejected: Default::default(),
         }
     }
     pub(super) fn changed_at(&self, i: usize) -> bool {
@@ -69,6 +131,53 @@ impl Preview {
     fn apply(self, doc: &mut Document) -> core::Result<bool> {
         doc.commit(self.version, self.next)
     }
+    /// 懒计算第 i 章的行级差异段（仅非结构预览）。
+    fn ensure_diff(&mut self, i: usize, doc: &Document) {
+        if self.structural || self.diffs.contains_key(&i) {
+            return;
+        }
+        let Some(old) = doc.book().chapters.get(i) else {
+            return;
+        };
+        let Some(new) = self.next.chapters.get(i) else {
+            return;
+        };
+        self.diffs.insert(i, compute_diff(&old.body, &new.body));
+    }
+    /// 拒绝/恢复第 i 章的第 seg 处修改：拒绝段恢复原文，其余保持新文。
+    /// 结构变更、过期预览、已整章跳过的章不支持逐处操作。
+    fn toggle_reject(&mut self, i: usize, seg: usize, doc: &Document) {
+        if self.structural || self.version != doc.revision() || self.skipped.contains_key(&i) {
+            return;
+        }
+        self.ensure_diff(i, doc);
+        let Some(segs) = self.diffs.get(&i) else {
+            return;
+        };
+        if seg >= segs.len() || matches!(segs[seg], DiffSeg::Equal(_)) {
+            return;
+        }
+        let set = self.rejected.entry(i).or_default();
+        if !set.remove(&seg) {
+            set.insert(seg);
+        }
+        // 用差异段重建该章正文：拒绝段取原文，其余取新文。
+        let mut body = String::new();
+        for (k, s) in segs.iter().enumerate() {
+            match s {
+                DiffSeg::Equal(t) => body.push_str(t),
+                DiffSeg::Change { old, new } => {
+                    body.push_str(if set.contains(&k) { old } else { new });
+                }
+            }
+        }
+        if let Some(c) = self.next.chapters.get_mut(i) {
+            c.body = body;
+        }
+    }
+    fn seg_rejected(&self, i: usize, seg: usize) -> bool {
+        self.rejected.get(&i).is_some_and(|s| s.contains(&seg))
+    }
 }
 
 fn search_rule(query: &str, replacement: Option<&str>, regex: bool) -> core::Result<Rule> {
@@ -95,7 +204,7 @@ fn search_rule(query: &str, replacement: Option<&str>, regex: bool) -> core::Res
     })
 }
 
-enum Action {
+pub(crate) enum Action {
     Preview,
     PlanOnly,
     RulesOnly,
@@ -105,29 +214,57 @@ enum Action {
     Export(PathBuf),
 }
 
-fn excerpt(a: &str, b: &str) -> String {
-    let start = a
-        .chars()
-        .zip(b.chars())
-        .take_while(|(x, y)| x == y)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    let pos = a[..start]
-        .char_indices()
-        .rev()
-        .nth(11)
-        .map_or(0, |(i, _)| i);
-    let clip = |s: &str| {
-        s[pos..]
-            .chars()
-            .take(48)
-            .collect::<String>()
-            .replace('\n', "↵")
-            .replace('\t', "⇥")
-            .replace(' ', "·")
-            .replace('　', "□")
-    };
-    format!("原：{}\n新：{}", clip(a), clip(b))
+/// 制作前检查结果。级别：0=通过，1=风险需用户确认，2=阻断错误。
+pub(crate) struct ExportCheck {
+    pub dir: PathBuf,
+    pub lines: Vec<(u8, String)>,
+}
+
+impl ExportCheck {
+    pub(crate) fn blocked(&self) -> bool {
+        self.lines.iter().any(|(lv, _)| *lv == 2)
+    }
+}
+
+/// 整理结果面板数据：绑定提交时的文档修订与是否真正提交。
+/// 过期结果（文档已有新修改）不再提供「撤销整理」，避免撤掉无关的手工编辑。
+pub(crate) struct OrganizeResult {
+    pub lines: Vec<String>,
+    pub output: Option<PathBuf>,
+    pub revision: u64,
+    pub committed: bool,
+}
+
+/// 「撤销整理」仅在结果对应当前修订、确有提交且可撤销时可用。
+pub(crate) fn result_undo_available(result: &OrganizeResult, doc: &Document, idle: bool) -> bool {
+    idle && result.committed && result.revision == doc.revision() && doc.can_undo()
+}
+
+/// 一次成功提交整理的配置快照。书稿仍处于该修订且配置完全相同时，
+/// 再次执行整理类操作先征求确认——用户自定义规则不一定幂等（甲→甲乙）。
+pub(crate) struct OrganizeRecord {
+    pub revision: u64,
+    pub plan: Plan,
+    pub rules: RuleLibrary,
+    pub pairs: Vec<(String, String)>,
+    pub pinyin: Vec<(String, String)>,
+}
+
+impl OrganizeRecord {
+    pub(crate) fn matches(
+        &self,
+        doc: &Document,
+        plan: &Plan,
+        rules: &RuleLibrary,
+        pairs: &[(String, String)],
+        pinyin: &[(String, String)],
+    ) -> bool {
+        self.revision == doc.revision()
+            && &self.plan == plan
+            && &self.rules == rules
+            && self.pairs == pairs
+            && self.pinyin == pinyin
+    }
 }
 
 impl AppView {
@@ -165,38 +302,67 @@ impl AppView {
         self.report("预览中 · 确认前不会修改正文", cx);
     }
     fn accept(&mut self, cx: &mut Context<Self>) {
-        let (Some(preview), Some(l)) = (self.preview.take(), self.loaded.as_mut()) else {
+        let Some(mut preview) = self.preview.take() else {
+            return;
+        };
+        // 先恢复审核临时方案（结束 self 的可变借用），再取文档提交预览。
+        self.restore_audit_plan(cx);
+        let record = preview.organize.take();
+        let Some(l) = self.loaded.as_mut() else {
             return;
         };
         self.show_original = false;
         match preview.apply(&mut l.doc) {
-            Ok(true) => self.committed("已应用，可撤销", cx),
+            Ok(true) => {
+                if let Some(mut rec) = record {
+                    rec.revision = l.doc.revision();
+                    self.last_organize = Some(rec);
+                }
+                self.committed("已应用，可撤销", cx)
+            }
             Ok(false) => self.report("未修改正文", cx),
             Err(e) => self.report(e.to_string(), cx),
         }
     }
     fn discard(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.preview.take() {
+            self.restore_audit_plan(cx);
             self.show_original = false;
             self.selected = p.selected_before;
             self.refresh(cx);
             self.report("预览已放弃", cx);
         }
     }
-    pub(super) fn preview_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn disable_all_processing(&mut self, plan: Plan, cx: &mut Context<Self>) {
+        self.plan = plan;
+        self.disable_processing_inputs();
+        self.settings_changed(cx);
+    }
+    pub(super) fn disable_processing_inputs(&mut self) {
+        self.rules.disable_all();
+        self.processing.disable_inputs();
+    }
+    pub(super) fn restore_audit_plan(&mut self, cx: &mut Context<Self>) {
+        if let Some(plan) = self.audit_plan_before.take() {
+            self.plan = plan;
+            self.settings_changed(cx);
+        }
+    }
+    pub(super) fn preview_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let i = self.selected;
+        // 懒计算当前章的差异段（仅非结构预览），供逐处接受/拒绝。
+        if let (Some(p), Some(l)) = (&mut self.preview, &self.loaded) {
+            p.ensure_diff(i, &l.doc);
+        }
         let p = self.preview.as_ref().expect("preview");
         let old = self.loaded.as_ref().unwrap().doc.book();
-        let i = self.selected;
         let skip = p.skipped.contains_key(&i);
-        let mut diff = String::new();
-        if let (Some(a), Some(b)) = (old.chapters.get(i), p.next.chapters.get(i)) {
-            if a.heading != b.heading || a.title != b.title {
-                diff = format!("标题：{} → {}\n", a.title, b.title);
+        let title_diff = match (old.chapters.get(i), p.next.chapters.get(i)) {
+            (Some(a), Some(b)) if a.heading != b.heading || a.title != b.title => {
+                Some(format!("标题：{} → {}", a.title, b.title))
             }
-            if a.body != b.body {
-                diff.push_str(&excerpt(&a.body, &b.body));
-            }
-        }
+            _ => None,
+        };
         let mut col = div()
             .flex()
             .flex_col()
@@ -276,8 +442,82 @@ impl AppView {
                 Self::accept,
             ))
             .child(secondary_action(cx, "放弃 / 返回", true, Self::discard));
-        if !diff.is_empty() {
-            col = col.child(div().p_2().bg(rgb(0xfaf2de)).child(diff));
+        if let Some(t) = &title_diff {
+            col = col.child(
+                div()
+                    .p_2()
+                    .bg(rgb(0xfaf2de))
+                    .text_size(px(12.))
+                    .child(t.clone()),
+            );
+        }
+        // 逐处差异：每段显示原文/新文，可单独拒绝或恢复（结构变更须整章确认）。
+        if let Some(segs) = p.diffs.get(&i) {
+            let changes: Vec<usize> = segs
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s, DiffSeg::Change { .. }))
+                .map(|(k, _)| k)
+                .collect();
+            if !changes.is_empty() {
+                col = col.child(note(format!(
+                    "本章 {} 处修改 · 可逐处拒绝/恢复{}",
+                    changes.len(),
+                    if skip {
+                        "（本章已整体跳过）"
+                    } else {
+                        ""
+                    }
+                )));
+                for k in changes.iter().take(40) {
+                    if let Some(DiffSeg::Change { old: o, new: n }) = segs.get(*k) {
+                        let rejected = p.seg_rejected(i, *k);
+                        let clip = |t: &str| -> String {
+                            t.trim_end_matches('\n')
+                                .chars()
+                                .take(60)
+                                .collect::<String>()
+                                .replace('\t', "⇥")
+                        };
+                        let text = format!("− {}\n+ {}", clip(o), clip(n));
+                        let kk = *k;
+                        col = col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(if rejected { 0xf0f0ee } else { 0xfaf2de }))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(17.))
+                                        .whitespace_normal()
+                                        .child(text),
+                                )
+                                .child(row().child(button(
+                                    cx,
+                                    if rejected {
+                                        "恢复此处"
+                                    } else {
+                                        "拒绝此处"
+                                    },
+                                    !p.structural && !skip,
+                                    move |v, cx| {
+                                        if let (Some(p), Some(l)) = (&mut v.preview, &v.loaded) {
+                                            p.toggle_reject(i, kk, &l.doc);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))),
+                        );
+                    }
+                }
+                if changes.len() > 40 {
+                    col = col.child(note("仅显示前 40 处修改。"));
+                }
+            }
         }
         if p.skipped.is_empty() {
             for s in &p.examples {
@@ -304,10 +544,11 @@ impl AppView {
             return;
         };
         self.draft = c.body.clone();
+        self.discard_draft_confirm = false;
         self.editor
             .update(cx, |e, cx| e.set_value(self.draft.clone(), cx));
         self.edit_mode = true;
-        self.report("正在编辑当前章 · 结束编辑前不能换书或切章", cx);
+        self.report("正在编辑当前章 · 切章会自动保存草稿，组字中除外", cx);
     }
     pub(super) fn finish_edit(&mut self, cx: &mut Context<Self>) {
         if !self.edit_mode {
@@ -325,6 +566,7 @@ impl AppView {
         match l.doc.replace_body(self.selected, &body) {
             Ok(_) => {
                 self.edit_mode = false;
+                self.discard_draft_confirm = false;
                 self.draft.clear();
                 self.committed("本章已保存到工作区", cx);
             }
@@ -332,12 +574,27 @@ impl AppView {
         }
     }
     pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        // 草稿与已确认正文不同时，首次点击只提示，再次点击才真正放弃。
+        let dirty = self.loaded.as_ref().is_some_and(|l| {
+            l.doc
+                .book()
+                .chapters
+                .get(self.selected)
+                .is_some_and(|c| text::normalize_to_lf(self.editor.read(cx).value()) != c.body)
+        });
+        if dirty && !self.discard_draft_confirm {
+            self.discard_draft_confirm = true;
+            self.report("草稿尚未保存，再次点击「确认放弃」才会丢弃", cx);
+            return;
+        }
+        self.discard_draft_confirm = false;
         self.edit_mode = false;
         self.draft.clear();
         self.save_recovery(cx);
         self.report("已放弃本章草稿", cx);
     }
     fn committed(&mut self, msg: &str, cx: &mut Context<Self>) {
+        self.project.dirty = true;
         self.refresh(cx);
         self.save_recovery(cx);
         self.report(msg, cx);
@@ -354,7 +611,7 @@ impl AppView {
     }
     pub(super) fn chapter_op(
         &mut self,
-        op: impl FnOnce(&mut OwnedBook) -> core::Result<()>,
+        op: impl FnOnce(&mut OwnedBook) -> core::Result<()> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if !self.idle() {
@@ -363,17 +620,35 @@ impl AppView {
         let Some(l) = &self.loaded else {
             return;
         };
-        let mut next = l.doc.book().clone();
-        match op(&mut next) {
-            Ok(()) => self.start_preview(
-                next,
-                "请核对调整前后的章节和正文，删除或重新切分不得自动确认。".into(),
-                vec![],
-                true,
-                cx,
-            ),
-            Err(e) => self.report(e.to_string(), cx),
-        }
+        // O(1) 快照；全书克隆与操作执行都在后台，UI 主线程不承担大书复制。
+        let snapshot = l.doc.snapshot();
+        let revision = l.doc.revision();
+        self.work(
+            "正在生成章节调整预览…",
+            cx,
+            move || {
+                let mut next = (*snapshot).clone();
+                op(&mut next)?;
+                next.validate_structure()?;
+                Ok(next)
+            },
+            move |v, next, cx| {
+                if v.loaded
+                    .as_ref()
+                    .is_none_or(|l| l.doc.revision() != revision)
+                {
+                    v.report("文档已变化，已取消旧预览", cx);
+                    return;
+                }
+                v.start_preview(
+                    next,
+                    "请核对调整前后的章节和正文，删除或重新切分不得自动确认。".into(),
+                    vec![],
+                    true,
+                    cx,
+                );
+            },
+        );
     }
     pub(super) fn split_chapter(&mut self, cx: &mut Context<Self>) {
         let i = self.selected;
@@ -382,7 +657,7 @@ impl AppView {
             return;
         };
         self.chapter_op(
-            |b| {
+            move |b| {
                 let body = &b.chapters[i].body;
                 let offset = body
                     .split_inclusive('\n')
@@ -397,7 +672,7 @@ impl AppView {
     pub(super) fn rename_chapter(&mut self, cx: &mut Context<Self>) {
         let name = self.rename_field.read(cx).value().to_owned();
         let i = self.selected;
-        self.chapter_op(|b| b.rename(i, &name), cx);
+        self.chapter_op(move |b| b.rename(i, &name), cx);
     }
     /// 树编辑：设置选中章层级（0 卷/1 章/2 节），结构预览确认。
     pub(super) fn set_chapter_level(&mut self, level: u8, cx: &mut Context<Self>) {
@@ -415,7 +690,7 @@ impl AppView {
     pub(super) fn split_inline_titles(&mut self, cx: &mut Context<Self>) {
         let i = self.selected;
         self.chapter_op(
-            |b| {
+            move |b| {
                 let c = b
                     .chapters
                     .get(i)
@@ -442,7 +717,7 @@ impl AppView {
             return;
         };
         let reset = self.reset_volume;
-        self.chapter_op(|b| heading::renumber(b, start, reset), cx);
+        self.chapter_op(move |b| heading::renumber(b, start, reset), cx);
     }
     pub(super) fn reorder_chapters(&mut self, cx: &mut Context<Self>) {
         // 只按已解析章号稳定重排卷内章/回；卷、序/番外与手工边界不动，正文一个字不改。
@@ -478,7 +753,10 @@ impl AppView {
         let remove: Vec<usize> = self.selected_set.iter().copied().collect();
         let count = self.active().map_or(0, |b| b.chapters.len());
         if remove.is_empty() {
-            self.report("请先在目录中多选章节（Cmd 点击切换，Shift 点击选范围）", cx);
+            self.report(
+                format!("请先在目录中多选章节（{}）", multi_select_hint()),
+                cx,
+            );
             return;
         }
         if remove.len() >= count {
@@ -499,7 +777,7 @@ impl AppView {
         let p = self.chapter_pattern.read(cx).value().trim().to_owned();
         let a = self.chapter_additional.read(cx).value().trim().to_owned();
         self.chapter_op(
-            |b| {
+            move |b| {
                 let text = b.to_text();
                 let split = core::chapter::split_with_additional(
                     &text,
@@ -522,38 +800,111 @@ impl AppView {
     pub(super) fn apply_pinyin(&mut self, cx: &mut Context<Self>) {
         self.organize(Action::PinyinOnly, cx);
     }
-    /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与样例，不改正文。
+    /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与可定位问题清单，不改正文。
     pub(super) fn run_audit(&mut self, cx: &mut Context<Self>) {
         let Some(l) = &self.loaded else {
             return;
         };
-        let book = l.doc.book().clone();
+        let book = l.doc.snapshot();
         self.work(
             "快速审核中…",
             cx,
-            move || Ok(core::review::quick_audit(&book.to_text())),
-            |v, findings, cx| {
-                v.audit_fixes = core::review::audit_fixes(&findings);
-                v.audit_findings = findings
+            move || {
+                let findings = core::review::quick_audit(&book.to_text());
+                let hits = core::review::audit_hits(&book);
+                Ok((findings, hits))
+            },
+            |v, (findings, hits), cx| {
+                v.audit.fixes = core::review::audit_fixes(&findings);
+                v.audit.findings = findings
                     .into_iter()
                     .map(|f| (f.label.to_owned(), f.count, f.samples))
                     .collect();
-                let hits: usize = v.audit_findings.iter().map(|(_, n, _)| n).sum();
+                v.audit.hits = hits
+                    .into_iter()
+                    .filter(|h| !v.audit.whitelist.iter().any(|w| w == h.text.trim()))
+                    .collect();
+                v.audit.hit_page = 0;
+                let hits: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
                 v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
             },
+        );
+    }
+    /// 跳到审核问题所在章并近似滚动到命中行。
+    pub(super) fn jump_to_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let (chapter, line, label) = (h.chapter, h.line, h.label);
+        self.select(chapter, cx);
+        self.reading_page = line.saturating_sub(1) / READING_PAGE_LINES;
+        let y = px(64. + 28. * line.saturating_sub(1) as f32 - 120.).max(px(0.));
+        self.content_scroll.set_offset(gpui::point(px(0.), y));
+        self.report(format!("{label} · 第 {} 章 第 {line} 行", chapter + 1), cx);
+    }
+    /// 忽略本次审核问题（仅从当前清单移除，不改正文、不写白名单）。
+    pub(super) fn ignore_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.audit.hits.len() {
+            self.audit.hits.remove(i);
+            self.audit.hit_page = self
+                .audit
+                .hit_page
+                .min(self.audit.hits.len().saturating_sub(1) / 8);
+            cx.notify();
+        }
+    }
+    /// 加入白名单：按命中行文本过滤后续扫描，随项目存档持久化。
+    pub(super) fn whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(h) = self.audit.hits.get(i) {
+            let text = h.text.trim().to_owned();
+            if !text.is_empty() && !self.audit.whitelist.contains(&text) {
+                self.audit.whitelist.push(text);
+            }
+            self.audit.hits.remove(i);
+            self.audit.hit_page = self
+                .audit
+                .hit_page
+                .min(self.audit.hits.len().saturating_sub(1) / 8);
+            self.settings_changed(cx);
+            self.report("已加入审核白名单（后续扫描自动过滤）", cx);
+        }
+    }
+    /// 拼音类命中加入拼音词表：取建议汉字，默认停用，仍须启用并预览确认。
+    pub(super) fn add_pinyin_from_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let pairs = core::review::pinyin_suggestion_pairs(&h.text);
+        if pairs.is_empty() {
+            self.report("该行没有可建议的拼音音节", cx);
+            return;
+        }
+        let mut n = 0;
+        for (syl, han) in pairs {
+            if !self.processing.pinyin_pairs.iter().any(|(k, _)| *k == syl) {
+                self.processing.pinyin_pairs.push((syl, han));
+                n += 1;
+            }
+        }
+        self.settings_changed(cx);
+        self.report(
+            format!("已加入 {n} 对拼音词（默认停用；启用后预览确认才执行）"),
+            cx,
         );
     }
     /// 应用一条审核修复建议：Plan 类打补丁并预览；拼音类导入词表；结构类去重预览。
     pub(super) fn apply_audit_fix(&mut self, label: &'static str, cx: &mut Context<Self>) {
         use novel_genius_core::review::FixKind;
-        let Some(fix) = self.audit_fixes.iter().find(|f| f.label == label).copied() else {
+        let Some(fix) = self.audit.fixes.iter().find(|f| f.label == label).copied() else {
             return;
         };
         match fix.kind {
             FixKind::Plan => {
                 if let Some(apply) = fix.apply {
+                    if self.audit_plan_before.is_none() {
+                        self.audit_plan_before = Some(self.plan.clone());
+                    }
                     apply(&mut self.plan);
-                    self.settings_changed(cx);
                     self.proof_preview(cx);
                 }
             }
@@ -571,13 +922,42 @@ impl AppView {
             self.report("每章字数必须大于 0", cx);
             return;
         }
+        let mode = match self.split_size_mode {
+            1 => core::model::LengthSplitMode::Paragraphs,
+            2 => core::model::LengthSplitMode::Sentences,
+            3 => core::model::LengthSplitMode::Strict,
+            _ => core::model::LengthSplitMode::Lines,
+        };
         self.chapter_op(
-            |b| {
-                *b = OwnedBook::split_by_length(&b.to_text(), &b.title, b.author.as_deref(), n)?;
+            move |b| {
+                *b = OwnedBook::split_by_length_with_mode(
+                    &b.to_text(),
+                    &b.title,
+                    b.author.as_deref(),
+                    n,
+                    mode,
+                )?;
                 Ok(())
             },
             cx,
         );
+    }
+    /// 在编辑器光标处拆章：先保存草稿，再按光标字节偏移拆分（结构预览确认）。
+    pub(super) fn split_at_caret(&mut self, cx: &mut Context<Self>) {
+        if !self.edit_mode {
+            return;
+        }
+        if self.editor.read(cx).composing() {
+            self.report("请先确认输入法组字", cx);
+            return;
+        }
+        let caret = self.editor.read(cx).caret();
+        self.finish_edit(cx);
+        if self.edit_mode {
+            return; // 保存失败（如组字未完成）
+        }
+        let i = self.selected;
+        self.chapter_op(move |b| b.split_at_cursor(i, caret), cx);
     }
     pub(super) fn sandbox_run(&mut self, cx: &mut Context<Self>) {
         let query = self.search_field.read(cx).value();
@@ -588,27 +968,481 @@ impl AppView {
             .unwrap_or_else(|e| e.to_string());
         cx.notify();
     }
+    /// 打开规则编辑器：index=None 新建；Some(i) 编辑第 i 条。
+    pub(super) fn open_rule_editor(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.rule_editor.edit_index = index;
+        self.rule_editor.open = true;
+        let (name, pattern, repl, mode, group) = match index.and_then(|i| self.rules.rules.get(i)) {
+            Some(r) => (
+                r.name.clone(),
+                r.pattern.clone(),
+                r.replacement.clone().unwrap_or_default(),
+                match &r.replacement {
+                    None => 0,
+                    Some(s) if s.is_empty() => 2,
+                    Some(_) => 1,
+                },
+                r.group.clone(),
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                1,
+                self.rule_editor.group_filter.clone(),
+            ),
+        };
+        self.rule_editor.edit_mode = mode;
+        self.rule_editor
+            .name
+            .update(cx, |f, cx| f.set_value(name, cx));
+        self.rule_editor
+            .pattern
+            .update(cx, |f, cx| f.set_value(pattern, cx));
+        self.rule_editor
+            .replacement
+            .update(cx, |f, cx| f.set_value(repl, cx));
+        self.rule_editor
+            .group
+            .update(cx, |f, cx| f.set_value(group, cx));
+        cx.notify();
+    }
+    pub(super) fn close_rule_editor(&mut self, cx: &mut Context<Self>) {
+        self.rule_editor.open = false;
+        cx.notify();
+    }
+    /// 保存当前规则库为命名方案（报告 4.5 多套方案切换）。
+    pub(super) fn save_rule_profile(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .rule_editor
+            .profile_name
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        match core::rulelib::save_rule_profile(&name, &self.rules) {
+            Ok(()) => {
+                self.rule_editor.profiles = core::rulelib::list_rule_profiles();
+                self.report(format!("已保存规则方案「{name}」"), cx);
+            }
+            Err(e) => self.report(e.to_string(), cx),
+        }
+    }
+    /// 切换到已保存方案（保留该方案的启用状态）。
+    pub(super) fn load_rule_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        match core::rulelib::load_rule_profile(&name) {
+            Ok(lib) => {
+                self.rules = lib;
+                self.rule_page = 0;
+                self.rule_editor.conflicts.clear();
+                self.settings_changed(cx);
+                self.report(format!("已切换到规则方案「{name}」"), cx);
+            }
+            Err(e) => self.report(e.to_string(), cx),
+        }
+    }
+    pub(super) fn delete_rule_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        match core::rulelib::delete_rule_profile(&name) {
+            Ok(()) => {
+                self.rule_editor.profiles = core::rulelib::list_rule_profiles();
+                self.report(format!("已删除规则方案「{name}」"), cx);
+            }
+            Err(e) => self.report(e.to_string(), cx),
+        }
+    }
+    /// 保存规则：先编译校验，失败不入库。新建/修改默认不启用（启用即授权）。
+    pub(super) fn save_rule_editor(&mut self, cx: &mut Context<Self>) {
+        let name = self.rule_editor.name.read(cx).value().trim().to_owned();
+        let pattern = self.rule_editor.pattern.read(cx).value().trim().to_owned();
+        let repl = self.rule_editor.replacement.read(cx).value().to_owned();
+        if name.is_empty() || pattern.is_empty() {
+            self.report("规则名称与匹配表达式不能为空", cx);
+            return;
+        }
+        let replacement = match self.rule_editor.edit_mode {
+            0 => None,
+            2 => Some(String::new()),
+            _ => Some(repl.clone()),
+        };
+        let rule = match &replacement {
+            None => Rule::highlight(&name, &pattern),
+            Some(s) if s.is_empty() => Rule::delete(&name, &pattern),
+            Some(s) => Rule::replace(&name, &pattern, s),
+        };
+        if let Err(e) = rule.compile() {
+            self.report(e.to_string(), cx);
+            return;
+        }
+        let mut entry = core::rulelib::RuleEntry {
+            name,
+            pattern,
+            replacement,
+            enabled: false,
+            legacy: false,
+            group: self.rule_editor.group.read(cx).value().trim().to_owned(),
+        };
+        match self.rule_editor.edit_index {
+            Some(i) if i < self.rules.rules.len() => {
+                entry.enabled = self.rules.rules[i].enabled;
+                entry.legacy = self.rules.rules[i].legacy;
+                self.rules.rules[i] = entry;
+            }
+            _ => {
+                self.rules.rules.push(entry);
+                self.rule_page = (self.rules.rules.len() - 1) / 8;
+            }
+        }
+        self.rule_editor.open = false;
+        self.settings_changed(cx);
+        self.report("规则已保存；启用后才会参与整理", cx);
+    }
+    pub(super) fn delete_rule(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.rules.rules.len() {
+            return;
+        }
+        let name = self.rules.rules.remove(i).name;
+        self.rule_page = self
+            .rule_page
+            .min(self.rules.rules.len().saturating_sub(1) / 8);
+        self.settings_changed(cx);
+        self.report(format!("已删除规则「{name}」（未修改正文）"), cx);
+    }
+    pub(super) fn duplicate_rule(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(mut copy) = self.rules.rules.get(i).cloned() else {
+            return;
+        };
+        copy.name = format!("{} 副本", copy.name);
+        copy.enabled = false;
+        self.rules.rules.insert(i + 1, copy);
+        self.settings_changed(cx);
+        self.report("已复制规则（副本默认关闭）", cx);
+    }
+    /// 调整执行顺序：匹配冲突时排在前面的规则优先。
+    pub(super) fn move_rule(&mut self, i: usize, up: bool, cx: &mut Context<Self>) {
+        let len = self.rules.rules.len();
+        let j = if up {
+            i.checked_sub(1)
+        } else if i + 1 < len {
+            Some(i + 1)
+        } else {
+            None
+        };
+        let Some(j) = j else { return };
+        self.rules.rules.swap(i, j);
+        self.settings_changed(cx);
+        cx.notify();
+    }
+    /// 冲突检查：用当前启用规则对本书做只读流水线预览，
+    /// 报告每条规则与哪些规则发生匹配冲突（排在前面的规则优先）。
+    pub(super) fn check_rule_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let snapshot = l.doc.snapshot();
+        let rules = self.rules.clone();
+        self.work(
+            "检查规则冲突…",
+            cx,
+            move || {
+                // 流水线只含启用规则：建立流水线序号 -> 规则库下标映射。
+                let enabled: Vec<usize> = rules
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.enabled)
+                    .map(|(i, _)| i)
+                    .collect();
+                let (pipe, errors) = rules.to_pipeline();
+                if !errors.is_empty() {
+                    return Err(core::Error::Book(format!(
+                        "规则编译失败：{}",
+                        errors.join("；")
+                    )));
+                }
+                let text = snapshot.to_text();
+                let preview = pipe.preview(&text)?;
+                let candidates = preview.candidates();
+                let lib_index = |c: &core::rules::pipeline::Candidate<'_>| match c.source {
+                    core::rules::pipeline::CandidateSource::Regex { index, .. } => {
+                        enabled.get(index).copied()
+                    }
+                    _ => None,
+                };
+                let mut map: std::collections::BTreeMap<usize, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for c in candidates {
+                    if let Some(winner) = c.conflict_with {
+                        if let (Some(loser), Some(win)) =
+                            (lib_index(c), candidates.get(winner).and_then(lib_index))
+                        {
+                            let entry = map.entry(loser).or_default();
+                            if !entry.contains(&win) {
+                                entry.push(win);
+                            }
+                        }
+                    }
+                }
+                Ok(map)
+            },
+            |v, map, cx| {
+                let n = map.len();
+                v.rule_editor.conflicts = map;
+                v.report(
+                    format!("冲突检查完成：{n} 条规则存在匹配冲突（详见规则卡片）"),
+                    cx,
+                );
+            },
+        );
+    }
+    /// 单条规则试跑沙盒样本。
+    pub(super) fn sandbox_run_rule(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.rules.rules.get(i) else {
+            return;
+        };
+        let sample = self.sandbox_sample.read(cx).value();
+        self.sandbox_out = entry
+            .to_rule()
+            .compile()
+            .and_then(|r| r.apply(sample))
+            .unwrap_or_else(|e| e.to_string());
+        cx.notify();
+    }
+    /// 单条规则在当前书稿上的命中数与首处示例（只读，不改正文）。
+    pub(super) fn rule_hits_on_book(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.rules.rules.get(i).cloned() else {
+            return;
+        };
+        let name = entry.name.clone();
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let book = l.doc.snapshot();
+        self.work(
+            "统计规则命中…",
+            cx,
+            move || {
+                let rule = entry.to_rule().compile()?;
+                let matches = core::search::find(&book, &rule)?;
+                Ok((matches.len(), matches.first().map(|m| m.excerpt.clone())))
+            },
+            move |v, (n, first), cx| {
+                v.sandbox_out = format!(
+                    "「{name}」命中 {n} 处{}",
+                    first.map(|s| format!("；首处：{s}")).unwrap_or_default()
+                );
+                cx.notify();
+            },
+        );
+    }
+    /// 查询/正则开关变化即作废旧命中，避免显示过期命中数。
+    pub(super) fn invalidate_search(&mut self) {
+        self.search.invalidate();
+    }
     pub(super) fn find(&mut self, cx: &mut Context<Self>) {
-        self.match_count = None;
+        self.find_inner(false, cx);
+    }
+    fn find_inner(&mut self, keep_index: bool, cx: &mut Context<Self>) {
+        let old_index = self.search.index;
+        self.invalidate_search();
         let r = search_rule(self.search_field.read(cx).value(), None, self.use_regex);
         let Some(l) = &self.loaded else {
             return;
         };
-        let book = l.doc.book().clone();
+        let book = l.doc.snapshot();
+        let current_only = self.search.current_only;
+        let current = self.selected;
         self.work(
             "查找中…",
             cx,
             move || {
-                let p = Pipeline::new().push(r?.compile()?);
-                let src = book.to_text();
-                let preview = p.preview(&src)?;
-                Ok(preview.stats().highlights)
+                let rule = r?.compile()?;
+                let mut matches = core::search::find(&book, &rule)?;
+                if current_only {
+                    matches.retain(|m| m.chapter == current);
+                }
+                Ok(matches)
             },
-            |v, n, cx| {
-                v.match_count = Some(n);
-                v.report(format!("命中 {n} 处"), cx);
+            move |v, matches, cx| {
+                v.search.match_count = Some(matches.len());
+                v.search.matches = matches;
+                if v.search.matches.is_empty() {
+                    v.report("未找到匹配", cx);
+                    return;
+                }
+                let index = if keep_index {
+                    old_index.min(v.search.matches.len() - 1)
+                } else {
+                    0
+                };
+                v.jump_to_match(index, cx);
             },
         );
+    }
+    /// 跳到第 i 处命中：选中所在章、滚动到命中行附近并更新状态栏。
+    fn jump_to_match(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(m) = self.search.matches.get(i) else {
+            return;
+        };
+        let (chapter, start) = (m.chapter, m.range.start);
+        let total = self.search.matches.len();
+        self.search.index = i;
+        self.search.page = i / 8;
+        self.select(chapter, cx);
+        // 阅读区按行渲染（行高约 28px）：按命中前行数近似滚动，留 120px 上文。
+        if let Some(book) = self.active() {
+            if let Some(c) = book.chapters.get(chapter) {
+                let line = c.body[..start].matches('\n').count();
+                self.reading_page = line / READING_PAGE_LINES;
+                let y = px(64. + 28. * line as f32 - 120.).max(px(0.));
+                self.content_scroll.set_offset(gpui::point(px(0.), y));
+            }
+        }
+        self.report(
+            format!("第 {}/{total} 处 · 第 {} 章", i + 1, chapter + 1),
+            cx,
+        );
+    }
+    pub(super) fn next_match(&mut self, cx: &mut Context<Self>) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let n = (self.search.index + 1) % self.search.matches.len();
+        self.jump_to_match(n, cx);
+    }
+    pub(super) fn prev_match(&mut self, cx: &mut Context<Self>) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let n = (self.search.index + self.search.matches.len() - 1) % self.search.matches.len();
+        self.jump_to_match(n, cx);
+    }
+    pub(super) fn jump_to_match_index(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.jump_to_match(i, cx);
+    }
+    /// 选区内替换（报告 4.1）：仅对编辑器当前选中文本应用查找→替换。
+    pub(super) fn replace_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.edit_mode {
+            self.report("请先进入章内编辑并选中要替换的文本", cx);
+            return;
+        }
+        let sel = self.editor.read(cx).selection_text();
+        if sel.is_empty() {
+            self.report("请先在正文中选中要替换的文本", cx);
+            return;
+        }
+        let r = search_rule(
+            self.search_field.read(cx).value(),
+            Some(self.replace_field.read(cx).value()),
+            self.use_regex,
+        );
+        match r.and_then(|rule| rule.compile()?.apply(&sel)) {
+            Ok(text) => {
+                self.editor
+                    .update(cx, |e, cx| e.replace_selection_with(&text, cx));
+                self.report("已替换选区（可撤销）", cx);
+            }
+            Err(e) => self.report(e.to_string(), cx),
+        }
+    }
+    /// 替换当前命中（与全部替换同一模板语义），提交后刷新命中并停在下一处。
+    pub(super) fn replace_current(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(m) = self.search.matches.get(self.search.index).cloned() else {
+            return;
+        };
+        let r = search_rule(
+            self.search_field.read(cx).value(),
+            Some(self.replace_field.read(cx).value()),
+            self.use_regex,
+        );
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let snapshot = l.doc.snapshot();
+        let revision = l.doc.revision();
+        self.work(
+            "替换中…",
+            cx,
+            move || {
+                let rule = r?.compile()?;
+                core::search::replace_match(&snapshot, &rule, m.chapter, m.range.clone())
+            },
+            move |v, next, cx| {
+                let Some(l) = &mut v.loaded else { return };
+                if l.doc.revision() != revision {
+                    v.report("文档已变化，未提交旧快照", cx);
+                    return;
+                }
+                match l.doc.commit(revision, next) {
+                    Ok(true) => {
+                        v.committed("已替换当前命中", cx);
+                        v.find_inner(true, cx);
+                    }
+                    Ok(false) => v.report("替换结果与原文相同", cx),
+                    Err(e) => v.report(e.to_string(), cx),
+                }
+            },
+        );
+    }
+    /// 查找结果区：当前命中摘录 + 导航/替换 + 分页命中清单（点击跳转）。
+    pub(super) fn search_results(&self, cx: &Context<Self>) -> gpui::Div {
+        let total = self.search.matches.len();
+        let mut col = div().flex().flex_col().gap_2().w_full();
+        if let Some(m) = self.search.matches.get(self.search.index) {
+            col = col
+                .child(note(format!(
+                    "第 {}/{total} 处 · 第 {} 章",
+                    self.search.index + 1,
+                    m.chapter + 1
+                )))
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(0xfaf2de))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .whitespace_normal()
+                        .child(m.excerpt.clone()),
+                );
+        }
+        col = col.child(
+            row()
+                .child(button(cx, "上一处", total > 0, Self::prev_match))
+                .child(button(cx, "下一处", total > 0, Self::next_match))
+                .child(button(
+                    cx,
+                    "替换当前",
+                    total > 0 && self.idle(),
+                    Self::replace_current,
+                )),
+        );
+        let (bar, range) = pager(cx, "search", total, self.search.page, |v, n| {
+            v.search.page = n
+        });
+        col = col.child(bar).children(range.map(|i| {
+            let m = &self.search.matches[i];
+            let title = self
+                .active()
+                .and_then(|b| b.chapters.get(m.chapter))
+                .map(|c| c.title.clone())
+                .unwrap_or_default();
+            let item = note(format!("{} · {}", title, m.excerpt))
+                .p_2()
+                .rounded_md()
+                .w_full()
+                .bg(rgb(if i == self.search.index {
+                    0xe1f0ea
+                } else {
+                    0xf4f6f5
+                }));
+            clickable(cx, ("match", i), item, true, move |v, cx| {
+                v.jump_to_match_index(i, cx)
+            })
+        }));
+        col
     }
     pub(super) fn replace_all(&mut self, cx: &mut Context<Self>) {
         let r = search_rule(
@@ -635,21 +1469,17 @@ impl AppView {
         let Some(l) = &self.loaded else {
             return;
         };
-        let book = l.doc.book().clone();
-        let terms = self.review_terms.clone();
+        let book = l.doc.snapshot();
+        let terms = self.processing.review_terms.clone();
         self.work(
             "词典扫描中…",
             cx,
             move || {
                 let text = book.to_text();
-                let mut n = 0;
-                for term in terms {
-                    n += text.matches(&term).count();
-                }
-                Ok(n)
+                core::review::scan_terms(&text, &terms)
             },
             |v, n, cx| {
-                v.review_count = Some(n);
+                v.processing.review_count = Some(n);
                 v.report(format!("审阅命中 {n} 处，未改正文"), cx);
             },
         );
@@ -665,12 +1495,12 @@ impl AppView {
         let Some(l) = &self.loaded else {
             return;
         };
-        let book = l.doc.book().clone();
+        let snapshot = l.doc.snapshot();
         let revision = l.doc.revision();
         self.work(
             "正在生成校对预览…",
             cx,
-            move || job(book),
+            move || job((*snapshot).clone()),
             move |v, (book, summary, examples), cx| {
                 if v.loaded
                     .as_ref()
@@ -686,12 +1516,30 @@ impl AppView {
     pub(super) fn proof_preview(&mut self, cx: &mut Context<Self>) {
         self.organize(Action::PlanOnly, cx);
     }
-    /// 应用命名方案预设（智能/保守/网文精校/Kindle），替换当前方案并触发自动保存。
+    /// 应用命名方案预设：完整制作方案（报告 5.1）——同时设置排版方案、
+    /// 电子书样式与输出格式，并触发自动保存。Kindle成书额外检查 Calibre。
     pub(super) fn apply_preset(&mut self, name: &'static str, cx: &mut Context<Self>) {
         if let Some(plan) = core::automation::preset_plan(name) {
             self.plan = plan;
+            if let Some(theme) = core::automation::preset_theme(name) {
+                self.export.theme = theme;
+            }
+            self.export.format = if core::automation::preset_kindle(name) {
+                Format::Mobi
+            } else {
+                Format::Epub
+            };
+            if name == "Kindle成书" {
+                let status = self.converter_status(cx);
+                self.settings_changed(cx);
+                self.report(
+                    format!("已切换到「Kindle成书」：智能整理 + EPUB/MOBI 输出。{status}"),
+                    cx,
+                );
+                return;
+            }
             self.settings_changed(cx);
-            self.report(format!("已切换到「{name}」方案"), cx);
+            self.report(format!("已切换到「{name}」方案（含样式与输出格式）"), cx);
         }
     }
     pub(super) fn auto_preview(&mut self, cx: &mut Context<Self>) {
@@ -708,15 +1556,15 @@ impl AppView {
         }
     }
     pub(super) fn authorized_pairs(&self) -> Vec<(String, String)> {
-        if self.pairs_enabled {
-            self.review_pairs.clone()
+        if self.processing.pairs_enabled {
+            self.processing.review_pairs.clone()
         } else {
             Vec::new()
         }
     }
     pub(super) fn authorized_pinyin(&self) -> Vec<(String, String)> {
-        if self.pinyin_enabled {
-            self.pinyin_pairs.clone()
+        if self.processing.pinyin_enabled {
+            self.processing.pinyin_pairs.clone()
         } else {
             Vec::new()
         }
@@ -725,8 +1573,244 @@ impl AppView {
         if !self.idle() {
             return;
         }
+        // 刚以相同方案整理过的书稿再次整理/导出：用户自定义规则不一定幂等
+        // （甲→甲乙 会变成 甲乙乙），先征求确认，不默默重复执行。
+        if matches!(action, Action::Apply | Action::Export(_)) && self.matches_last_organize() {
+            self.rerun_prompt = Some(action);
+            self.report("书稿刚执行过相同整理方案，请选择是否重新整理", cx);
+            return;
+        }
+        self.organize_inner(action, cx);
+    }
+    /// 当前文档修订与配置是否与最近一次成功提交的整理完全一致。
+    pub(super) fn matches_last_organize(&self) -> bool {
+        let Some(l) = &self.loaded else {
+            return false;
+        };
+        self.last_organize.as_ref().is_some_and(|r| {
+            r.matches(
+                &l.doc,
+                &self.plan,
+                &self.rules,
+                &self.authorized_pairs(),
+                &self.authorized_pinyin(),
+            )
+        })
+    }
+    /// 确认重新整理：绕过重复执行防护，按当前方案再执行一次。
+    pub(super) fn confirm_rerun(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.rerun_prompt.take() {
+            self.organize_inner(action, cx);
+        }
+    }
+    /// 不再整理，只把当前已确认书稿制作成电子书（导出页同一语义）。
+    pub(super) fn export_without_reorganize(&mut self, cx: &mut Context<Self>) {
+        if let Some(Action::Export(dir)) = self.rerun_prompt.take() {
+            self.preflight_export(dir, cx);
+        }
+    }
+    /// 按需扫描插图资源清单（后台 IO），供书籍面板展示与导出前核对。
+    pub(super) fn scan_image_list(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let snapshot = l.doc.snapshot();
+        let base = self.image_base();
+        self.work(
+            "扫描插图资源…",
+            cx,
+            move || {
+                Ok(core::epub::image_inventory(
+                    &snapshot.as_book(),
+                    base.as_deref(),
+                ))
+            },
+            |v, list, cx| {
+                let missing = list.iter().filter(|(_, ok)| !ok).count();
+                v.image_list = list;
+                v.report(
+                    format!(
+                        "插图清单：{} 个引用，{missing} 个无法嵌入",
+                        v.image_list.len()
+                    ),
+                    cx,
+                );
+            },
+        );
+    }
+    /// 制作前统一检查：阻断错误拒绝继续，风险项需用户确认，普通提醒直接放行。
+    pub(super) fn preflight_export(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let snapshot = l.doc.snapshot();
+        let base = self.image_base();
+        let formats = self.export.format.kinds();
+        let converter = self.converter_path(cx);
+        let empty = self.chapter_chars.iter().filter(|&&n| n == 0).count();
+        let dup = self
+            .issues
+            .iter()
+            .filter(|i| i.kind == heading::IssueKind::DuplicateNumber)
+            .count();
+        let risky_rules = self
+            .rules
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
+            .count()
+            + usize::from(self.rules.literals_enabled && !self.rules.literals.is_empty());
+        self.work(
+            "制作前检查…",
+            cx,
+            move || {
+                let book = (*snapshot).clone();
+                let mut lines: Vec<(u8, String)> = Vec::new();
+                if book.title.trim().is_empty() {
+                    lines.push((2, "书名未填写".into()));
+                } else {
+                    lines.push((0, format!("书名：{}", book.title)));
+                }
+                lines.push((0, format!("共 {} 章", book.chapters.len())));
+                let missing = core::epub::missing_images(&book.as_book(), base.as_deref());
+                if missing.is_empty() {
+                    lines.push((0, "插图引用全部可嵌入（或无插图）".into()));
+                } else {
+                    lines.push((2, format!("插图缺失：{}", missing.join("、"))));
+                }
+                if book.author.as_deref().is_none_or(|a| a.trim().is_empty()) {
+                    lines.push((1, "作者未填写（Kindle 可能显示 Unknown）".into()));
+                }
+                if empty > 0 {
+                    lines.push((1, format!("存在 {empty} 个空章")));
+                }
+                if dup > 0 {
+                    lines.push((1, format!("存在 {dup} 处重号")));
+                }
+                if risky_rules > 0 {
+                    lines.push((1, format!("已启用 {risky_rules} 项高风险删除规则")));
+                }
+                if !formats.is_empty()
+                    && core::kindle::calibre::locate(converter.as_deref()).is_none()
+                {
+                    lines.push((
+                        1,
+                        "未找到 Calibre：Kindle 转换将失败（EPUB 仍会保留）".into(),
+                    ));
+                }
+                Ok(lines)
+            },
+            move |v, lines, cx| {
+                let check = ExportCheck { dir, lines };
+                if check.blocked() {
+                    v.export.check = Some(check);
+                    v.report("制作前检查发现阻断问题，请先修复", cx);
+                } else if check.lines.iter().any(|(lv, _)| *lv == 1) {
+                    v.export.check = Some(check);
+                    v.report("制作前检查有风险项，请确认后继续", cx);
+                } else {
+                    v.export_to(check.dir, cx);
+                }
+            },
+        );
+    }
+    pub(super) fn confirm_export_check(&mut self, cx: &mut Context<Self>) {
+        if let Some(check) = self.export.check.take() {
+            if !check.blocked() {
+                self.export_to(check.dir, cx);
+            }
+        }
+    }
+    pub(super) fn cancel_export_check(&mut self, cx: &mut Context<Self>) {
+        if self.export.check.take().is_some() {
+            self.report("已返回，可修改后重新制作", cx);
+        }
+    }
+    pub(super) fn export_check_panel(
+        &self,
+        check: &ExportCheck,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("制作前检查"),
+            )
+            .child(note(format!("输出目录：{}", check.dir.display())));
+        for (lv, text) in &check.lines {
+            let (mark, color) = match lv {
+                0 => ("✓", MUTED),
+                1 => ("⚠", 0x975412),
+                _ => ("✗", 0xa33822),
+            };
+            col = col.child(note(format!("{mark} {text}")).text_color(rgb(color)));
+        }
+        col.child(action(
+            cx,
+            "继续制作",
+            !check.blocked(),
+            Self::confirm_export_check,
+        ))
+        .child(secondary_action(
+            cx,
+            "返回修改",
+            true,
+            Self::cancel_export_check,
+        ))
+    }
+    pub(super) fn cancel_rerun(&mut self, cx: &mut Context<Self>) {
+        if self.rerun_prompt.take().is_some() {
+            self.report("已取消，书稿未修改", cx);
+        }
+    }
+    pub(super) fn rerun_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let export = matches!(self.rerun_prompt, Some(Action::Export(_)));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("重新整理确认"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(MUTED))
+                    .child(if export {
+                        "书稿刚执行过相同的整理方案。自定义规则不一定幂等（如 甲→甲乙 再次执行会变成 甲乙乙）。重新整理并导出会再执行一遍全部规则；也可以只导出当前已确认的书稿。"
+                    } else {
+                        "书稿刚执行过相同的整理方案。自定义规则不一定幂等（如 甲→甲乙 再次执行会变成 甲乙乙）。确定要再执行一遍吗？"
+                    }),
+            )
+            .child(action(cx, "重新整理", true, Self::confirm_rerun))
+            .when(export, |d| {
+                d.child(secondary_action(
+                    cx,
+                    "仅导出当前书稿",
+                    true,
+                    Self::export_without_reorganize,
+                ))
+            })
+            .child(secondary_action(cx, "取消", true, Self::cancel_rerun))
+    }
+    fn organize_inner(&mut self, action: Action, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
         let Some(l) = &self.loaded else { return };
-        let book = l.doc.book().clone();
+        let snapshot = l.doc.snapshot();
         let revision = l.doc.revision();
         let preview = !matches!(action, Action::Apply | Action::Export(_));
         let (plan, rules, pairs) = match action {
@@ -735,7 +1819,7 @@ impl AppView {
             Action::PairsOnly => (
                 Plan::default(),
                 RuleLibrary::default(),
-                self.review_pairs.clone(),
+                self.processing.review_pairs.clone(),
             ),
             Action::PinyinOnly => (Plan::default(), RuleLibrary::default(), Vec::new()),
             _ => (
@@ -745,19 +1829,28 @@ impl AppView {
             ),
         };
         let pinyin = match action {
-            Action::PinyinOnly => self.pinyin_pairs.clone(),
+            Action::PinyinOnly => self.processing.pinyin_pairs.clone(),
             Action::Preview | Action::Apply | Action::Export(_) => self.authorized_pinyin(),
             _ => Vec::new(),
         };
         let export = match action {
-            Action::Export(path) => Some((path, self.format.kinds(), self.export_options())),
+            Action::Export(path) => Some((path, self.export.format.kinds(), self.export_options())),
             _ => None,
+        };
+        // 本次实际执行的配置：成功提交后记入 last_organize，供重复执行防护。
+        let record = OrganizeRecord {
+            revision,
+            plan: plan.clone(),
+            rules: rules.clone(),
+            pairs: pairs.clone(),
+            pinyin: pinyin.clone(),
         };
         let converter = self.converter_path(cx);
         self.work(
             "按当前方案整理中…",
             cx,
             move || {
+                let book = (*snapshot).clone();
                 let result = core::workflow::Workflow::new(&plan, &rules, pairs)?
                     .with_pinyin(pinyin)
                     .run(book)?;
@@ -781,16 +1874,37 @@ impl AppView {
                 if preview {
                     let structural = result.report.formatting.moved != 0;
                     v.start_preview(result.book, summary, result.examples, structural, cx);
+                    if let Some(p) = &mut v.preview {
+                        p.organize = Some(record);
+                    }
                     return;
                 }
                 let lines = result.report.detail_lines();
                 v.panel = Panel::Proof;
                 match l.doc.commit(revision, result.book) {
                     Ok(true) => {
+                        let mut rec = record;
+                        rec.revision = l.doc.revision();
+                        v.last_organize = Some(rec);
+                        v.last_result = Some(OrganizeResult {
+                            lines,
+                            output,
+                            revision: l.doc.revision(),
+                            committed: true,
+                        });
                         v.committed(&summary, cx);
-                        v.last_result = Some((lines, output));
                     }
-                    Ok(false) => v.report(summary, cx),
+                    Ok(false) => {
+                        // 正文无需修改也要展示本次结果（含新输出目录），
+                        // 但没有提交事务，不提供「撤销整理」。
+                        v.last_result = Some(OrganizeResult {
+                            lines,
+                            output,
+                            revision: l.doc.revision(),
+                            committed: false,
+                        });
+                        v.report(summary, cx);
+                    }
                     Err(e) => v.report(e.to_string(), cx),
                 }
             },
@@ -861,6 +1975,100 @@ mod tests {
     fn book() -> OwnedBook {
         OwnedBook::from_text("第1章 起\n甲\n第2章 承\n乙\n", "书", None, None).unwrap()
     }
+    #[test]
+    fn organize_result_undo_is_bound_to_revision_and_commit() {
+        let mut doc = Document::new(book());
+        // 未提交正文的结果不提供撤销。
+        let result = OrganizeResult {
+            lines: vec![],
+            output: None,
+            revision: doc.revision(),
+            committed: false,
+        };
+        assert!(!result_undo_available(&result, &doc, true));
+        let mut next = book();
+        next.chapters[0].body = "改\n".into();
+        assert!(doc.commit(doc.revision(), next).unwrap());
+        let result = OrganizeResult {
+            lines: vec![],
+            output: None,
+            revision: doc.revision(),
+            committed: true,
+        };
+        assert!(result_undo_available(&result, &doc, true));
+        assert!(!result_undo_available(&result, &doc, false));
+        // 整理之后的任何手工修改都使「撤销整理」过期，避免撤掉无关编辑。
+        doc.replace_body(1, "手工修改\n").unwrap();
+        assert!(!result_undo_available(&result, &doc, true));
+        assert!(doc.undo());
+        assert_eq!(doc.book().chapters[1].body, "乙\n");
+    }
+
+    #[test]
+    fn organize_record_matches_only_same_revision_and_config() {
+        let mut doc = Document::new(book());
+        let plan = Plan::default();
+        let rules = RuleLibrary::default();
+        let mut next = book();
+        next.chapters[0].body = "甲乙\n".into();
+        doc.commit(doc.revision(), next).unwrap();
+        let rec = OrganizeRecord {
+            revision: doc.revision(),
+            plan: plan.clone(),
+            rules: rules.clone(),
+            pairs: vec![],
+            pinyin: vec![],
+        };
+        assert!(rec.matches(&doc, &plan, &rules, &[], &[]));
+        // 配置变化视为新方案，允许直接执行。
+        let other = Plan {
+            trim_trailing: true,
+            ..Plan::default()
+        };
+        assert!(!rec.matches(&doc, &other, &rules, &[], &[]));
+        assert!(!rec.matches(&doc, &plan, &rules, &[("甲".into(), "甲乙".into())], &[]));
+        assert!(!rec.matches(&doc, &plan, &rules, &[], &[("dēng".into(), "灯".into())]));
+        // 文档新修订（含手工编辑/撤销）不再视为「刚执行过相同方案」。
+        doc.replace_body(0, "再改\n").unwrap();
+        assert!(!rec.matches(&doc, &plan, &rules, &[], &[]));
+    }
+
+    #[test]
+    fn per_hunk_reject_restores_original_and_commit_composes() {
+        let original = OwnedBook::from_text("第1章\n甲\n乙\n丙\n", "书", None, None).unwrap();
+        let mut doc = Document::new(original.clone());
+        let mut next = original.clone();
+        next.chapters[0].body = "甲X\n乙\n丙Y\n".into();
+        let mut p = Preview::new(&doc, next, String::new(), vec![], false, 0);
+        // 差异段：0=甲→甲X，1=共享「乙」，2=丙→丙Y。
+        p.toggle_reject(0, 0, &doc);
+        assert_eq!(p.next.chapters[0].body, "甲\n乙\n丙Y\n");
+        assert!(p.seg_rejected(0, 0));
+        p.toggle_reject(0, 2, &doc);
+        assert_eq!(p.next.chapters[0].body, "甲\n乙\n丙\n");
+        // 恢复第一处：只保留第二处修改。
+        p.toggle_reject(0, 0, &doc);
+        assert_eq!(p.next.chapters[0].body, "甲X\n乙\n丙\n");
+        assert!(p.apply(&mut doc).unwrap());
+        assert_eq!(doc.book().chapters[0].body, "甲X\n乙\n丙\n");
+        assert!(doc.undo());
+        assert_eq!(doc.book(), &original);
+    }
+
+    #[test]
+    fn structural_delete_does_not_mark_shifted_unchanged_chapters() {
+        let original =
+            OwnedBook::from_text("第1章\n甲\n第2章\n乙\n第3章\n丙\n", "书", None, None).unwrap();
+        let doc = Document::new(original.clone());
+        let mut next = original.clone();
+        next.chapters.remove(1); // 删除第2章
+        let p = Preview::new(&doc, next, String::new(), vec![], true, 0);
+        assert!(p.structural);
+        // 第3章平移到下标1但内容未变：不应被标为「有变化」（报告 4.2 问题四）。
+        assert!(!p.changed_at(1));
+        assert!(p.changed.is_empty());
+    }
+
     #[test]
     fn compute_stats_counts_chapters_chars_and_flags() {
         let s = compute_stats(&book());
@@ -933,7 +2141,8 @@ mod tests {
     }
     #[test]
     fn preview_is_versioned_and_skips_selected_chapters() {
-        let mut doc = Document::new(book());
+        let original = book();
+        let mut doc = Document::new(original.clone());
         let mut next = book();
         next.chapters[0].body = "改\n".into();
         next.chapters[1].body = "次\n".into();
@@ -956,6 +2165,6 @@ mod tests {
         assert_eq!(doc.book().chapters[1].body, "乙\n");
         assert!(stale.apply(&mut doc).is_err());
         assert!(doc.undo());
-        assert_eq!(doc.book(), &book());
+        assert_eq!(doc.book(), &original);
     }
 }

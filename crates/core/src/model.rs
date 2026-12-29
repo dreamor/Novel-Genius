@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedChapter {
+    /// 稳定章节 ID：改名/移动/撤销重做均不变，供折叠状态等跨修订引用。
+    /// 旧存档缺省为 0，加载时由 [`OwnedBook::ensure_ids`] 补齐。
+    #[serde(default)]
+    pub id: u64,
     pub title: String,
     pub heading: Option<String>,
     pub body: String,
@@ -21,11 +25,96 @@ fn default_level() -> u8 {
     1
 }
 
+static NEXT_CHAPTER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 分配进程内唯一的章节 ID（0 保留为「未分配」）。
+pub fn fresh_chapter_id() -> u64 {
+    NEXT_CHAPTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedBook {
     pub title: String,
     pub author: Option<String>,
     pub chapters: Vec<OwnedChapter>,
+}
+
+/// 行首拆分时如何处理切点所在行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitMode {
+    /// 将切点行完整保留在新章正文中，不新增物理标题。
+    PreserveLine,
+    /// 将非空切点行从正文移入新章物理标题。
+    UseLineAsTitle,
+}
+
+/// 按字数均分时的切分边界模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LengthSplitMode {
+    /// 物理行边界（默认，与旧版一致）。
+    #[default]
+    Lines,
+    /// 段落边界（空行分段）。
+    Paragraphs,
+    /// 句子边界（。！？…及其后随闭引号/闭括号）。
+    Sentences,
+    /// 严格字数上限：到达字数即切，可能切断句子。
+    Strict,
+}
+
+/// 把文本切成不重叠、完整覆盖的单元（行/段落/句子），供均分累积。
+fn split_units(text: &str, mode: LengthSplitMode) -> Vec<&str> {
+    match mode {
+        LengthSplitMode::Lines => text.split_inclusive('\n').collect(),
+        LengthSplitMode::Paragraphs => {
+            // 段落 = 若干非空行 + 其后的空行（含末尾换行），逐字覆盖全文。
+            let mut units = Vec::new();
+            let mut start = 0;
+            let mut pos = 0;
+            let mut saw_blank = false;
+            for line in text.split_inclusive('\n') {
+                let blank = line.trim().is_empty();
+                if saw_blank && !blank {
+                    units.push(&text[start..pos]);
+                    start = pos;
+                }
+                saw_blank = blank;
+                pos += line.len();
+            }
+            if start < text.len() {
+                units.push(&text[start..]);
+            }
+            units
+        }
+        LengthSplitMode::Sentences => {
+            const END: &[char] = &['。', '！', '？', '…', '．'];
+            const CLOSE: &[char] = &['”', '’', '」', '』', '"', '\'', '）', ')', '】', '》'];
+            let mut units = Vec::new();
+            let mut start = 0;
+            let mut chars = text.char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if END.contains(&c) {
+                    // 吸收连续终止标点与其后的闭引号/闭括号。
+                    let mut end = i + c.len_utf8();
+                    while let Some(&(j, n)) = chars.peek() {
+                        if END.contains(&n) || CLOSE.contains(&n) {
+                            end = j + n.len_utf8();
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    units.push(&text[start..end]);
+                    start = end;
+                }
+            }
+            if start < text.len() {
+                units.push(&text[start..]);
+            }
+            units
+        }
+        LengthSplitMode::Strict => vec![text],
+    }
 }
 
 /// 由标题文本推断层级。
@@ -52,6 +141,7 @@ impl OwnedBook {
                 .chapters
                 .iter()
                 .map(|c| OwnedChapter {
+                    id: fresh_chapter_id(),
                     title: c.title.clone(),
                     heading: c.heading.map(|s| s.to_owned()),
                     body: c.body.to_owned(),
@@ -98,43 +188,74 @@ impl OwnedBook {
         author: Option<&str>,
         max_chars: usize,
     ) -> Result<Self> {
+        Self::split_by_length_with_mode(text, title, author, max_chars, LengthSplitMode::Lines)
+    }
+
+    /// 按指定边界模式均分：行/段落/句子边界或严格字数上限。全部文本逐字保留。
+    /// 严格模式可能切断句子（用户明确要求字数上限时）；其余模式只在边界切，
+    /// 单个超长单元不再强切，保证不破坏段落/句子结构。
+    pub fn split_by_length_with_mode(
+        text: &str,
+        title: &str,
+        author: Option<&str>,
+        max_chars: usize,
+        mode: LengthSplitMode,
+    ) -> Result<Self> {
         if max_chars == 0 {
             return Err(Error::Book("均分长度必须大于 0".into()));
         }
-        let mut chapters = Vec::new();
-        let mut cur = String::new();
-        let mut count = 0usize;
-        let mut idx = 1usize;
-        for line in text.split_inclusive('\n') {
-            let n = line.chars().count();
-            if count > 0 && count + n > max_chars {
-                chapters.push(OwnedChapter {
-                    title: format!("第{idx}段"),
-                    heading: None,
-                    body: std::mem::take(&mut cur),
-                    level: 1,
-                });
-                idx += 1;
-                count = 0;
-            }
-            cur.push_str(line);
-            count += n;
-        }
-        if !cur.is_empty() || chapters.is_empty() {
-            chapters.push(OwnedChapter {
+        fn segment(idx: usize, body: String) -> OwnedChapter {
+            OwnedChapter {
+                id: fresh_chapter_id(),
                 title: format!("第{idx}段"),
                 heading: None,
-                body: cur,
+                body,
                 level: 1,
-            });
+            }
         }
-        Ok(Self {
+        let mut chapters: Vec<OwnedChapter> = Vec::new();
+        if mode == LengthSplitMode::Strict {
+            // 严格字数上限：按字符计数硬切（保证字符边界），不依赖任何边界。
+            let mut start = 0;
+            let mut n = 0usize;
+            for (i, _) in text.char_indices() {
+                if n == max_chars {
+                    chapters.push(segment(chapters.len() + 1, text[start..i].to_owned()));
+                    start = i;
+                    n = 0;
+                }
+                n += 1;
+            }
+            if start < text.len() || chapters.is_empty() {
+                chapters.push(segment(chapters.len() + 1, text[start..].to_owned()));
+            }
+        } else {
+            let mut cur = String::new();
+            let mut count = 0usize;
+            for unit in split_units(text, mode) {
+                let n = unit.chars().count();
+                if count > 0 && count + n > max_chars {
+                    chapters.push(segment(chapters.len() + 1, std::mem::take(&mut cur)));
+                    count = 0;
+                }
+                cur.push_str(unit);
+                count += n;
+            }
+            if !cur.is_empty() || chapters.is_empty() {
+                chapters.push(segment(chapters.len() + 1, cur));
+            }
+        }
+        Ok(Self::with_chapters(title, author, chapters))
+    }
+
+    fn with_chapters(title: &str, author: Option<&str>, chapters: Vec<OwnedChapter>) -> Self {
+        Self {
             title: title.trim().to_owned(),
             author: author
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             chapters,
-        })
+        }
     }
 
     /// 合并第 i 章与下一章（保留第 i 章标题）。
@@ -204,6 +325,92 @@ impl OwnedBook {
         Ok(())
     }
 
+    /// 移动以第 `from` 章为根的整棵子树（含其下所有节/子节）到 `to` 位置。
+    /// 子树 = 从 from 起、层级严格大于根层级的连续章节。`to` 与 move_chapter
+    /// 同一约定（移除后数组中的插入下标，越界钳制到末尾）。移动后保证非末章
+    /// 以换行结尾，避免 to_text 拼接时章节粘连。
+    pub fn move_subtree(&mut self, from: usize, to: usize) -> Result<()> {
+        let len = self.chapters.len();
+        if from >= len || to >= len {
+            return Err(Error::Book("章节索引越界".into()));
+        }
+        if from == to {
+            return Ok(());
+        }
+        let level = self.chapters[from].level;
+        let mut end = from + 1;
+        while end < len && self.chapters[end].level > level {
+            end += 1;
+        }
+        let subtree: Vec<OwnedChapter> = self.chapters.drain(from..end).collect();
+        let insert_at = to.min(self.chapters.len());
+        for (k, c) in subtree.into_iter().enumerate() {
+            self.chapters.insert(insert_at + k, c);
+        }
+        // 非末章必须以换行结尾（原末章可能止于 EOF 无换行）。
+        let last = self.chapters.len() - 1;
+        for i in 0..last {
+            let next_crlf = self.chapters[i + 1]
+                .heading
+                .as_deref()
+                .unwrap_or(&self.chapters[i + 1].body)
+                .contains("\r\n");
+            let c = &mut self.chapters[i];
+            let eol = if c.heading.as_deref().is_some_and(|h| h.ends_with("\r\n"))
+                || c.body.contains("\r\n")
+                || (c.body.is_empty() && next_crlf)
+            {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            if c.body.is_empty() {
+                if let Some(h) = &mut c.heading {
+                    if !h.ends_with('\n') {
+                        h.push_str(eol);
+                    }
+                }
+            } else if !c.body.ends_with('\n') {
+                c.body.push_str(eol);
+            }
+        }
+        Ok(())
+    }
+
+    /// 提交前结构校验：层级合法（0–2），节（2）之前必须存在章/卷（0/1）。
+    /// 只读检查，不修改书籍；供结构操作预览确认前调用。
+    pub fn validate_structure(&self) -> Result<()> {
+        let mut min_prev = 3u8;
+        for (i, c) in self.chapters.iter().enumerate() {
+            if c.level > 2 {
+                return Err(Error::Book(format!(
+                    "第 {} 项「{}」层级 {} 非法（须为 0/1/2）",
+                    i + 1,
+                    c.title,
+                    c.level
+                )));
+            }
+            if c.level == 2 && min_prev >= 2 {
+                return Err(Error::Book(format!(
+                    "第 {} 项「{}」为节，但其前没有章/卷，目录无法嵌套",
+                    i + 1,
+                    c.title
+                )));
+            }
+            min_prev = min_prev.min(c.level);
+        }
+        Ok(())
+    }
+
+    /// 为旧存档/外部数据中未分配 ID（0）的章节补齐稳定 ID。
+    pub fn ensure_ids(&mut self) {
+        for c in &mut self.chapters {
+            if c.id == 0 {
+                c.id = fresh_chapter_id();
+            }
+        }
+    }
+
     pub fn rename(&mut self, i: usize, title: &str) -> Result<()> {
         let c = self
             .chapters
@@ -221,12 +428,37 @@ impl OwnedBook {
         };
         c.heading = Some(format!("{title}{eol}"));
         c.title = title.to_owned();
-        c.level = detect_level(title);
         Ok(())
     }
 
     /// 在第 i 章 body 的字节偏移（须为行首）插入切分点，拆成两章。
+    /// 默认把切点行完整留在新章正文，避免普通正文行被当成标题覆盖。
     pub fn split_at(&mut self, i: usize, body_offset: usize) -> Result<()> {
+        self.split_at_with_mode(i, body_offset, SplitMode::PreserveLine)
+    }
+
+    /// 按指定模式在第 i 章 body 的字节偏移（须为行首）拆成两章。
+    pub fn split_at_with_mode(
+        &mut self,
+        i: usize,
+        body_offset: usize,
+        mode: SplitMode,
+    ) -> Result<()> {
+        self.split_impl(i, body_offset, mode, true)
+    }
+
+    /// 在任意字符边界（光标位置）拆章：切点行保留在新章正文，不要求行首。
+    pub fn split_at_cursor(&mut self, i: usize, body_offset: usize) -> Result<()> {
+        self.split_impl(i, body_offset, SplitMode::PreserveLine, false)
+    }
+
+    fn split_impl(
+        &mut self,
+        i: usize,
+        body_offset: usize,
+        mode: SplitMode,
+        require_line_start: bool,
+    ) -> Result<()> {
         let c = self
             .chapters
             .get(i)
@@ -237,29 +469,34 @@ impl OwnedBook {
         if !c.body.is_char_boundary(body_offset) {
             return Err(Error::Book("切分点不在字符边界".into()));
         }
-        if body_offset > 0 && c.body.as_bytes()[body_offset - 1] != b'\n' {
+        if require_line_start && body_offset > 0 && c.body.as_bytes()[body_offset - 1] != b'\n' {
             return Err(Error::Book("切分点须在行首".into()));
         }
         let rest = c.body[body_offset..].to_owned();
-        // 新章标题取_rest 的第一行
         let first_line = rest.lines().next().unwrap_or("").trim().to_owned();
-        let (heading, body) = if first_line.is_empty() {
-            (None, rest.clone())
-        } else {
+        let use_line_as_title = mode == SplitMode::UseLineAsTitle && !first_line.is_empty();
+        let (heading, body) = if use_line_as_title {
             let nl = rest.find('\n').map(|p| p + 1).unwrap_or(rest.len());
             (Some(rest[..nl].to_owned()), rest[nl..].to_owned())
+        } else {
+            (None, rest)
         };
         let cur = &mut self.chapters[i];
         cur.body = cur.body[..body_offset].to_owned();
-        let new_title = if first_line.is_empty() {
-            format!("{}（续）", cur.title)
-        } else {
+        let new_title = if use_line_as_title {
             first_line
+        } else {
+            format!("{}（续）", cur.title)
         };
-        let level = detect_level(&new_title);
+        let level = if use_line_as_title {
+            detect_level(&new_title)
+        } else {
+            cur.level
+        };
         self.chapters.insert(
             i + 1,
             OwnedChapter {
+                id: fresh_chapter_id(),
                 title: new_title,
                 heading,
                 body,
@@ -308,6 +545,7 @@ impl OwnedBook {
         self.chapters.insert(
             i,
             OwnedChapter {
+                id: fresh_chapter_id(),
                 title: title.to_owned(),
                 heading: Some(format!("{title}{eol}")),
                 body: String::new(),
@@ -348,8 +586,12 @@ mod tests {
         b.merge_with_next(0).unwrap();
         assert_eq!(b.chapters.len(), 2);
         assert!(b.chapters[0].body.contains("乙"));
-        b.rename(0, "第一卷 合集").unwrap();
+        b.set_level(0, 0).unwrap();
+        b.rename(0, "第1章 新名").unwrap();
         assert_eq!(b.chapters[0].level, 0);
+        b.set_level(0, 1).unwrap();
+        b.rename(0, "第一卷 合集").unwrap();
+        assert_eq!(b.chapters[0].level, 1);
         b.move_chapter(1, 0).unwrap();
         assert_eq!(b.chapters[0].title, "第3章 转");
         b.remove(0).unwrap();
@@ -359,8 +601,13 @@ mod tests {
         let off = b2.chapters[0].body.find("乙").unwrap();
         b2.split_at(0, off).unwrap();
         assert_eq!(b2.chapters.len(), 2);
-        assert_eq!(b2.chapters[1].title, "乙");
+        assert_eq!(b2.chapters[1].title, "第1章（续）");
+        assert_eq!(b2.chapters[1].heading, None);
+        assert_eq!(b2.chapters[1].body, "乙\n丙\n");
         assert_eq!(b2.to_text(), "第1章\n甲\n乙\n丙\n");
+        b2.rename(1, "第2章 新名").unwrap();
+        assert!(b2.chapters[1].body.starts_with("乙\n"));
+        assert_eq!(b2.to_text(), "第1章\n甲\n第2章 新名\n乙\n丙\n");
     }
 
     #[test]
@@ -379,5 +626,125 @@ mod tests {
         let w = b.warnings();
         assert!(w.iter().any(|s| s.contains("空章")));
         assert!(w.iter().any(|s| s.contains("重复")));
+    }
+
+    #[test]
+    fn length_split_modes_preserve_text_and_respect_boundaries() {
+        use LengthSplitMode::*;
+        let text = "甲乙丙。\n丁戊己。\n\n庚辛壬。\n癸子丑。\n";
+        for mode in [Lines, Paragraphs, Sentences, Strict] {
+            let b = OwnedBook::split_by_length_with_mode(text, "书", None, 8, mode).unwrap();
+            assert_eq!(b.to_text(), text, "{mode:?} 丢字");
+            assert!(b.chapters.len() >= 2, "{mode:?} 未切分");
+        }
+        // 段落模式：单个超长段落保持完整，不在段内强切。
+        let para = "第一句。第二句。第三句。\n\n短段。\n";
+        let b = OwnedBook::split_by_length_with_mode(para, "书", None, 5, Paragraphs).unwrap();
+        assert_eq!(b.chapters[0].body, "第一句。第二句。第三句。\n\n");
+        // 严格模式按字符数硬切。
+        let b = OwnedBook::split_by_length_with_mode("甲乙丙丁戊己庚辛", "书", None, 3, Strict)
+            .unwrap();
+        assert_eq!(b.chapters[0].body, "甲乙丙");
+        assert_eq!(b.chapters.len(), 3);
+        // 单条超长物理行：行边界模式切不开，严格模式可以。
+        let long = "字".repeat(100);
+        let b = OwnedBook::split_by_length_with_mode(&long, "书", None, 30, Strict).unwrap();
+        assert_eq!(b.chapters.len(), 4);
+        let b = OwnedBook::split_by_length_with_mode(&long, "书", None, 30, Lines).unwrap();
+        assert_eq!(b.chapters.len(), 1);
+    }
+
+    #[test]
+    fn split_at_cursor_allows_mid_line_and_preserves_text() {
+        let mut b = OwnedBook::from_text("第1章\n甲乙丙丁\n", "书", None, None).unwrap();
+        let off = "甲乙".len();
+        b.split_at_cursor(0, off).unwrap();
+        assert_eq!(b.chapters[0].body, "甲乙");
+        assert_eq!(b.chapters[1].body, "丙丁\n");
+        assert_eq!(b.chapters[1].heading, None);
+        assert_eq!(b.to_text(), "第1章\n甲乙丙丁\n");
+        b.rename(1, "第2章 新").unwrap();
+        assert_eq!(b.chapters[1].body, "丙丁\n");
+        // 行首拆分入口仍拒绝行中切点。
+        let mut b2 = OwnedBook::from_text("第1章\n甲乙丙丁\n", "书", None, None).unwrap();
+        assert!(b2.split_at(0, "甲乙".len()).is_err());
+    }
+
+    #[test]
+    fn move_subtree_keeps_children_and_ids_stable() {
+        let text = "第一卷\n第1章\n甲\n第1节\n乙\n第2节\n丙\n第2章\n丁\n第二卷\n戊\n";
+        let mut b = OwnedBook::from_text(text, "书", None, None).unwrap();
+        // 结构：卷0 章1 节2 节3 章4 卷5 章6（默认分章按标题层级）
+        let ids: Vec<u64> = b.chapters.iter().map(|c| c.id).collect();
+        assert!(ids.iter().all(|&id| id != 0));
+        assert!(ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len());
+        // 找到「第1章」下标，把整棵子树（章+两节）移到「第二卷」之后。
+        let from = b.chapters.iter().position(|c| c.title == "第1章").unwrap();
+        let to = b.chapters.len() - 1;
+        b.move_subtree(from, to).unwrap();
+        let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
+        // 子树整体移动：第1章/第1节/第2节 保持相邻且顺序不变。
+        let p1 = titles.iter().position(|t| *t == "第1章").unwrap();
+        assert_eq!(titles[p1 + 1], "第1节");
+        assert_eq!(titles[p1 + 2], "第2节");
+        // ID 随章节移动，不因下标变化而改变。
+        let moved = b.chapters.iter().find(|c| c.title == "第1章").unwrap();
+        assert_eq!(moved.id, ids[from]);
+        // 结构校验通过；孤儿节被拒绝。
+        b.validate_structure().unwrap();
+        let mut orphan = OwnedBook::from_text("第1节\n甲\n", "书", None, None).unwrap();
+        orphan.chapters[0].level = 2;
+        assert!(orphan.validate_structure().is_err());
+    }
+
+    #[test]
+    fn ensure_ids_fills_legacy_zero_ids() {
+        let mut b = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+        b.chapters[0].id = 0;
+        b.ensure_ids();
+        assert_ne!(b.chapters[0].id, 0);
+        let existing = b.chapters[0].id;
+        b.ensure_ids();
+        assert_eq!(b.chapters[0].id, existing);
+    }
+
+    #[test]
+    fn split_at_defaults_to_preserving_the_cut_line_beyond_rename() {
+        let original = "第1章\n甲\r\n普通切点\r\n末行";
+        let mut b = OwnedBook::from_text(original, "书", None, None).unwrap();
+        b.chapters[0].level = 2;
+        let offset = "甲\r\n".len();
+
+        b.split_at(0, offset).unwrap();
+
+        assert_eq!(b.chapters.len(), 2);
+        assert_eq!(b.chapters[1].title, "第1章（续）");
+        assert_eq!(b.chapters[1].heading, None);
+        assert_eq!(b.chapters[1].body, "普通切点\r\n末行");
+        assert_eq!(b.chapters[1].level, 2);
+        assert_eq!(b.to_text(), original);
+        b.rename(1, "第2章 新名").unwrap();
+        assert_eq!(b.chapters[1].level, 2);
+        assert_eq!(b.chapters[1].heading.as_deref(), Some("第2章 新名\r\n"));
+        assert_eq!(b.chapters[1].body, "普通切点\r\n末行");
+    }
+
+    #[test]
+    fn split_at_explicitly_uses_the_cut_line_as_a_title() {
+        let original = "第1章\n甲\n第2章 新界\n乙\n";
+        let mut b = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+        b.chapters[0].body = "甲\n第2章 新界\n乙\n".into();
+        let offset = b.chapters[0].body.find("第2章").unwrap();
+
+        b.split_at_with_mode(0, offset, SplitMode::UseLineAsTitle)
+            .unwrap();
+
+        assert_eq!(b.chapters.len(), 2);
+        assert_eq!(b.chapters[1].title, "第2章 新界");
+        assert_eq!(b.chapters[1].heading.as_deref(), Some("第2章 新界\n"));
+        assert_eq!(b.chapters[1].body, "乙\n");
+        assert_eq!(b.to_text(), original);
+        b.rename(1, "重写标题").unwrap();
+        assert_eq!(b.to_text(), "第1章\n甲\n重写标题\n乙\n");
     }
 }

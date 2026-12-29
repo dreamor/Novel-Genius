@@ -10,8 +10,9 @@ mod workflow;
 use editor::MultiEditor;
 use field::Field;
 use gpui::{
-    div, prelude::*, px, rgb, uniform_list, App, Bounds, Context, Entity, FontWeight, Render,
-    ScrollStrategy, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, uniform_list, App, Bounds, ClipboardItem, Context, Entity, Focusable,
+    FontWeight, Render, ScrollStrategy, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use novel_genius_core::{
@@ -47,6 +48,9 @@ const BORDER: u32 = 0xdce2de;
 const ACCENT: u32 = 0x126b5b;
 const ACCENT_HOVER: u32 = 0x0d5649;
 const SELECTED: u32 = 0xe4f0eb;
+
+/// 阅读区分页阈值：超过此行数的章节按页渲染，避免一次性创建全书 UI 元素。
+pub(crate) const READING_PAGE_LINES: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -114,19 +118,213 @@ struct Loaded {
     newline: text::Newline,
     recovery: Recovery,
 }
+/// 查找状态（SearchState）：查询失效、命中导航与分页自治。
+pub(crate) struct SearchState {
+    pub match_count: Option<usize>,
+    pub matches: Vec<core::search::SearchMatch>,
+    pub index: usize,
+    pub page: usize,
+    pub current_only: bool,
+    /// 最近一次已生效的查找词（trim 后），查询变化时作废旧结果。
+    pub last_text: String,
+}
+
+impl SearchState {
+    fn new() -> Self {
+        Self {
+            match_count: None,
+            matches: Vec::new(),
+            index: 0,
+            page: 0,
+            current_only: false,
+            last_text: String::new(),
+        }
+    }
+    /// 查询/正则开关变化、文档修订后调用：旧命中立即失效。
+    pub fn invalidate(&mut self) {
+        self.match_count = None;
+        self.matches.clear();
+        self.index = 0;
+        self.page = 0;
+    }
+}
+
+/// 目录搜索与告警过滤状态（ChapterState 的导航部分）。
+pub(crate) struct ChapterFilterState {
+    pub search: Entity<Field>,
+    pub flagged_only: bool,
+    /// 搜索词快照（trim 后）；observe 输入框更新，visible() 无窗口依赖。
+    pub text: String,
+}
+
+/// 词典/拼音输入状态（ProcessingProfile 的词表部分）：定义与执行授权分离。
+pub(crate) struct ProcessingState {
+    pub review_terms: Vec<String>,
+    pub review_count: Option<usize>,
+    pub review_pairs: Vec<(String, String)>,
+    pub pairs_enabled: bool,
+    /// 用户导入的拼音→汉字确认词表（无内置词典）；默认停用，预览确认后提交。
+    pub pinyin_pairs: Vec<(String, String)>,
+    pub pinyin_enabled: bool,
+}
+
+impl ProcessingState {
+    fn new() -> Self {
+        Self {
+            review_terms: Vec::new(),
+            review_count: None,
+            review_pairs: Vec::new(),
+            pairs_enabled: false,
+            pinyin_pairs: Vec::new(),
+            pinyin_enabled: false,
+        }
+    }
+    /// 「全关/全部停用」统一入口：不删除已导入内容，只收回执行授权。
+    pub fn disable_inputs(&mut self) {
+        self.pairs_enabled = false;
+        self.pinyin_enabled = false;
+    }
+}
+
+/// 审核状态（ReviewState）：结果、修复建议、可定位清单与白名单。
+pub(crate) struct AuditState {
+    pub findings: Vec<(String, usize, Vec<String>)>,
+    pub fixes: Vec<core::review::AuditFix>,
+    pub hits: Vec<core::review::AuditHit>,
+    pub hit_page: usize,
+    /// 白名单（命中行文本）：扫描时过滤，随项目存档。
+    pub whitelist: Vec<String>,
+}
+
+impl AuditState {
+    fn new() -> Self {
+        Self {
+            findings: Vec::new(),
+            fixes: Vec::new(),
+            hits: Vec::new(),
+            hit_page: 0,
+            whitelist: Vec::new(),
+        }
+    }
+    pub fn clear_results(&mut self) {
+        self.findings.clear();
+        self.fixes.clear();
+        self.hits.clear();
+        self.hit_page = 0;
+    }
+}
+
+/// 规则编辑与组织状态：编辑器、搜索、分组过滤、冲突结果。
+pub(crate) struct RuleEditorState {
+    pub search: Entity<Field>,
+    pub search_text: String,
+    pub open: bool,
+    /// Some(i)=编辑第 i 条；None=新建。
+    pub edit_index: Option<usize>,
+    /// 0=仅审阅 1=替换 2=删除。
+    pub edit_mode: u8,
+    pub name: Entity<Field>,
+    pub pattern: Entity<Field>,
+    pub replacement: Entity<Field>,
+    pub group: Entity<Field>,
+    /// 分组过滤（空=全部）。
+    pub group_filter: String,
+    /// 冲突检查：规则下标 -> 优先于它的规则下标。
+    pub conflicts: std::collections::BTreeMap<usize, Vec<usize>>,
+    /// 规则方案名输入框与已保存方案列表（报告 4.5 多套方案切换）。
+    pub profile_name: Entity<Field>,
+    pub profiles: Vec<String>,
+}
+
+/// 导出配置状态（ExportState）：格式/样式/封面/字体/编码与制作前检查。
+pub(crate) struct ExportState {
+    pub base: Option<PathBuf>,
+    /// 用户指定的 Calibre ebook-convert 路径；留空时自动探测。
+    pub converter_field: Entity<Field>,
+    pub format: Format,
+    pub epub_version: EpubVersion,
+    pub theme: Theme,
+    pub cover: Cover,
+    pub cover_label: String,
+    /// 封面缩略图（解码缓存，避免每帧重解码）。
+    pub cover_thumb: Option<std::sync::Arc<gpui::RenderImage>>,
+    pub embed_font: bool,
+    pub font_bytes: Option<Vec<u8>>,
+    pub font_label: String,
+    /// 字体源文件路径（项目存档轻量引用；打开时存在才加载）。
+    pub font_path: Option<String>,
+    pub txt_encoding: usize,
+    pub txt_newline: usize,
+    /// 制作前检查：0=通过 1=风险需确认 2=阻断。
+    pub check: Option<workflow::ExportCheck>,
+}
+
+/// 项目与恢复生命周期状态（ProjectState/RecoveryState）。
+pub(crate) struct ProjectState {
+    pub label: String,
+    /// 有尚未正式保存的修改；标题栏显示 ●，正式保存后清除。
+    pub dirty: bool,
+    /// 上次正式保存时间（自动恢复存档不算正式保存）。
+    pub last_saved: Option<std::time::SystemTime>,
+    pub recent: Vec<String>,
+    pub recoveries: Vec<project::RecoveryInfo>,
+    /// 待确认删除的恢复存档；再次点击才真正删除。
+    pub delete_confirm: Option<PathBuf>,
+    pub cleanup_confirm: bool,
+    /// 清理时保留最近 N 份。
+    pub keep: usize,
+    pub save_sequence: u64,
+    // 防抖中、写盘中或上次写入失败；只有最新快照真正落盘后才清除。
+    pub recovery_pending: bool,
+    pub edit_timer: Option<gpui::Task<()>>,
+}
+
+/// 批处理任务状态（BatchState/TaskState）：进度、取消、结果自治。
+pub(crate) struct BatchState {
+    pub inputs: Vec<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub reports: Vec<core::batch::BatchReport>,
+    pub running: bool,
+    pub cancelling: bool,
+    pub recursive: bool,
+    /// 协作取消标志：置 true 后不再开始新文件。
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 进度（已完成索引, 总数, 当前文件）：后台写入，UI 定时刷新。
+    pub progress: std::sync::Arc<std::sync::Mutex<(usize, usize, String)>>,
+    pub retry_field: Entity<Field>,
+}
+
+impl BatchState {
+    /// 正式任务阶段表达（报告 2.6）：空闲/运行中/取消中/已完成。
+    pub fn phase(&self) -> &'static str {
+        if self.running && self.cancelling {
+            "取消中"
+        } else if self.running {
+            "运行中"
+        } else if !self.reports.is_empty() {
+            "已完成"
+        } else {
+            "空闲"
+        }
+    }
+}
+
 struct AppView {
     loaded: Option<Loaded>,
     selected: usize,
     /// 多选集合（Cmd 切换、Shift 范围）；用于「删除选中」。文档变化后清空。
     selected_set: std::collections::BTreeSet<usize>,
-    /// 折叠的卷（level0）章节下标；其下属章/节在目录树中隐藏。
-    collapsed: std::collections::BTreeSet<usize>,
+    /// 折叠的卷（level0）稳定章节 ID；其下属章/节在目录树中隐藏。
+    /// 按 ID 而非下标：重排/移动后折叠状态不漂移。
+    collapsed: std::collections::BTreeSet<u64>,
     panel: Panel,
     busy: bool,
     status: String,
     chapter_scroll: UniformListScrollHandle,
     content_scroll: gpui::ScrollHandle,
     edit_mode: bool,
+    /// 放弃未保存草稿需二次确认，防止误点丢失长时间编辑。
+    discard_draft_confirm: bool,
     editor: Entity<MultiEditor>,
     draft: String,
     preview: Option<Preview>,
@@ -138,24 +336,26 @@ struct AppView {
     search_field: Entity<Field>,
     replace_field: Entity<Field>,
     use_regex: bool,
-    match_count: Option<usize>,
-    review_terms: Vec<String>,
-    review_count: Option<usize>,
-    review_pairs: Vec<(String, String)>,
-    pairs_enabled: bool,
-    /// 用户导入的拼音→汉字确认词表（无内置词典）；默认停用，预览确认后提交。
-    pinyin_pairs: Vec<(String, String)>,
-    pinyin_enabled: bool,
-    export_base: Option<PathBuf>,
-    /// 用户指定的 Calibre ebook-convert 路径；留空时自动探测。
-    converter_field: Entity<Field>,
-    audit_findings: Vec<(String, usize, Vec<String>)>,
-    /// 审核项对应的修复建议（检测→修复闭环）。
-    audit_fixes: Vec<core::review::AuditFix>,
+    /// 查找状态（失效/导航/分页自治）。
+    search: SearchState,
+    /// 目录搜索与告警过滤。
+    chapter_filter: ChapterFilterState,
+    /// 词典/拼音输入（定义与授权分离）。
+    processing: ProcessingState,
+    /// 审核修复只临时改写排版方案；预览确认、放弃或失败时恢复这里的快照。
+    audit_plan_before: Option<Plan>,
+    /// 简洁模式：只保留主要工作流（预设/预览/查找/结果/审核），隐藏专业参数。
+    simple_mode: bool,
+    /// 导出配置（格式/样式/封面/字体/编码/制作前检查）。
+    export: ExportState,
+    /// 审核结果与白名单。
+    audit: AuditState,
     sandbox_sample: Entity<Field>,
     sandbox_out: String,
     split_line: Entity<Field>,
     split_size: Entity<Field>,
+    /// 字数均分边界：0=行 1=段落 2=句子 3=严格字数。
+    split_size_mode: usize,
     rename_field: Entity<Field>,
     renumber_start: Entity<Field>,
     reset_volume: bool,
@@ -166,39 +366,30 @@ struct AppView {
     flagged: std::collections::BTreeSet<usize>,
     stats: String,
     /// 最近一次自动整理/成书的分项报告与输出目录（供结果面板）。
-    last_result: Option<(Vec<String>, Option<PathBuf>)>,
+    /// 绑定提交时的文档修订：此后任何编辑都使「撤销整理」失效。
+    last_result: Option<workflow::OrganizeResult>,
+    /// 最近一次成功提交整理的配置快照；书稿仍处于该修订且配置未变时，
+    /// 再次「自动整理/整理并导出」先征求确认，避免非幂等规则重复执行。
+    last_organize: Option<workflow::OrganizeRecord>,
+    /// 重复整理确认中的操作；工具区显示确认面板，确认前不执行。
+    rerun_prompt: Option<workflow::Action>,
     /// 统计后台任务序号：每次 refresh 递增，过期任务回传时丢弃，避免阻塞 UI。
     stats_sequence: u64,
     issue_page: usize,
     rule_page: usize,
     literal_page: usize,
-    format: Format,
-    epub_version: EpubVersion,
-    theme: Theme,
-    cover: Cover,
-    cover_label: String,
-    embed_font: bool,
-    font_bytes: Option<Vec<u8>>,
-    font_label: String,
+    /// 规则编辑与组织（编辑器/搜索/分组/冲突）。
+    rule_editor: RuleEditorState,
+    /// 项目与恢复生命周期。
+    project: ProjectState,
+    /// 批处理任务（进度/取消/结果）。
+    batch: BatchState,
+    /// 输入编码：仅下次打开 TXT 生效（一次性打开选项，不属于导出配置）。
     input_encoding: Option<text::Encoding>,
-    txt_encoding: usize,
-    txt_newline: usize,
-    project_label: String,
-    recent: Vec<String>,
-    recoveries: Vec<PathBuf>,
-    save_sequence: u64,
-    // 防抖中、写盘中或上次写入失败；只有最新快照真正落盘后才清除。
-    recovery_pending: bool,
-    edit_timer: Option<gpui::Task<()>>,
-    batch_inputs: Vec<PathBuf>,
-    batch_out: Option<PathBuf>,
-    batch_reports: Vec<core::batch::BatchReport>,
-    batch_running: bool,
-    /// 批处理目录输入是否递归子目录。
-    batch_recursive: bool,
-    /// 批处理协作取消标志：置 true 后不再开始新文件。
-    batch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    batch_retry_field: Entity<Field>,
+    /// 阅读区当前页（超大章分页渲染）；切章重置。
+    reading_page: usize,
+    /// 插图资源清单（引用, 可嵌入）；按需扫描，缺失标红。
+    image_list: Vec<(String, bool)>,
     /// 平台「打开方式」(Finder Open With) 投递的文件 URL 队列；render 时排空打开。
     pending_open: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -206,6 +397,14 @@ struct AppView {
 impl AppView {
     fn new(cx: &mut Context<Self>) -> Self {
         let mut field = |value: &str, hint| cx.new(|cx| Field::new(value.to_owned(), hint, cx));
+        // 先创建后加入的输入框，避免字段闭包与结构体内 cx.new 的可变借用冲突。
+        let chapter_search = field("", "搜索章节标题 / 输入章号跳转");
+        let rule_search = field("", "搜索规则名称 / 表达式");
+        let rule_name = field("", "规则名称");
+        let rule_pattern = field("", "匹配表达式（PCRE2 正则）");
+        let rule_replacement = field("", "替换为（支持 $1 捕获组）");
+        let rule_group = field("", "分组标签（可选，如：广告清理）");
+        let rule_profile_name = field("", "规则方案名（如：网文清理）");
         let mut view = Self {
             title_field: field("", "书名"),
             author_field: field("", "作者（可选）"),
@@ -214,6 +413,7 @@ impl AppView {
             sandbox_sample: field("甲你好乙", "沙盒样本"),
             split_line: field("2", "拆分行号"),
             split_size: field("3000", "每章字数"),
+            split_size_mode: 0,
             rename_field: field("", "新章标题"),
             renumber_start: field("1", "起始章号"),
             chapter_pattern: field("", "自定义行首正则（可选）"),
@@ -221,6 +421,7 @@ impl AppView {
             editor: cx.new(|cx| MultiEditor::new(String::new(), cx)),
             draft: String::new(),
             edit_mode: false,
+            discard_draft_confirm: false,
             loaded: None,
             selected: 0,
             selected_set: std::collections::BTreeSet::new(),
@@ -235,18 +436,34 @@ impl AppView {
             plan: core::automation::auto_plan(),
             rules: RuleLibrary::with_builtin(),
             use_regex: false,
-            match_count: None,
-            review_terms: Vec::new(),
-            review_count: None,
-            review_pairs: Vec::new(),
-            pairs_enabled: false,
-            pinyin_pairs: Vec::new(),
-            pinyin_enabled: false,
-            export_base: None,
-            converter_field: cx
-                .new(|cx| Field::new(String::new(), "Calibre 转换器路径（可选）", cx)),
-            audit_findings: Vec::new(),
-            audit_fixes: Vec::new(),
+            search: SearchState::new(),
+            chapter_filter: ChapterFilterState {
+                search: chapter_search,
+                flagged_only: false,
+                text: String::new(),
+            },
+            processing: ProcessingState::new(),
+            audit_plan_before: None,
+            simple_mode: false,
+            export: ExportState {
+                base: None,
+                converter_field: cx
+                    .new(|cx| Field::new(String::new(), "Calibre 转换器路径（可选）", cx)),
+                format: Format::Epub,
+                epub_version: EpubVersion::V2,
+                theme: Theme::Simple,
+                cover: Cover::Text,
+                cover_label: "文字封面".into(),
+                cover_thumb: None,
+                embed_font: false,
+                font_bytes: None,
+                font_label: "未选择字体".into(),
+                font_path: None,
+                txt_encoding: 0,
+                txt_newline: 0,
+                check: None,
+            },
+            audit: AuditState::new(),
             sandbox_out: String::new(),
             reset_volume: false,
             issues: Vec::new(),
@@ -254,35 +471,55 @@ impl AppView {
             flagged: std::collections::BTreeSet::new(),
             stats: String::new(),
             last_result: None,
+            last_organize: None,
+            rerun_prompt: None,
             stats_sequence: 0,
             issue_page: 0,
             rule_page: 0,
             literal_page: 0,
-            format: Format::Epub,
-            epub_version: EpubVersion::V2,
-            theme: Theme::Simple,
-            cover: Cover::Text,
-            cover_label: "文字封面".into(),
-            embed_font: false,
-            font_bytes: None,
-            font_label: "未选择字体".into(),
+            rule_editor: RuleEditorState {
+                search: rule_search,
+                search_text: String::new(),
+                open: false,
+                edit_index: None,
+                edit_mode: 1,
+                name: rule_name,
+                pattern: rule_pattern,
+                replacement: rule_replacement,
+                group: rule_group,
+                group_filter: String::new(),
+                conflicts: std::collections::BTreeMap::new(),
+                profile_name: rule_profile_name,
+                profiles: core::rulelib::list_rule_profiles(),
+            },
+            project: ProjectState {
+                label: String::new(),
+                dirty: false,
+                last_saved: None,
+                recent: project::load_recent(),
+                recoveries: project::recovery_infos(),
+                delete_confirm: None,
+                cleanup_confirm: false,
+                keep: 5,
+                save_sequence: 0,
+                recovery_pending: false,
+                edit_timer: None,
+            },
+            batch: BatchState {
+                inputs: Vec::new(),
+                out: None,
+                reports: Vec::new(),
+                running: false,
+                cancelling: false,
+                recursive: false,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                progress: std::sync::Arc::new(std::sync::Mutex::new((0, 0, String::new()))),
+                retry_field: cx.new(|cx| Field::new("0".to_owned(), "失败重试次数", cx)),
+            },
             input_encoding: None,
-            txt_encoding: 0,
-            txt_newline: 0,
-            project_label: String::new(),
-            recent: project::load_recent(),
-            recoveries: project::recoveries(),
-            save_sequence: 0,
-            recovery_pending: false,
-            edit_timer: None,
-            batch_inputs: Vec::new(),
-            batch_out: None,
-            batch_reports: Vec::new(),
-            batch_running: false,
-            batch_recursive: false,
-            batch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            batch_retry_field: cx.new(|cx| Field::new("0".to_owned(), "失败重试次数", cx)),
             pending_open: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            reading_page: 0,
+            image_list: Vec::new(),
         };
         // 编辑器光标、选区和输入法组字都会通知。只对已上屏的内容变化安排恢复存档。
         cx.observe(&view.editor, |this, editor, cx| {
@@ -326,6 +563,46 @@ impl AppView {
             })
             .detach();
         }
+        // 查找词变化（已上屏、非组字）立即作废旧命中数与命中清单，
+        // 避免「张三 500 处」改成「李四」后仍显示旧结果。
+        cx.observe(&view.search_field, |this, field, cx| {
+            let f = field.read(cx);
+            if f.composing() {
+                return;
+            }
+            let value = f.value().trim().to_owned();
+            if value != this.search.last_text {
+                this.search.last_text = value;
+                this.invalidate_search();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&view.chapter_filter.search, |this, field, cx| {
+            let f = field.read(cx);
+            if f.composing() {
+                return;
+            }
+            let value = f.value().trim().to_owned();
+            if value != this.chapter_filter.text {
+                this.chapter_filter.text = value;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&view.rule_editor.search, |this, field, cx| {
+            let f = field.read(cx);
+            if f.composing() {
+                return;
+            }
+            let value = f.value().trim().to_owned();
+            if value != this.rule_editor.search_text {
+                this.rule_editor.search_text = value;
+                this.rule_page = 0;
+                cx.notify();
+            }
+        })
+        .detach();
         // macOS 的退出应用不保证先请求关闭窗口；退出回调已不可取消。
         cx.on_app_quit(|this, cx| {
             if let Err(e) = this.flush_recovery(cx) {
@@ -334,7 +611,7 @@ impl AppView {
             std::future::ready(())
         })
         .detach();
-        if !view.recoveries.is_empty() {
+        if !view.project.recoveries.is_empty() {
             view.status = "发现自动保存的项目，请在「项目」页选择恢复".into();
         }
         if let Some(path) = std::env::args_os().nth(1) {
@@ -344,7 +621,7 @@ impl AppView {
     }
     /// 用户显式指定的转换器路径；留空时由核心自动探测。
     pub(crate) fn converter_path(&self, cx: &App) -> Option<PathBuf> {
-        let raw = self.converter_field.read(cx).value().trim();
+        let raw = self.export.converter_field.read(cx).value().trim();
         (!raw.is_empty()).then(|| PathBuf::from(raw))
     }
     pub(crate) fn converter_status(&self, cx: &App) -> String {
@@ -360,7 +637,11 @@ impl AppView {
         }
     }
     fn idle(&self) -> bool {
-        !self.busy && !self.edit_mode && self.preview.is_none()
+        !self.busy
+            && !self.edit_mode
+            && self.preview.is_none()
+            && self.rerun_prompt.is_none()
+            && self.export.check.is_none()
     }
     fn active(&self) -> Option<&OwnedBook> {
         if let Some(p) = &self.preview {
@@ -371,15 +652,32 @@ impl AppView {
         self.loaded.as_ref().map(|l| l.doc.book())
     }
     /// 目录树可见项（书章节下标）：折叠的卷隐藏其下属章/节，直到下一个卷。
+    /// 目录搜索/告警过滤激活时改为平铺命中项（不受折叠影响）。
     fn visible(&self) -> Vec<usize> {
         let Some(book) = self.active() else {
             return Vec::new();
         };
+        if !self.chapter_filter.text.is_empty() || self.chapter_filter.flagged_only {
+            let q = self.chapter_filter.text.to_lowercase();
+            let num = self.chapter_filter.text.parse::<usize>().ok();
+            return book
+                .chapters
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| {
+                    let text_ok =
+                        q.is_empty() || c.title.to_lowercase().contains(&q) || num == Some(i + 1);
+                    let flag_ok = !self.chapter_filter.flagged_only || self.flagged.contains(i);
+                    text_ok && flag_ok
+                })
+                .map(|(i, _)| i)
+                .collect();
+        }
         let mut out = Vec::new();
         let mut hiding = false;
         for (i, c) in book.chapters.iter().enumerate() {
             if c.level == 0 {
-                hiding = self.collapsed.contains(&i);
+                hiding = self.collapsed.contains(&c.id);
                 out.push(i);
             } else if !hiding {
                 out.push(i);
@@ -389,25 +687,53 @@ impl AppView {
     }
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.edit_mode {
-            return;
+            // 切章自动保存当前章草稿（一次正文事务，可撤销）；组字中拒绝切章。
+            if self.editor.read(cx).composing() {
+                self.report("请先确认输入法组字，再切章", cx);
+                return;
+            }
+            let body = text::normalize_to_lf(self.editor.read(cx).value());
+            let Some(l) = &mut self.loaded else {
+                return;
+            };
+            match l.doc.replace_body(self.selected, &body) {
+                Ok(_) => {
+                    self.edit_mode = false;
+                    self.discard_draft_confirm = false;
+                    self.draft.clear();
+                    self.project.dirty = true;
+                    self.save_recovery(cx);
+                    self.report("已自动保存草稿并切章", cx);
+                }
+                Err(e) => {
+                    self.report(e.to_string(), cx);
+                    return;
+                }
+            }
         }
         let n = self.active().map_or(0, |b| b.chapters.len());
         self.selected = i.min(n.saturating_sub(1));
+        self.reading_page = 0;
+        // 单选导航（含告警跳转）同步多选集合，避免「删除选中」仍指向旧章节。
+        self.selected_set = std::iter::once(self.selected).collect();
         self.content_scroll = gpui::ScrollHandle::new();
-        // 选中项若被折叠的卷隐藏（如告警跳转），展开其所属卷。
-        if let Some(book) = self.active() {
+        // 选中项若被折叠的卷隐藏（如告警跳转），展开其所属卷（按稳定 ID）。
+        let expand_vol = self.active().and_then(|book| {
             if book
                 .chapters
                 .get(self.selected)
                 .is_some_and(|c| c.level > 0)
             {
-                if let Some(vol) = (0..self.selected)
+                (0..self.selected)
                     .rev()
                     .find(|&j| book.chapters[j].level == 0)
-                {
-                    self.collapsed.remove(&vol);
-                }
+                    .map(|j| book.chapters[j].id)
+            } else {
+                None
             }
+        });
+        if let Some(id) = expand_vol {
+            self.collapsed.remove(&id);
         }
         let visible = self.visible();
         if let Some(pos) = visible.iter().position(|&x| x == self.selected) {
@@ -420,7 +746,7 @@ impl AppView {
         self.status = msg.into();
         cx.notify();
     }
-    /// 目录点击：单击单选；Cmd（platform）切换多选成员；Shift 按可见顺序选范围。
+    /// 目录点击：单击单选；Cmd/Ctrl（按平台）切换多选成员；Shift 按可见顺序选范围。
     fn select_with(&mut self, i: usize, mods: gpui::Modifiers, cx: &mut Context<Self>) {
         if self.edit_mode {
             return;
@@ -430,7 +756,7 @@ impl AppView {
             let visible = self.visible();
             let a = visible.iter().position(|&x| x == anchor);
             let b = visible.iter().position(|&x| x == i);
-            self.selected_set = match (a, b) {
+            let set = match (a, b) {
                 (Some(a), Some(b)) => {
                     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                     visible[lo..=hi].iter().copied().collect()
@@ -438,15 +764,17 @@ impl AppView {
                 _ => std::iter::once(i).collect(),
             };
             self.select(i, cx);
-        } else if mods.platform {
+            self.selected_set = set;
+        } else if multi_select_mod(mods) {
+            // 在既有多选集合上切换成员；select 的单选重置不影响其余成员。
+            let mut set = std::mem::take(&mut self.selected_set);
             self.select(i, cx);
-            if !self.selected_set.remove(&i) {
-                self.selected_set.insert(i);
+            if !set.remove(&i) {
+                set.insert(i);
             }
+            self.selected_set = set;
         } else {
             self.select(i, cx);
-            self.selected_set.clear();
-            self.selected_set.insert(i);
         }
         cx.notify();
     }
@@ -460,16 +788,19 @@ impl AppView {
                 f.sync_value(doc.author.as_deref().unwrap_or_default(), cx)
             });
         }
-        let Some(book) = self.active() else {
-            return;
+        // 先取共享快照（已确认书稿为 O(1) Arc；预览书稿才克隆），
+        // 结束对 self 的借用，再重置计数并后台计算。
+        let snapshot: std::sync::Arc<OwnedBook> = match &self.preview {
+            Some(p) if !self.show_original => std::sync::Arc::new(p.next.clone()),
+            _ => match &self.loaded {
+                Some(l) => l.doc.snapshot(),
+                None => return,
+            },
         };
-        // 先克隆快照，结束对 self 的借用，再重置计数并后台计算。
-        let snapshot = book.clone();
         self.issue_page = 0;
-        self.match_count = None;
-        self.review_count = None;
-        self.audit_findings.clear();
-        self.audit_fixes.clear();
+        self.invalidate_search();
+        self.processing.review_count = None;
+        self.audit.clear_results();
         // 文档变化后章节下标可能位移，清空多选避免误删。
         self.selected_set.clear();
         // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，
@@ -513,10 +844,14 @@ impl AppView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                this.batch_running = false;
+                this.batch.running = false;
+                this.batch.cancelling = false;
                 match result {
                     Ok(value) => done(this, value, cx),
-                    Err(e) => this.report(e.to_string(), cx),
+                    Err(e) => {
+                        this.restore_audit_plan(cx);
+                        this.report(e.to_string(), cx)
+                    }
                 }
                 cx.notify();
             });
@@ -669,6 +1004,24 @@ fn activates(event: &gpui::KeyDownEvent) -> bool {
         && matches!(event.keystroke.key.as_str(), "enter" | "space")
 }
 
+/// 章节多选的切换修饰键：macOS 用 Cmd（platform），Windows/Linux 用 Ctrl。
+fn multi_select_mod(mods: gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform
+    } else {
+        mods.control
+    }
+}
+
+/// 多选提示文案随平台切换。
+fn multi_select_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd 点击切换多选，Shift 点击选范围"
+    } else {
+        "Ctrl 点击切换多选，Shift 点击选范围"
+    }
+}
+
 #[cfg(test)]
 mod ui_tests {
     #[test]
@@ -698,7 +1051,7 @@ impl AppView {
     fn key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
@@ -707,12 +1060,104 @@ impl AppView {
         } else {
             modifiers.control && !modifiers.platform
         };
-        if event.is_held || !command || modifiers.alt || modifiers.function {
+        let key = event.keystroke.key.as_str();
+        if event.is_held || modifiers.function {
             return;
         }
-        let handled = match (event.keystroke.key.as_str(), modifiers.shift) {
+        // 无修饰键（或仅 Shift）的全局快捷键。
+        if !command && !modifiers.alt {
+            let search_focused = self
+                .search_field
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let handled = match (key, modifiers.shift) {
+                ("f3", false) if !self.search.matches.is_empty() => {
+                    self.next_match(cx);
+                    true
+                }
+                ("f3", true) if !self.search.matches.is_empty() => {
+                    self.prev_match(cx);
+                    true
+                }
+                ("escape", _) if self.rerun_prompt.is_some() => {
+                    self.cancel_rerun(cx);
+                    true
+                }
+                ("escape", _) if !self.search.matches.is_empty() && !self.edit_mode => {
+                    self.invalidate_search();
+                    cx.notify();
+                    true
+                }
+                // 查找框内 Enter 执行查找（组字中 Enter 交给输入法）。
+                ("enter", false)
+                    if search_focused
+                        && self.idle()
+                        && self.loaded.is_some()
+                        && !self.search_field.read(cx).composing() =>
+                {
+                    self.find(cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // Alt+↑/↓：上一章 / 下一章。
+        if modifiers.alt && !command {
+            let handled = match key {
+                "up" if self.idle() && self.loaded.is_some() => {
+                    self.select(self.selected.saturating_sub(1), cx);
+                    true
+                }
+                "down" if self.idle() && self.loaded.is_some() => {
+                    let n = self.active().map_or(0, |b| b.chapters.len());
+                    self.select((self.selected + 1).min(n.saturating_sub(1)), cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if !command || modifiers.alt {
+            return;
+        }
+        let handled = match (key, modifiers.shift) {
             ("o", false) if self.idle() => {
                 self.open_dialog(cx);
+                true
+            }
+            ("s", false) if self.idle() && self.loaded.is_some() => {
+                self.save_project(cx);
+                true
+            }
+            ("s", true) if self.idle() && self.loaded.is_some() => {
+                self.save_project_as(cx);
+                true
+            }
+            ("f", false) if self.loaded.is_some() && self.idle() => {
+                self.panel = Panel::Proof;
+                window.focus(&self.search_field.read(cx).focus_handle(cx), cx);
+                cx.notify();
+                true
+            }
+            ("g", false) if self.loaded.is_some() && self.idle() => {
+                self.panel = Panel::Chapters;
+                window.focus(&self.chapter_filter.search.read(cx).focus_handle(cx), cx);
+                cx.notify();
+                true
+            }
+            // Cmd/Ctrl+Shift+H 聚焦替换框（macOS 的 Cmd+H 被系统「隐藏」占用）。
+            ("h", true) if self.loaded.is_some() && self.idle() => {
+                self.panel = Panel::Proof;
+                window.focus(&self.replace_field.read(cx).focus_handle(cx), cx);
+                cx.notify();
                 true
             }
             ("enter", false) if self.idle() && self.loaded.is_some() => {
@@ -730,7 +1175,7 @@ impl AppView {
         }
     }
 
-    fn tools(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn tools(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let base = div()
             .w(px(340.))
             .flex_shrink_0()
@@ -744,6 +1189,9 @@ impl AppView {
             .border_color(rgb(BORDER))
             .text_size(px(13.));
         if self.busy {
+            if self.batch.running {
+                return base.child(self.batch_panel(cx));
+            }
             return base
                 .child(
                     div()
@@ -774,12 +1222,49 @@ impl AppView {
                         .flex_col()
                         .gap_2()
                         .child(action(cx, "完成编辑", true, Self::finish_edit))
-                        .child(secondary_action(cx, "放弃草稿", true, Self::cancel_edit)),
+                        .child(secondary_action(
+                            cx,
+                            "替换选区",
+                            true,
+                            Self::replace_selection,
+                        ))
+                        .child(secondary_action(
+                            cx,
+                            "在光标处拆章",
+                            true,
+                            Self::split_at_caret,
+                        ))
+                        .child(secondary_action(
+                            cx,
+                            if self.discard_draft_confirm {
+                                "确认放弃"
+                            } else {
+                                "放弃草稿"
+                            },
+                            true,
+                            Self::cancel_edit,
+                        )),
                 );
+        }
+        if self.rerun_prompt.is_some() {
+            return base.child(self.rerun_panel(cx));
+        }
+        if let Some(check) = &self.export.check {
+            return base.child(self.export_check_panel(check, cx));
         }
         if self.preview.is_some() {
             return base.child(self.preview_panel(cx));
         }
+        // 简洁模式下专业面板不可达，标签高亮回落到校对页。
+        let panel = if self.simple_mode
+            && !matches!(
+                self.panel,
+                Panel::Proof | Panel::Book | Panel::Export | Panel::Project
+            ) {
+            Panel::Proof
+        } else {
+            self.panel
+        };
         base.child(
             div()
                 .flex_shrink_0()
@@ -787,43 +1272,50 @@ impl AppView {
                 .border_b_1()
                 .border_color(rgb(BORDER))
                 .child(
-                    div()
-                        .grid()
-                        .grid_cols(4)
-                        .gap_2()
-                        .children(Panel::ALL.into_iter().map(|p| {
-                            let active = p == self.panel;
-                            div()
-                                .id(p.label())
-                                .h(px(32.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(if active { 0xbad2c8 } else { 0xe5eae7 }))
-                                .bg(rgb(if active { SELECTED } else { SURFACE }))
-                                .text_size(px(12.))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(rgb(if active { ACCENT } else { MUTED }))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0xf0f4f2)))
-                                .focusable()
-                                .focus_visible(|s| s.border_color(rgb(0x8a5a14)))
-                                .on_key_down(cx.listener(move |v, event, _, cx| {
-                                    if activates(event) {
+                    div().grid().grid_cols(4).gap_2().children(
+                        Panel::ALL
+                            .into_iter()
+                            .filter(|p| {
+                                !self.simple_mode
+                                    || matches!(
+                                        p,
+                                        Panel::Proof | Panel::Book | Panel::Export | Panel::Project
+                                    )
+                            })
+                            .map(|p| {
+                                let active = p == panel;
+                                div()
+                                    .id(p.label())
+                                    .h(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(if active { 0xbad2c8 } else { 0xe5eae7 }))
+                                    .bg(rgb(if active { SELECTED } else { SURFACE }))
+                                    .text_size(px(12.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if active { ACCENT } else { MUTED }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0xf0f4f2)))
+                                    .focusable()
+                                    .focus_visible(|s| s.border_color(rgb(0x8a5a14)))
+                                    .on_key_down(cx.listener(move |v, event, _, cx| {
+                                        if activates(event) {
+                                            v.set_panel(p, cx);
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
                                         v.set_panel(p, cx);
-                                    }
-                                }))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.set_panel(p, cx);
-                                }))
-                                .child(p.label())
-                        })),
+                                    }))
+                                    .child(p.label())
+                            }),
+                    ),
                 ),
         )
         .child(self.render_panel(cx))
@@ -910,7 +1402,8 @@ impl AppView {
                                     .text_size(px(13.));
                                 // 卷行带折叠标记；点击标记折叠/展开下属章/节（阻止冒泡到选中）。
                                 if c.level == 0 && !locked {
-                                    let collapsed = view.collapsed.contains(&i);
+                                    let collapsed = view.collapsed.contains(&c.id);
+                                    let cid = c.id;
                                     row = row.child(
                                         div()
                                             .id(("collapse", i))
@@ -919,8 +1412,8 @@ impl AppView {
                                             .cursor_pointer()
                                             .child(if collapsed { "▸" } else { "▾" })
                                             .on_click(cx.listener(move |v, _, _, cx| {
-                                                if !v.collapsed.remove(&i) {
-                                                    v.collapsed.insert(i);
+                                                if !v.collapsed.remove(&cid) {
+                                                    v.collapsed.insert(cid);
                                                 }
                                                 cx.stop_propagation();
                                                 cx.notify();
@@ -963,8 +1456,9 @@ impl AppView {
                                                 move |v, drag: &ChapterDrag, _, cx| {
                                                     let from = drag.0;
                                                     if from != i {
+                                                        // 整棵子树移动：节/子节随章一起走。
                                                         v.chapter_op(
-                                                            |b| b.move_chapter(from, i),
+                                                            move |b| b.move_subtree(from, i),
                                                             cx,
                                                         );
                                                     }
@@ -1024,8 +1518,14 @@ impl Render for AppView {
             .and_then(|loaded| loaded.source.as_ref())
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .or_else(|| (!self.project_label.is_empty()).then(|| self.project_label.clone()))
+            .or_else(|| (!self.project.label.is_empty()).then(|| self.project.label.clone()))
             .unwrap_or_else(|| "未打开小说".into());
+        // 未正式保存标记：自动恢复存档不等于正式保存。
+        let current_file = if self.project.dirty {
+            format!("{current_file} ●")
+        } else {
+            current_file
+        };
         let mut center = div().id("content").flex_1().min_w_0().px_8().py_5().bg(rgb(
             if self.preview.is_some() && !self.show_original {
                 0xfffcf5
@@ -1037,6 +1537,53 @@ impl Render for AppView {
             self.editor.update(cx, |e, _| e.wrap_width = width);
             center = center.child(self.editor.clone());
         } else if let Some(c) = chapter {
+            // 查找命中高亮：仅已确认书稿（预览/编辑时不叠加旧坐标）。
+            let highlights: Vec<(std::ops::Range<usize>, bool)> = if self.preview.is_none() {
+                self.search
+                    .matches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.chapter == self.selected)
+                    .map(|(i, m)| (m.range.clone(), i == self.search.index))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // 超大章分页渲染：只创建当前页的行元素，避免全书 UI 一次性构建。
+            let total_lines = c.body.split_inclusive('\n').count();
+            let pages = total_lines.div_ceil(READING_PAGE_LINES);
+            let page = self.reading_page.min(pages.saturating_sub(1));
+            let skip = page * READING_PAGE_LINES;
+            let mut offset: usize = c.body.split_inclusive('\n').take(skip).map(str::len).sum();
+            let pager = (pages > 1).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(secondary_action(cx, "上一页", page > 0, move |v, cx| {
+                        v.reading_page = page.saturating_sub(1);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "第 {}/{pages} 页 · 每页 {READING_PAGE_LINES} 行",
+                                page + 1
+                            )),
+                    )
+                    .child(secondary_action(
+                        cx,
+                        "下一页",
+                        page + 1 < pages,
+                        move |v, cx| {
+                            v.reading_page = page + 1;
+                            cx.notify();
+                        },
+                    ))
+            });
             center = center
                 .overflow_y_scroll()
                 .track_scroll(&self.content_scroll)
@@ -1048,25 +1595,93 @@ impl Render for AppView {
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
                                 .pb_3()
                                 .mb_2()
                                 .border_b_1()
                                 .border_color(rgb(0xe8ece9))
                                 .flex_shrink_0()
-                                .child(c.title.clone()),
+                                .child(
+                                    div()
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child(c.title.clone()),
+                                )
+                                .child(secondary_action(cx, "复制本章", true, |v, cx| {
+                                    if let Some(c) =
+                                        v.active().and_then(|b| b.chapters.get(v.selected))
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            c.body.clone(),
+                                        ));
+                                        v.report("已复制本章正文", cx);
+                                    }
+                                })),
                         )
-                        .children(c.body.lines().map(|line| {
-                            div()
-                                .flex_shrink_0()
-                                .min_h(px(28.))
-                                .line_height(px(28.))
-                                .text_size(px(15.))
-                                .text_color(rgb(0x29332f))
-                                .child(line.to_owned())
-                        })),
+                        .children(pager)
+                        .children(
+                            c.body
+                                .split_inclusive('\n')
+                                .skip(skip)
+                                .take(READING_PAGE_LINES)
+                                .map(|raw| {
+                                    let line = raw.trim_end_matches('\n');
+                                    let line_start = offset;
+                                    offset += raw.len();
+                                    let mut hs = Vec::new();
+                                    for (range, current) in &highlights {
+                                        let s = range.start.max(line_start);
+                                        let e = range.end.min(line_start + line.len());
+                                        if s < e {
+                                            hs.push((
+                                                s - line_start..e - line_start,
+                                                gpui::HighlightStyle {
+                                                    background_color: Some(
+                                                        rgb(if *current {
+                                                            0xf0b45c
+                                                        } else {
+                                                            0xf5e0b0
+                                                        })
+                                                        .into(),
+                                                    ),
+                                                    ..Default::default()
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    let base = div()
+                                        .id(("line", line_start))
+                                        .flex_shrink_0()
+                                        .min_h(px(28.))
+                                        .line_height(px(28.))
+                                        .text_size(px(15.))
+                                        .text_color(rgb(0x29332f))
+                                        // 双击复制本段：无需进入编辑即可取用文字。
+                                        .on_click(cx.listener({
+                                            let line = line.to_owned();
+                                            move |v, ev: &gpui::ClickEvent, _, cx| {
+                                                if ev.click_count() == 2 {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(line.clone()),
+                                                    );
+                                                    v.report("已复制本段（双击）", cx);
+                                                }
+                                            }
+                                        }));
+                                    if hs.is_empty() {
+                                        base.child(line.to_owned())
+                                    } else {
+                                        base.child(
+                                            gpui::StyledText::new(line.to_owned())
+                                                .with_highlights(hs),
+                                        )
+                                    }
+                                }),
+                        ),
                 );
         } else {
             center = center.child(
@@ -1130,6 +1745,19 @@ impl Render for AppView {
                             .text_color(rgb(MUTED))
                             .child(current_file),
                     )
+                    .child(secondary_action(
+                        cx,
+                        if self.simple_mode {
+                            "专业模式"
+                        } else {
+                            "简洁模式"
+                        },
+                        true,
+                        |v, cx| {
+                            v.simple_mode = !v.simple_mode;
+                            cx.notify();
+                        },
+                    ))
                     .child(secondary_action(cx, "打开小说", idle, Self::open_dialog))
                     .child(action(
                         cx,

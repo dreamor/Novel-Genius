@@ -15,7 +15,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 enum Patch {
     BookInfo(String, Option<String>),
-    ChapterInfo(usize, String, Option<String>, u8),
+    ChapterInfo(usize, String, Option<String>, u8, u64),
     Body(usize, Edit),
     Chapters {
         start: usize,
@@ -31,11 +31,12 @@ impl Patch {
                 mem::swap(title, &mut book.title);
                 mem::swap(author, &mut book.author);
             }
-            Self::ChapterInfo(index, title, heading, level) => {
+            Self::ChapterInfo(index, title, heading, level, id) => {
                 let c = &mut book.chapters[*index];
                 mem::swap(title, &mut c.title);
                 mem::swap(heading, &mut c.heading);
                 mem::swap(level, &mut c.level);
+                mem::swap(id, &mut c.id);
             }
             Self::Body(index, edit) => {
                 let body = &mut book.chapters[*index].body;
@@ -56,7 +57,7 @@ impl Patch {
     fn bytes(&self) -> usize {
         mem::size_of::<Self>()
             + match self {
-                Self::BookInfo(t, a) | Self::ChapterInfo(_, t, a, _) => {
+                Self::BookInfo(t, a) | Self::ChapterInfo(_, t, a, _, _) => {
                     t.capacity() + a.as_ref().map_or(0, String::capacity)
                 }
                 Self::Body(_, edit) => edit.new.capacity(),
@@ -118,7 +119,9 @@ impl Transaction {
 
 #[derive(Debug)]
 pub struct Document {
-    book: OwnedBook,
+    /// 写时复制：快照（`snapshot`）为 O(1) Arc 克隆；仅在确有快照存活时
+    /// 下一次修改才复制全书，避免 UI 主线程为后台任务承担大书克隆。
+    book: std::sync::Arc<OwnedBook>,
     revision: u64,
     history: VecDeque<Transaction>,
     cursor: usize,
@@ -129,6 +132,7 @@ impl Document {
     pub fn new(mut book: OwnedBook) -> Self {
         if book.chapters.is_empty() {
             book.chapters.push(OwnedChapter {
+                id: crate::model::fresh_chapter_id(),
                 title: "正文".into(),
                 heading: None,
                 body: String::new(),
@@ -136,7 +140,7 @@ impl Document {
             });
         }
         Self {
-            book,
+            book: std::sync::Arc::new(book),
             revision: 0,
             history: VecDeque::new(),
             cursor: 0,
@@ -145,6 +149,16 @@ impl Document {
 
     pub fn book(&self) -> &OwnedBook {
         &self.book
+    }
+
+    /// O(1) 共享快照：后台整理/预览/自动保存持有它，不阻塞 UI 线程。
+    pub fn snapshot(&self) -> std::sync::Arc<OwnedBook> {
+        self.book.clone()
+    }
+
+    /// 写时复制的可变访问：有快照存活时此处才复制全书。
+    fn book_mut(&mut self) -> &mut OwnedBook {
+        std::sync::Arc::make_mut(&mut self.book)
     }
 
     /// 撤销/重做也会推进版本，不能复用旧预览坐标。
@@ -168,8 +182,12 @@ impl Document {
         let mut new = next.chapters;
         if old.len() == new.len() {
             for (i, (a, b)) in old.iter().zip(new).enumerate() {
-                if a.title != b.title || a.heading != b.heading || a.level != b.level {
-                    patches.push(Patch::ChapterInfo(i, b.title, b.heading, b.level));
+                if a.title != b.title
+                    || a.heading != b.heading
+                    || a.level != b.level
+                    || a.id != b.id
+                {
+                    patches.push(Patch::ChapterInfo(i, b.title, b.heading, b.level, b.id));
                 }
                 if a.body != b.body {
                     patches.push(body_patch(i, &a.body, &b.body));
@@ -236,6 +254,7 @@ impl Document {
                     chapter.title.clone(),
                     Some(format!("{h}\n")),
                     chapter.level,
+                    chapter.id,
                 ));
             }
         }
@@ -253,7 +272,7 @@ impl Document {
         // 两侧都计入预算，避免撤销后大段新增文本无上限地进入重做栈。
         let bytes = patches.iter().map(Patch::bytes).sum();
         let mut tx = Transaction { patches, bytes };
-        tx.swap(&mut self.book);
+        tx.swap(self.book_mut());
         tx.bytes += tx.patches.iter().map(Patch::bytes).sum::<usize>();
         self.history.push_back(tx);
         let mut total: usize = self.history.iter().map(|tx| tx.bytes).sum();
@@ -278,7 +297,13 @@ impl Document {
             return false;
         }
         self.cursor -= 1;
-        self.history[self.cursor].swap(&mut self.book);
+        let Self {
+            history,
+            book,
+            cursor,
+            ..
+        } = self;
+        history[*cursor].swap(std::sync::Arc::make_mut(book));
         self.revision += 1;
         true
     }
@@ -287,8 +312,14 @@ impl Document {
         if !self.can_redo() {
             return false;
         }
-        self.history[self.cursor].swap(&mut self.book);
-        self.cursor += 1;
+        let Self {
+            history,
+            book,
+            cursor,
+            ..
+        } = self;
+        history[*cursor].swap(std::sync::Arc::make_mut(book));
+        *cursor += 1;
         self.revision += 1;
         true
     }
@@ -595,7 +626,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.to_text(), "序\r\n手工切点\r\n新末行");
-        assert_eq!(out.chapters[1].body, "新末行");
+        // 默认拆分保留切点行在新章正文中（P0-01），编辑映射到同一章。
+        assert_eq!(out.chapters[1].body, "手工切点\r\n新末行");
         assert!(doc.undo() && doc.undo());
         assert_eq!(doc.book(), &original);
         assert!(doc.redo());
@@ -627,6 +659,30 @@ mod tests {
             assert!(apply_stages(&original, &[first, bad]).is_err());
             assert_eq!(original.to_text(), text);
         }
+    }
+
+    #[test]
+    fn merge_split_undo_redo_round_trip() {
+        let original = book("第1章\n甲\n第2章\n乙\n");
+        let mut doc = Document::new(original.clone());
+        // 合并第1、2章。
+        let mut merged = doc.book().clone();
+        merged.merge_with_next(0).unwrap();
+        assert!(doc.commit(doc.revision(), merged).unwrap());
+        assert_eq!(doc.book().to_text(), original.to_text());
+        // 在「乙」前拆分（默认保留切点行正文）。
+        let mut split = doc.book().clone();
+        let off = split.chapters[0].body.find("乙").unwrap();
+        split.split_at(0, off).unwrap();
+        assert!(doc.commit(doc.revision(), split).unwrap());
+        assert_eq!(doc.book().to_text(), original.to_text());
+        // 撤销两步回到原文，重做两步恢复。
+        assert!(doc.undo());
+        assert!(doc.undo());
+        assert_eq!(doc.book(), &original);
+        assert!(doc.redo());
+        assert!(doc.redo());
+        assert_eq!(doc.book().to_text(), original.to_text());
     }
 
     #[test]

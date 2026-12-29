@@ -96,6 +96,14 @@ pub(crate) fn write_outputs(
     converter: Option<&Path>,
     options: &epub::ExportOptions,
 ) -> Result<()> {
+    // 插图缺失/不可读/格式不支持时明确失败，不再静默把图片标记留成字面文本。
+    let missing = epub::missing_images(book, options.image_base.as_deref());
+    if !missing.is_empty() {
+        return Err(Error::Book(format!(
+            "插图无法嵌入（文件缺失、不可读或格式不支持）：{}。请确认图片位于源 TXT 所在目录（项目存档以记录的源目录为准），或修正正文中的图片引用后重试。",
+            missing.join("、")
+        )));
+    }
     // 按最终成书用字裁剪；源字体本身没有的字形仍需阅读器回退。
     let mut opts = options.clone();
     if let Some(raw) = opts.embed_font.take() {

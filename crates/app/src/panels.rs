@@ -1,7 +1,7 @@
 //! 右侧工具面板。所有改书操作交给 AppView，预览确认时由主视图接管。
 use super::*;
 
-fn column() -> gpui::Div {
+pub(super) fn column() -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -11,7 +11,7 @@ fn column() -> gpui::Div {
         .gap_3()
 }
 
-fn row() -> gpui::Div {
+pub(super) fn row() -> gpui::Div {
     div()
         .flex()
         .flex_wrap()
@@ -22,7 +22,7 @@ fn row() -> gpui::Div {
         .gap_1()
 }
 
-fn heading(label: &str) -> gpui::Div {
+pub(super) fn heading(label: &str) -> gpui::Div {
     div()
         .mt_2()
         .text_size(px(14.))
@@ -31,7 +31,7 @@ fn heading(label: &str) -> gpui::Div {
         .child(label.to_owned())
 }
 
-fn note(text: impl Into<String>) -> gpui::Div {
+pub(super) fn note(text: impl Into<String>) -> gpui::Div {
     div()
         .min_w_0()
         .max_w_full()
@@ -62,7 +62,7 @@ fn pill(label: &'static str, active: bool) -> gpui::Div {
 }
 
 // 禁用时不注册监听器；使用完整点击，避免拖动和滚动时误触。
-fn clickable(
+pub(super) fn clickable(
     cx: &Context<AppView>,
     id: impl Into<gpui::ElementId>,
     body: gpui::Div,
@@ -89,7 +89,7 @@ fn clickable(
     }
 }
 
-fn button(
+pub(super) fn button(
     cx: &Context<AppView>,
     label: &'static str,
     enabled: bool,
@@ -220,7 +220,7 @@ fn spacing(
 }
 
 // 只构建当前页，页码在导入、换书、撤销使总数缩小时也不越界。
-fn pager(
+pub(super) fn pager(
     cx: &Context<AppView>,
     id: &'static str,
     count: usize,
@@ -253,7 +253,17 @@ fn pager(
 
 impl AppView {
     pub(super) fn render_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let body = match self.panel {
+        // 简洁模式下专业面板不可达，回落到校对页。
+        let panel = if self.simple_mode
+            && !matches!(
+                self.panel,
+                Panel::Proof | Panel::Book | Panel::Export | Panel::Project
+            ) {
+            Panel::Proof
+        } else {
+            self.panel
+        };
+        let body = match panel {
             Panel::Proof => self.proof_panel(cx),
             Panel::Rules => self.rules_panel(cx),
             Panel::Chapters => self.chapters_panel(cx),
@@ -264,7 +274,7 @@ impl AppView {
         };
         // 面板内容独立滚动，固定标签不会随内容移出视口。
         div()
-            .id(("tools", self.panel as usize))
+            .id(("tools", panel as usize))
             .flex()
             .flex_col()
             .flex_1()
@@ -312,7 +322,8 @@ impl AppView {
         }
         column()
             .child(note(&self.status))
-            .child(note("输入编码 · 仅下次打开 TXT 生效，之后恢复自动"))
+            .when(!self.simple_mode, |d| {
+                d.child(note("输入编码 · 仅下次打开 TXT 生效，之后恢复自动"))
             .child(
                 row().id("input-encoding").children(
                     [
@@ -334,9 +345,10 @@ impl AppView {
                     }),
                 ),
             )
+            })
             .child(heading("方案预设 · 一键日常"))
             .child(note(
-                "智能整理（推荐）：清洗+排版+标题规范化+章节整理；保守整理：仅修明确格式、不动版式；网文精校：智能+屏蔽码/句号分段（配合已授权规则）；Kindle成书：智能整理后导出。",
+                "智能整理（推荐）：清洗+排版+标题规范化+章节整理；保守整理：仅修明确格式、不动版式；网文精校：智能+屏蔽码/句号分段（配合已授权规则）；Kindle成书：智能整理并切换 EPUB+MOBI 输出（需 Calibre）。",
             ))
             .child(
                 row()
@@ -347,26 +359,31 @@ impl AppView {
             )
             .child(heading("当前方案 · 自动整理与批处理共用"))
             .child(note(format!(
-                "已启用规则 {} 条，删除词 {} 条，错字词对 {} 条。导出：TXT + {} + 报告。",
+                "已启用规则 {} 条，删除词 {} 条，错字词对 {} 条，拼音还原 {} 对。导出：TXT + {} + 报告。",
                 self.rules.rules.iter().filter(|r| r.enabled).count(),
                 if self.rules.literals_enabled {
                     self.rules.literals.len()
                 } else {
                     0
                 },
-                if self.pairs_enabled {
-                    self.review_pairs.len()
+                if self.processing.pairs_enabled {
+                    self.processing.review_pairs.len()
                 } else {
                     0
                 },
-                self.format.label()
+                if self.processing.pinyin_enabled {
+                    self.processing.pinyin_pairs.len()
+                } else {
+                    0
+                },
+                self.export.format.label()
             )))
             .child(
                 row()
                     .child(button(cx, "整理预览", has_book, Self::auto_preview))
                     .child(button(cx, "编辑本章", has_book, Self::begin_edit)),
             )
-            .child(heading("查找替换"))
+            .child(heading("查找替换 · Enter 查找 · F3 下一处"))
             .child(self.search_field.clone())
             .child(self.replace_field.clone())
             .child(
@@ -378,16 +395,30 @@ impl AppView {
                         true,
                         |v, cx| {
                             v.use_regex = !v.use_regex;
-                            v.match_count = None;
+                            v.invalidate_search();
+                            cx.notify();
+                        },
+                    ))
+                    .child(clickable(
+                        cx,
+                        "current-chapter",
+                        checkbox("仅当前章", self.search.current_only),
+                        true,
+                        |v, cx| {
+                            v.search.current_only = !v.search.current_only;
+                            v.invalidate_search();
                             cx.notify();
                         },
                     ))
                     .child(button(cx, "查找", has_book, Self::find))
                     .child(button(cx, "预览全部替换", has_book, Self::replace_all))
-                    .when_some(self.match_count, |r, n| {
+                    .when_some(self.search.match_count, |r, n| {
                         r.child(note(format!("命中 {n} 处")))
                     }),
             )
+            .when(!self.search.matches.is_empty(), |d| {
+                d.child(self.search_results(cx))
+            })
             .child(
                 row()
                     .child(button(
@@ -403,9 +434,10 @@ impl AppView {
                         Self::redo_edit,
                     )),
             )
-            .child(heading("自动排版方案"))
+            .when(!self.simple_mode, |d| {
+                d.child(heading("自动排版方案"))
             .child(note(
-                "保守排版和全关会停用规则、删除清单与替换对，不删除已导入的内容。",
+                "保守排版和全关会停用规则、删除清单、替换对与拼音词表，不删除已导入的内容。",
             ))
             .child(
                 row()
@@ -414,16 +446,10 @@ impl AppView {
                         v.settings_changed(cx);
                     }))
                     .child(button(cx, "保守排版", true, |v, cx| {
-                        v.plan = Plan::standard();
-                        v.rules.disable_all();
-                        v.pairs_enabled = false;
-                        v.settings_changed(cx);
+                        v.disable_all_processing(Plan::standard(), cx);
                     }))
                     .child(button(cx, "全关", true, |v, cx| {
-                        v.plan = Plan::default();
-                        v.rules.disable_all();
-                        v.pairs_enabled = false;
-                        v.settings_changed(cx);
+                        v.disable_all_processing(Plan::default(), cx);
                     }))
                     .child(button(cx, "导入方案", true, Self::import_plan))
                     .child(button(cx, "导出方案", true, Self::export_plan)),
@@ -532,18 +558,19 @@ impl AppView {
             })
             .child(self.title_options(cx))
             .child(self.plan_actions(cx))
+            })
             .child(self.result_panel(cx))
             .child(self.audit_panel(cx))
     }
 
     fn result_panel(&self, cx: &Context<Self>) -> gpui::Div {
-        let Some((lines, output)) = &self.last_result else {
+        let Some(result) = &self.last_result else {
             return column();
         };
         let mut col = column()
             .child(heading("整理结果"))
-            .children(lines.iter().map(|l| note(l.clone())));
-        if let Some(dir) = output {
+            .children(result.lines.iter().map(|l| note(l.clone())));
+        if let Some(dir) = &result.output {
             col = col
                 .child(note(format!("输出目录：{}", dir.display())))
                 .child(note(
@@ -554,9 +581,29 @@ impl AppView {
                 v.open_output_dir(dir.clone(), cx)
             })));
         }
-        col.child(
+        // 「撤销整理」只针对本次整理事务：文档此后有任何新修改即过期，
+        // 不得再提供会撤掉无关手工编辑的入口。
+        let undo_ok = self
+            .loaded
+            .as_ref()
+            .is_some_and(|l| super::workflow::result_undo_available(result, &l.doc, self.idle()));
+        let stale = result.committed
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|l| l.doc.revision() != result.revision);
+        col.when(stale, |d| {
+            d.child(
+                note("文档已有新修改，此结果已过期，不能直接撤销整理；如需回退请用普通撤销逐步操作。")
+                    .text_color(rgb(0xa34a17)),
+            )
+        })
+        .when(!result.committed, |d| {
+            d.child(note("本次未修改正文，无需撤销。"))
+        })
+        .child(
             row()
-                .child(button(cx, "撤销整理", self.idle(), Self::undo_edit))
+                .child(button(cx, "撤销整理", undo_ok, Self::undo_edit))
                 .child(button(cx, "关闭结果", true, |v, cx| {
                     v.last_result = None;
                     cx.notify();
@@ -573,15 +620,15 @@ impl AppView {
                 "扫描防和谐间隔符/半角标点/硬回车/繁体/括号引号匹配/拼音/HTML 等，仅报告不改正文。",
             ))
             .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
-        if !self.audit_findings.is_empty() {
-            let hits: usize = self.audit_findings.iter().map(|(_, n, _)| n).sum();
+        if !self.audit.findings.is_empty() {
+            let hits: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
             col = col.child(note(format!("共 {hits} 处命中（检测→建议修复→预览）：")));
-            for fix in &self.audit_fixes {
-                let entry = self.audit_findings.iter().find(|(l, _, _)| l == fix.label);
+            for fix in &self.audit.fixes {
+                let entry = self.audit.findings.iter().find(|(l, _, _)| l == fix.label);
                 let count = entry.map_or(0, |(_, n, _)| *n);
                 col = col.child(note(format!("{} · {count}", fix.label)).text_color(rgb(0x975412)));
                 if let Some((_, _, samples)) = entry {
-                    for s in samples.iter().take(2) {
+                    for s in samples.iter().take(3) {
                         col = col.child(note(format!("  {s}")));
                     }
                 }
@@ -597,6 +644,56 @@ impl AppView {
                     v.apply_audit_fix(label, cx)
                 })));
             }
+        }
+        if !self.audit.hits.is_empty() {
+            col = col
+                .child(heading("问题清单 · 点击跳转"))
+                .child(note(format!(
+                    "共 {} 条，可逐条跳转原文或忽略本次（不改正文）。",
+                    self.audit.hits.len()
+                )))
+                .child(row().child(button(cx, "重新检查", has_book, Self::run_audit)));
+            let (bar, range) = pager(
+                cx,
+                "audit-hits",
+                self.audit.hits.len(),
+                self.audit.hit_page,
+                |v, n| v.audit.hit_page = n,
+            );
+            col = col.child(bar).children(range.map(|i| {
+                let h = &self.audit.hits[i];
+                let text = format!(
+                    "{} · 第{}章 L{} · {}",
+                    h.label,
+                    h.chapter + 1,
+                    h.line,
+                    h.text
+                );
+                let is_pinyin = h.label == "拼音";
+                let item = note(text).p_2().rounded_md().w_full().bg(rgb(0xf8f2e8));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .child(clickable(cx, ("audit-hit", i), item, true, move |v, cx| {
+                        v.jump_to_audit_hit(i, cx)
+                    }))
+                    .child(
+                        row()
+                            .child(button(cx, "忽略本次", true, move |v, cx| {
+                                v.ignore_audit_hit(i, cx)
+                            }))
+                            .child(button(cx, "白名单", true, move |v, cx| {
+                                v.whitelist_audit_hit(i, cx)
+                            }))
+                            .when(is_pinyin, |d| {
+                                d.child(button(cx, "加入拼音词表", true, move |v, cx| {
+                                    v.add_pinyin_from_hit(i, cx)
+                                }))
+                            }),
+                    )
+            }));
         }
         col
     }
@@ -656,13 +753,25 @@ impl AppView {
     fn rules_panel(&self, cx: &Context<Self>) -> gpui::Div {
         let has_book = self.loaded.is_some();
         let enabled = self.rules.rules.iter().any(|r| r.enabled) || self.rules.literals_enabled;
-        let (bar, range) = pager(
-            cx,
-            "rules",
-            self.rules.rules.len(),
-            self.rule_page,
-            |v, n| v.rule_page = n,
-        );
+        // 规则搜索：按名称/表达式子串过滤；分组过滤叠加；分页作用于过滤后的列表。
+        let q = self.rule_editor.search_text.to_lowercase();
+        let indices: Vec<usize> = self
+            .rules
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                (q.is_empty()
+                    || r.name.to_lowercase().contains(&q)
+                    || r.pattern.to_lowercase().contains(&q))
+                    && (self.rule_editor.group_filter.is_empty()
+                        || r.group == self.rule_editor.group_filter)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let (bar, range) = pager(cx, "rules", indices.len(), self.rule_page, |v, n| {
+            v.rule_page = n
+        });
         column()
             .child(heading("规则库校对"))
             .child(note(self.rule_summary()))
@@ -674,9 +783,8 @@ impl AppView {
                         has_book && enabled,
                         Self::rule_preview,
                     ))
-                    .child(button(cx, "全部停用", enabled || self.pairs_enabled, |v, cx| {
-                        v.rules.disable_all();
-                        v.pairs_enabled = false;
+                    .child(button(cx, "全部停用", enabled || self.processing.pairs_enabled || self.processing.pinyin_enabled, |v, cx| {
+                        v.disable_processing_inputs();
                         v.settings_changed(cx);
                     })),
             )
@@ -696,9 +804,88 @@ impl AppView {
             .child(self.literal_panel(cx))
             .child(heading("正则规则"))
             .child(note("匹配冲突时，排在前面的规则优先。"))
-            .when(self.rules.rules.is_empty(), |d| d.child(note("尚无规则")))
+            .child(self.rule_editor.search.clone())
+            .child({
+                let mut groups: Vec<String> = self
+                    .rules
+                    .rules
+                    .iter()
+                    .map(|r| r.group.clone())
+                    .filter(|g| !g.is_empty())
+                    .collect();
+                groups.sort();
+                groups.dedup();
+                let mut r = row().id("rule-groups");
+                r = r.child(clickable(
+                    cx,
+                    "group-all",
+                    note(format!("全部 ({})", self.rules.rules.len())),
+                    self.rule_editor.group_filter.is_empty(),
+                    |v, cx| {
+                        v.rule_editor.group_filter.clear();
+                        v.rule_page = 0;
+                        cx.notify();
+                    },
+                ));
+                for (gi, g) in groups.into_iter().enumerate() {
+                    let active = self.rule_editor.group_filter == g;
+                    let gg = g.clone();
+                    r = r.child(clickable(
+                        cx,
+                        ("group", gi),
+                        note(g),
+                        active,
+                        move |v, cx| {
+                            v.rule_editor.group_filter = gg.clone();
+                            v.rule_page = 0;
+                            cx.notify();
+                        },
+                    ));
+                }
+                r
+            })
+            .child(
+                row()
+                    .child(button(cx, "新建规则", true, |v, cx| {
+                        v.open_rule_editor(None, cx)
+                    }))
+                    .child(button(
+                        cx,
+                        "冲突检查",
+                        has_book && enabled,
+                        Self::check_rule_conflicts,
+                    )),
+            )
+            .child(heading("规则方案 · 多套切换"))
+            .child(self.rule_editor.profile_name.clone())
+            .child(
+                row().child(button(cx, "保存当前为方案", true, Self::save_rule_profile)),
+            )
+            .when(self.rule_editor.profiles.is_empty(), |d| {
+                d.child(note("尚无已保存方案。"))
+            })
+            .children(self.rule_editor.profiles.iter().map(|name| {
+                let load_name = name.clone();
+                let del_name = name.clone();
+                row()
+                    .child(note(name.clone()).flex_1())
+                    .child(button(cx, "切换", true, move |v, cx| {
+                        v.load_rule_profile(load_name.clone(), cx)
+                    }))
+                    .child(button(cx, "删除", true, move |v, cx| {
+                        v.delete_rule_profile(del_name.clone(), cx)
+                    }))
+            }))
+            .when(self.rule_editor.open, |d| d.child(self.rule_editor_panel(cx)))
+            .when(indices.is_empty(), |d| {
+                d.child(note(if self.rules.rules.is_empty() {
+                    "尚无规则"
+                } else {
+                    "没有匹配搜索词的规则"
+                }))
+            })
             .child(bar)
-            .children(range.map(|i| self.rule_card(i, cx)))
+            .children(range.map(|k| self.rule_card(indices[k], cx)))
             .child(heading("规则沙盒"))
             .child(note("使用「校对」页的查找、替换和正则开关，不修改原书。"))
             .child(self.sandbox_sample.clone())
@@ -713,11 +900,11 @@ impl AppView {
                     .child(button(
                         cx,
                         "扫描",
-                        has_book && !self.review_terms.is_empty(),
+                        has_book && !self.processing.review_terms.is_empty(),
                         Self::review_scan,
                     )),
             )
-            .child(note(self.review_count.map_or_else(
+            .child(note(self.processing.review_count.map_or_else(
                 || "未扫描".into(),
                 |n| format!("命中 {n} 处，仅提示"),
             )))
@@ -731,14 +918,17 @@ impl AppView {
                     .child(button(
                         cx,
                         "预览替换",
-                        has_book && !self.review_pairs.is_empty(),
+                        has_book && !self.processing.review_pairs.is_empty(),
                         Self::apply_review_pairs,
                     )),
             )
-            .child(note(format!("已导入 {} 对替换", self.review_pairs.len())))
-            .when(!self.review_pairs.is_empty(), |d| {
-                d.child(toggle(cx, "授权自动整理和批处理使用词对", self.pairs_enabled, |v| {
-                    v.pairs_enabled = !v.pairs_enabled;
+            .child(note(format!(
+                "已导入 {} 对替换",
+                self.processing.review_pairs.len()
+            )))
+            .when(!self.processing.review_pairs.is_empty(), |d| {
+                d.child(toggle(cx, "授权自动整理和批处理使用词对", self.processing.pairs_enabled, |v| {
+                    v.processing.pairs_enabled = !v.processing.pairs_enabled;
                 }))
             })
             .child(heading("拼音还原（用户词表）"))
@@ -751,14 +941,17 @@ impl AppView {
                     .child(button(
                         cx,
                         "预览还原",
-                        has_book && !self.pinyin_pairs.is_empty(),
+                        has_book && !self.processing.pinyin_pairs.is_empty(),
                         Self::apply_pinyin,
                     )),
             )
-            .child(note(format!("已导入 {} 对拼音还原词", self.pinyin_pairs.len())))
-            .when(!self.pinyin_pairs.is_empty(), |d| {
-                d.child(toggle(cx, "授权自动整理使用拼音词表", self.pinyin_enabled, |v| {
-                    v.pinyin_enabled = !v.pinyin_enabled;
+            .child(note(format!(
+                "已导入 {} 对拼音还原词",
+                self.processing.pinyin_pairs.len()
+            )))
+            .when(!self.processing.pinyin_pairs.is_empty(), |d| {
+                d.child(toggle(cx, "授权自动整理使用拼音词表", self.processing.pinyin_enabled, |v| {
+                    v.processing.pinyin_enabled = !v.processing.pinyin_enabled;
                 }))
             })
     }
@@ -792,6 +985,37 @@ impl AppView {
             .children(range.map(|i| note(format!("{} · {:?}", i + 1, terms[i]))))
     }
 
+    fn rule_editor_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        column()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0xbad2c8))
+            .child(note(if self.rule_editor.edit_index.is_some() {
+                "编辑规则（保存前不生效）"
+            } else {
+                "新建规则（保存后默认关闭）"
+            }))
+            .child(self.rule_editor.name.clone())
+            .child(self.rule_editor.pattern.clone())
+            .child(self.rule_editor.replacement.clone())
+            .child(self.rule_editor.group.clone())
+            .child(row().id("rule-mode").children(
+                [("仅审阅", 0u8), ("替换", 1), ("删除 · 高风险", 2)].map(|(name, m)| {
+                    choice(cx, name, self.rule_editor.edit_mode == m, move |v, cx| {
+                        v.rule_editor.edit_mode = m;
+                        cx.notify();
+                    })
+                }),
+            ))
+            .child(
+                row()
+                    .child(button(cx, "保存规则", true, Self::save_rule_editor))
+                    .child(button(cx, "取消", true, Self::close_rule_editor)),
+            )
+    }
+
     fn rule_card(&self, i: usize, cx: &Context<Self>) -> gpui::Div {
         use super::core::rules::Mode;
         let rule = &self.rules.rules[i];
@@ -823,10 +1047,58 @@ impl AppView {
                     .when(rule.legacy, |r| r.child(note("txtFormat"))),
             )
             .child(note(format!("{} · {}", i + 1, rule.name)).text_color(rgb(0x18342f)))
+            .when(!rule.group.is_empty(), |d| {
+                d.child(note(format!("分组：{}", rule.group)))
+            })
+            .when_some(self.rule_editor.conflicts.get(&i), |d, wins| {
+                let names: Vec<String> = wins
+                    .iter()
+                    .filter_map(|&w| self.rules.rules.get(w).map(|r| r.name.clone()))
+                    .collect();
+                d.child(
+                    note(format!("匹配冲突：「{}」优先于本规则", names.join("」「")))
+                        .text_color(rgb(0xa34a17)),
+                )
+            })
             .child(note(format!("匹配：{}", rule.pattern)))
             .when_some(
                 rule.replacement.as_ref().filter(|s| !s.is_empty()),
                 |d, s| d.child(note(format!("替换为：{s:?}"))),
+            )
+            .child(
+                row()
+                    .id(("rule-ops", i))
+                    .child(button(cx, "编辑", true, move |v, cx| {
+                        v.open_rule_editor(Some(i), cx)
+                    }))
+                    .child(button(cx, "复制", true, move |v, cx| {
+                        v.duplicate_rule(i, cx)
+                    }))
+                    .child(button(cx, "删除", true, move |v, cx| {
+                        v.delete_rule(i, cx)
+                    }))
+                    .child(button(cx, "上移", i > 0, move |v, cx| {
+                        v.move_rule(i, true, cx)
+                    }))
+                    .child(button(
+                        cx,
+                        "下移",
+                        i + 1 < self.rules.rules.len(),
+                        move |v, cx| v.move_rule(i, false, cx),
+                    )),
+            )
+            .child(
+                row()
+                    .id(("rule-test", i))
+                    .child(button(cx, "试跑样本", true, move |v, cx| {
+                        v.sandbox_run_rule(i, cx)
+                    }))
+                    .child(button(
+                        cx,
+                        "本书命中",
+                        self.loaded.is_some(),
+                        move |v, cx| v.rule_hits_on_book(i, cx),
+                    )),
             )
     }
 
@@ -839,8 +1111,35 @@ impl AppView {
         let next = ready && i + 1 < count;
         column()
             .child(heading("章节整理"))
+            .child(self.chapter_filter.search.clone())
+            .child(
+                row()
+                    .child(clickable(
+                        cx,
+                        "flagged-only",
+                        checkbox("仅告警章", self.chapter_filter.flagged_only),
+                        true,
+                        |v, cx| {
+                            v.chapter_filter.flagged_only = !v.chapter_filter.flagged_only;
+                            cx.notify();
+                        },
+                    ))
+                    .child(button(cx, "上一章", ready && i > 0, move |v, cx| {
+                        v.select(i - 1, cx)
+                    }))
+                    .child(button(cx, "下一章", next, move |v, cx| v.select(i + 1, cx)))
+                    .child(button(cx, "定位当前", ready, |v, cx| {
+                        v.chapter_filter.text.clear();
+                        v.chapter_filter.flagged_only = false;
+                        v.chapter_filter
+                            .search
+                            .update(cx, |f, cx| f.set_value(String::new(), cx));
+                        let s = v.selected;
+                        v.select(s, cx);
+                    })),
+            )
             .child(note(
-                "按章号稳定重排卷内章序（正文不变）；删除完全重复章（每组保留首个）；导出带 ??? 告警的章节清单。",
+                "搜索标题或输入章号过滤目录；Alt+↑/↓ 切换上下章。按章号稳定重排卷内章序（正文不变）；删除完全重复章（每组保留首个）；导出带 ??? 告警的章节清单。",
             ))
             .child(
                 row()
@@ -852,9 +1151,10 @@ impl AppView {
                         Self::remove_duplicate_chapters,
                     )),
             )
-            .child(note(
-                "目录中 Cmd 点击切换多选、Shift 点击选范围；「删除选中」逆序移除，预览确认，不可全选。",
-            ))
+            .child(note(format!(
+                "目录中 {}；「删除选中」逆序移除，预览确认，不可全选。",
+                multi_select_hint()
+            )))
             .child(
                 row()
                     .child(button(
@@ -889,9 +1189,8 @@ impl AppView {
                             .map(|b| {
                                 b.chapters
                                     .iter()
-                                    .enumerate()
-                                    .filter(|(_, c)| c.level == 0)
-                                    .map(|(i, _)| i)
+                                    .filter(|c| c.level == 0)
+                                    .map(|c| c.id)
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -906,19 +1205,61 @@ impl AppView {
             .child(
                 row()
                     .child(button(cx, "上移", ready && i > 0, move |v, cx| {
-                        v.chapter_op(|b| b.move_chapter(i, i - 1), cx)
+                        v.chapter_op(
+                            move |b| {
+                                let level = b.chapters[i].level;
+                                // 上一个同级兄弟子树的起点；越过上级（卷）不移动。
+                                let mut start = i - 1;
+                                while start > 0 && b.chapters[start].level > level {
+                                    start -= 1;
+                                }
+                                if b.chapters[start].level != level {
+                                    return Err(core::Error::Book(
+                                        "上方没有同级章节可交换".into(),
+                                    ));
+                                }
+                                b.move_subtree(i, start)
+                            },
+                            cx,
+                        )
                     }))
                     .child(button(cx, "下移", next, move |v, cx| {
-                        v.chapter_op(|b| b.move_chapter(i, i + 1), cx)
+                        v.chapter_op(
+                            move |b| {
+                                let level = b.chapters[i].level;
+                                let mut end = i + 1;
+                                while end < b.chapters.len() && b.chapters[end].level > level {
+                                    end += 1;
+                                }
+                                if end >= b.chapters.len() {
+                                    return Err(core::Error::Book(
+                                        "已是最后一个同级章节".into(),
+                                    ));
+                                }
+                                if b.chapters[end].level != level {
+                                    return Err(core::Error::Book(
+                                        "下方没有同级章节可交换".into(),
+                                    ));
+                                }
+                                // 越过下一个同级兄弟的整棵子树。
+                                let next_level = b.chapters[end].level;
+                                let mut e2 = end + 1;
+                                while e2 < b.chapters.len() && b.chapters[e2].level > next_level {
+                                    e2 += 1;
+                                }
+                                b.move_subtree(i, e2 - (end - i))
+                            },
+                            cx,
+                        )
                     }))
                     .child(button(cx, "与下章合并", next, move |v, cx| {
-                        v.chapter_op(|b| b.merge_with_next(i), cx)
+                        v.chapter_op(move |b| b.merge_with_next(i), cx)
                     }))
                     .child(button(
                         cx,
                         "删除本章",
                         ready && count > 1,
-                        move |v, cx| v.chapter_op(|b| b.remove(i), cx),
+                        move |v, cx| v.chapter_op(move |b| b.remove(i), cx),
                     )),
             )
             .child(self.rename_field.clone())
@@ -963,8 +1304,20 @@ impl AppView {
             .child(note("附加分章表达式（EasyPub 风格），与主规则取并集。"))
             .child(self.chapter_additional.clone())
             .child(row().child(button(cx, "按标题重分", ready, Self::resplit_pattern)))
-            .child(note("按指定字数均分（会重建手工边界）。"))
+            .child(note("按指定字数均分（会重建手工边界）。选择切分边界："))
             .child(self.split_size.clone())
+            .child(choices(
+                cx,
+                "切分边界 · 严格模式可能切断句子",
+                self.split_size_mode,
+                [
+                    ("行边界", 0usize),
+                    ("段落边界", 1),
+                    ("句子边界", 2),
+                    ("严格字数", 3),
+                ],
+                |v, m| v.split_size_mode = m,
+            ))
             .child(row().child(button(cx, "按长度均分", ready, Self::resplit_length)))
     }
 
@@ -1028,16 +1381,17 @@ impl AppView {
                 |d| d.child(note("未填作者，Kindle 可能显示 Unknown。").text_color(rgb(0xa34a17))),
             )
             .child(heading("封面"))
-            .child(note(&self.cover_label))
+            .child(note(&self.export.cover_label))
             .child(
                 row()
                     .child(choice(
                         cx,
                         "文字封面",
-                        matches!(self.cover, Cover::Text),
+                        matches!(self.export.cover, Cover::Text),
                         |v, cx| {
-                            v.cover = Cover::Text;
-                            v.cover_label = "文字封面".into();
+                            v.export.cover = Cover::Text;
+                            v.export.cover_label = "文字封面".into();
+                            v.export.cover_thumb = None;
                             cx.notify();
                         },
                     ))
@@ -1046,14 +1400,118 @@ impl AppView {
             .child(choices(
                 cx,
                 "电子书样式 · 不修改正文",
-                self.theme,
+                self.export.theme,
                 [
                     ("简洁", Theme::Simple),
                     ("网文护眼", Theme::Webnovel),
                     ("古籍", Theme::Classic),
                 ],
-                |v, n| v.theme = n,
+                |v, n| v.export.theme = n,
             ))
+            .child(heading("成品预览"))
+            .child(note("封面效果："))
+            .child(if let Some(thumb) = &self.export.cover_thumb {
+                div()
+                    .w(px(120.))
+                    .h(px(160.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .overflow_hidden()
+                    .child(gpui::img(thumb.clone()).w(px(120.)).h(px(160.)))
+            } else {
+                let title = self
+                    .loaded
+                    .as_ref()
+                    .map(|l| l.doc.book().title.clone())
+                    .unwrap_or_else(|| "书名".into());
+                let author = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.doc.book().author.clone())
+                    .unwrap_or_default();
+                div()
+                    .w(px(120.))
+                    .h(px(160.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(rgb(SELECTED))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(author),
+                    )
+            })
+            .child(note("正文排版示例（按当前样式）："))
+            .child({
+                let style = match self.export.theme {
+                    Theme::Webnovel => StyleOptions::webnovel(),
+                    Theme::Classic => StyleOptions::classic(),
+                    _ => StyleOptions::simple(),
+                };
+                let fs = 14. * style.font_size_percent as f32 / 100.;
+                let lh = fs * style.line_height_percent as f32 / 100.;
+                let indent = "　".repeat(style.indent_em.round() as usize);
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0xfffcf5))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().text_size(px(fs)).line_height(px(lh)).child(format!(
+                        "{indent}这是正文排版示例。缩进、行高与段距按当前电子书样式渲染。"
+                    )))
+                    .child(
+                        div()
+                            .mt(px(style.paragraph_spacing_em * fs))
+                            .text_size(px(fs))
+                            .line_height(px(lh))
+                            .child(format!("{indent}第二段示意。实际效果以阅读器为准。")),
+                    )
+            })
+            .when_some(self.active().map(|b| b.chapters.len()), |d, n| {
+                d.child(note(format!(
+                    "最终目录（前 40 项 / 共 {n} 项，按层级嵌套）："
+                )))
+            })
+            .when_some(self.active(), |d, book| {
+                d.children(
+                    book.chapters
+                        .iter()
+                        .take(40)
+                        .map(|c| note(format!("{}{}", "　".repeat(c.level as usize), c.title))),
+                )
+            })
+            .child(heading("插图资源"))
+            .child(row().child(button(
+                cx,
+                "扫描插图清单",
+                self.loaded.is_some(),
+                Self::scan_image_list,
+            )))
+            .when(self.image_list.is_empty(), |d| {
+                d.child(note("尚未扫描（正文无插图引用时清单为空）。"))
+            })
+            .children(self.image_list.iter().map(|(path, ok)| {
+                note(format!(
+                    "{} {path}",
+                    if *ok { "✓" } else { "✗ 缺失/不支持" }
+                ))
+                .text_color(rgb(if *ok { MUTED } else { 0xa33822 }))
+            }))
     }
 
     fn export_panel(&self, cx: &Context<Self>) -> gpui::Div {
@@ -1063,20 +1521,20 @@ impl AppView {
             .child(choices(
                 cx,
                 "EPUB 版本",
-                self.epub_version,
+                self.export.epub_version,
                 [("EPUB 2", EpubVersion::V2), ("EPUB 3", EpubVersion::V3)],
-                |v, n| v.epub_version = n,
+                |v, n| v.export.epub_version = n,
             ))
             .child(choices(
                 cx,
                 "输出格式",
-                self.format,
+                self.export.format,
                 [Format::Epub, Format::Mobi, Format::Azw3, Format::All].map(|f| (f.label(), f)),
-                |v, f| v.format = f,
+                |v, f| v.export.format = f,
             ))
             .child(row().child(button(cx, "制作电子书", ready, Self::export)))
             .child(row().child(button(cx, "选择输出位置", true, Self::pick_output)))
-            .child(note(self.export_base.as_ref().map_or_else(
+            .child(note(self.export.base.as_ref().map_or_else(
                 || "默认在原始 TXT 旁创建新目录。打开项目请先选择位置。".into(),
                 |p| p.display().to_string(),
             )))
@@ -1084,29 +1542,29 @@ impl AppView {
                 "制作电子书只导出当前已确认内容，不重复整理。两种导出均另存 UTF-8 TXT 和报告。Kindle 格式需本机安装 Calibre。",
             ))
             .child(heading("Calibre 转换器 · MOBI/AZW3 需要"))
-            .child(self.converter_field.clone())
+            .child(self.export.converter_field.clone())
             .child(row().child(button(cx, "选择程序", true, Self::pick_converter)))
             .child(note(self.converter_status(cx)))
             .child(heading("嵌入字体 · 可选"))
-            .child(note(&self.font_label))
+            .child(note(&self.export.font_label))
             .child(
                 row()
-                    .child(toggle(cx, "嵌入字体", self.embed_font, |v| {
-                        v.embed_font = !v.embed_font;
+                    .child(toggle(cx, "嵌入字体", self.export.embed_font, |v| {
+                        v.export.embed_font = !v.export.embed_font;
                     }))
                     .child(button(cx, "选择字体", true, Self::pick_font)),
             )
             .child(note(
                 "按全书用字子集化 TTF/TTC/OTF 后嵌入 EPUB，显著减小体积。",
             ))
-            .when(self.embed_font && self.font_bytes.is_none(), |d| {
+            .when(self.export.embed_font && self.export.font_bytes.is_none(), |d| {
                 d.child(note("尚未选择字体，请先「选择字体」。").text_color(rgb(0xa34a17)))
             })
             .child(heading("导出 TXT"))
             .child(choices(
                 cx,
                 "编码",
-                self.txt_encoding,
+                self.export.txt_encoding,
                 [
                     ("UTF-8", 0),
                     ("UTF-8 BOM", 1),
@@ -1117,14 +1575,14 @@ impl AppView {
                     ("UTF-16BE 无 BOM", 6),
                     ("BIG5", 7),
                 ],
-                |v, n| v.txt_encoding = n,
+                |v, n| v.export.txt_encoding = n,
             ))
             .child(choices(
                 cx,
                 "换行",
-                self.txt_newline,
+                self.export.txt_newline,
                 [("LF", 0), ("CRLF", 1), ("CR", 2)],
-                |v, n| v.txt_newline = n,
+                |v, n| v.export.txt_newline = n,
             ))
             .child(row().child(button(cx, "导出 TXT", ready, Self::export_txt)))
     }
@@ -1156,10 +1614,10 @@ impl AppView {
         };
         column()
             .child(heading("项目存档"))
-            .child(note(if self.project_label.is_empty() {
+            .child(note(if self.project.label.is_empty() {
                 "尚未保存或加载项目"
             } else {
-                &self.project_label
+                &self.project.label
             }))
             .child(
                 row()
@@ -1169,50 +1627,174 @@ impl AppView {
                         self.loaded.is_some(),
                         Self::save_project,
                     ))
+                    .child(button(
+                        cx,
+                        "另存为",
+                        self.loaded.is_some(),
+                        Self::save_project_as,
+                    ))
                     .child(button(cx, "加载项目", true, Self::load_project)),
             )
-            .child(note(".ngproj 保存正文、章节、书籍信息与规则库。"))
-            .when(!self.recoveries.is_empty(), |d| {
-                d.child(heading("恢复自动保存")).children(
-                    self.recoveries
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| paths("recover", i, p.clone())),
-                )
+            .child(note(if self.project.dirty {
+                "有未正式保存的修改（●）。Cmd/Ctrl+S 保存，Cmd/Ctrl+Shift+S 另存为。"
+            } else {
+                "Cmd/Ctrl+S 保存，Cmd/Ctrl+Shift+S 另存为。"
+            }))
+            .when_some(self.project.last_saved, |d, t| {
+                let mins = t.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0);
+                d.child(note(format!(
+                    "上次正式保存：{}",
+                    if mins == 0 {
+                        "刚刚".to_owned()
+                    } else if mins < 60 {
+                        format!("{mins} 分钟前")
+                    } else {
+                        format!("{} 小时前", mins / 60)
+                    }
+                )))
+            })
+            .child(note(
+                ".ngproj 保存正文、章节、书籍信息、规则库与排版方案。自动恢复存档不是正式保存。",
+            ))
+            .when(!self.project.recoveries.is_empty(), |d| {
+                d.child(heading("恢复自动保存"))
+                    .child(note(
+                        "自动恢复存档不是正式保存；恢复后请用「保存项目」另存为正式项目。",
+                    ))
+                    .children({
+                        // 按书籍分组（报告 6.1）：同名书稿的恢复存档归在一起。
+                        let mut groups: std::collections::BTreeMap<
+                            String,
+                            Vec<&project::RecoveryInfo>,
+                        > = std::collections::BTreeMap::new();
+                        for info in &self.project.recoveries {
+                            let title = info.title.clone().unwrap_or_else(|| {
+                                info.path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            });
+                            groups.entry(title).or_default().push(info);
+                        }
+                        let mut elems: Vec<gpui::Div> = Vec::new();
+                        for (title, infos) in groups {
+                            elems.push(
+                                note(format!("《{title}》 · {} 份存档", infos.len()))
+                                    .text_color(rgb(0x145f53)),
+                            );
+                            for info in infos {
+                                let when = info
+                                    .modified
+                                    .and_then(|t| t.elapsed().ok())
+                                    .map(|d| {
+                                        let mins = d.as_secs() / 60;
+                                        if mins < 60 {
+                                            format!("{mins} 分钟前")
+                                        } else {
+                                            format!("{} 小时前", mins / 60)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "时间未知".into());
+                                let size = format!("{:.1} MB", info.bytes as f64 / 1_048_576.);
+                                let path = info.path.clone();
+                                let confirming =
+                                    self.project.delete_confirm.as_ref() == Some(&path);
+                                let open_path = path.clone();
+                                let del_path = path;
+                                elems.push(
+                                    column()
+                                        .gap_1()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(0xeef4f1))
+                                        .child(note(format!("{when} · {size}")))
+                                        .child(
+                                            note(info.path.display().to_string())
+                                                .truncate()
+                                                .text_ellipsis_middle(),
+                                        )
+                                        .child(
+                                            row()
+                                                .child(button(cx, "恢复", true, move |v, cx| {
+                                                    v.open(open_path.clone(), cx)
+                                                }))
+                                                .child(button(
+                                                    cx,
+                                                    if confirming {
+                                                        "确认删除"
+                                                    } else {
+                                                        "删除"
+                                                    },
+                                                    true,
+                                                    move |v, cx| {
+                                                        v.request_delete_recovery(
+                                                            del_path.clone(),
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
+                                        ),
+                                );
+                            }
+                        }
+                        elems
+                    })
+                    .child(choices(
+                        cx,
+                        "恢复存档保留份数（清理时保留最近 N 份）",
+                        self.project.keep,
+                        [("3", 3usize), ("5", 5), ("10", 10), ("20", 20)],
+                        |v, n| v.project.keep = n,
+                    ))
+                    .child(row().child(button(
+                        cx,
+                        if self.project.cleanup_confirm {
+                            "确认清理"
+                        } else {
+                            "清理旧存档"
+                        },
+                        self.project.recoveries.len() > self.project.keep,
+                        Self::request_recovery_cleanup,
+                    )))
             })
             .child(heading("最近打开"))
-            .when(self.recent.is_empty(), |d| d.child(note("暂无记录")))
+            .when(self.project.recent.is_empty(), |d| {
+                d.child(note("暂无记录"))
+            })
             .children(
-                self.recent
+                self.project
+                    .recent
                     .iter()
                     .enumerate()
                     .map(|(i, p)| paths("recent", i, PathBuf::from(p))),
             )
     }
 
-    fn batch_panel(&self, cx: &Context<Self>) -> gpui::Div {
-        let idle = !self.batch_running;
+    pub(super) fn batch_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        let idle = !self.batch.running;
         let ready = idle
-            && self.batch_out.is_some()
-            && !self.batch_inputs.is_empty()
+            && self.batch.out.is_some()
+            && !self.batch.inputs.is_empty()
             && self.plan.validate().is_ok();
         column()
             .child(heading("批处理"))
+            .child(note(format!("任务状态：{}", self.batch.phase())))
             .child(
                 row()
                     .child(button(cx, "选择输入文件", idle, Self::batch_pick_inputs))
                     .child(button(cx, "选择目录", idle, Self::batch_pick_dir))
                     .child(button(cx, "选择输出目录", idle, Self::batch_pick_out)),
             )
-            .child(toggle(cx, "递归子目录", self.batch_recursive, |v| {
-                v.batch_recursive = !v.batch_recursive;
+            .child(toggle(cx, "递归子目录", self.batch.recursive, |v| {
+                v.batch.recursive = !v.batch.recursive;
             }))
             .child(note(format!(
                 "输入 {} 项（文件/目录，仅 .txt，自然排序）· {}",
-                self.batch_inputs.len(),
-                self.format.label()
+                self.batch.inputs.len(),
+                self.export.format.label()
             )))
-            .child(note(self.batch_out.as_ref().map_or_else(
+            .child(note(self.batch.out.as_ref().map_or_else(
                 || "尚未选择输出目录".into(),
                 |p| p.display().to_string(),
             )))
@@ -1221,9 +1803,20 @@ impl AppView {
                 "批处理使用自动探测编码，直接执行当前排版、已启用的规则、已授权的替换对与拼音词表。可先用单本「整理预览」复核。",
             ))
             .child(note("失败重试次数（0 表示不重试）："))
-            .child(self.batch_retry_field.clone())
+            .child(self.batch.retry_field.clone())
             .when_some(self.plan.validate().err(), |d, e| {
                 d.child(note(e.to_string()).text_color(rgb(0xa34a17)))
+            })
+            .when(!idle, |d| {
+                let (i, total, file) = self.batch.progress.lock().unwrap().clone();
+                d.child(
+                    note(if total == 0 {
+                        "正在准备…".to_owned()
+                    } else {
+                        format!("进度 {}/{total} · {file}", i + 1)
+                    })
+                    .text_color(rgb(0x975412)),
+                )
             })
             .child(
                 row()
@@ -1239,10 +1832,10 @@ impl AppView {
                     ))
                     .child(button(cx, "取消批处理", !idle, Self::batch_cancel)),
             )
-            .when(!self.batch_reports.is_empty(), |d| {
+            .when(!self.batch.reports.is_empty(), |d| {
                 d.child(heading("处理结果"))
             })
-            .children(self.batch_reports.iter().map(|r| {
+            .children(self.batch.reports.iter().map(|r| {
                 note(format!(
                     "{} · {}\n{}",
                     if r.ok { "成功" } else { "失败" },

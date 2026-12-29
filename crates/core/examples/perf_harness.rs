@@ -45,6 +45,7 @@ fn twenty_rules() -> RuleLibrary {
             replacement: repl.map(|s| (*s).to_owned()),
             enabled: true,
             legacy: false,
+            group: String::new(),
         });
     }
     lib

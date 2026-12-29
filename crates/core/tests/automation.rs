@@ -128,12 +128,15 @@ fn manual_boundaries_and_unrecognized_physical_headings_survive() {
         join_after: Some(1),
         ..Plan::standard()
     };
+    // 默认拆分保留切点行在新章正文中（P0-01）：非标题行不再被吸进标题，
+    // 作为正文参与排版；手工边界与全部文字保留。
     stable(
         &plan,
         &mut b,
-        "第1章 起  点!  \n　甲灯\n手 动!\n　乙丙\n第2章 终\n　丁",
+        "第1章 起  点!  \n　甲灯\n　手动！\n　乙丙\n第2章 终\n　丁",
     );
-    assert_eq!(b.chapters[1].title, "手 动!");
+    assert_eq!(b.chapters[1].title, "第1章 起  点!（续）");
+    assert_eq!(b.chapters[1].heading, None);
     let mut segments = OwnedBook::split_by_length("甲乙丙丁\n戊己庚辛\n", "书", None, 5).unwrap();
     stable(&plan, &mut segments, "　甲乙丙丁\n　戊己庚辛\n");
     assert_eq!(segments.chapters.len(), 2);
@@ -219,6 +222,7 @@ fn batch_matches_single_book_and_uses_selected_epub_style() {
         replacement: Some(" 亮".into()),
         enabled: true,
         legacy: false,
+        group: String::new(),
     });
     let plan = Plan {
         blank_lines: Some(1),

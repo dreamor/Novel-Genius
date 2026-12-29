@@ -82,3 +82,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build app (experimental)
         run: cargo build --locked -p novel-genius-app
+      # 桌面应用无头单元测试（UTF-16/IME 状态机/预览版本/统计/路径解析），
+      # 不依赖真实窗口，纳入常规必过门槛，覆盖用户操作链的关键纯逻辑。
+      - name: test app (headless unit tests)
+        run: cargo test --locked -p novel-genius-app

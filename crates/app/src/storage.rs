@@ -72,6 +72,24 @@ fn new_file(path: &Path, bytes: &[u8]) -> core::Result<()> {
     Ok(())
 }
 
+/// 解码封面缩略图（缓存于视图，避免每帧重解码）。
+fn decode_cover_thumb(cover: &Cover) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    match cover {
+        Cover::Image { bytes, mime } => {
+            let format = match mime.as_str() {
+                "image/png" => gpui::ImageFormat::Png,
+                "image/gif" => gpui::ImageFormat::Gif,
+                "image/svg+xml" => gpui::ImageFormat::Svg,
+                _ => gpui::ImageFormat::Jpeg,
+            };
+            gpui::Image::from_bytes(format, bytes.clone())
+                .to_image_data(gpui::SvgRenderer::new(std::sync::Arc::new(())))
+                .ok()
+        }
+        Cover::Text => None,
+    }
+}
+
 impl AppView {
     fn choose(
         &mut self,
@@ -148,20 +166,20 @@ impl AppView {
                 Ok((path, p, meta, nl))
             },
             move |v, (path, p, meta, nl), cx| {
-                v.edit_timer = None;
-                v.save_sequence += 1;
+                v.project.edit_timer = None;
+                v.project.save_sequence += 1;
                 v.edit_mode = false;
                 v.preview = None;
                 v.show_original = false;
                 v.draft.clear();
                 v.editor.update(cx, |e, cx| e.set_value(String::new(), cx));
-                v.project_label = if project_file {
+                v.project.label = if project_file {
                     path.display().to_string()
                 } else {
                     String::new()
                 };
-                v.txt_encoding = encoding_index(meta);
-                v.txt_newline = match nl {
+                v.export.txt_encoding = encoding_index(meta);
+                v.export.txt_newline = match nl {
                     Newline::Lf => 0,
                     Newline::CrLf => 1,
                     Newline::Cr => 2,
@@ -177,28 +195,107 @@ impl AppView {
                 v.rules.disable_all();
                 v.rule_page = 0;
                 v.literal_page = 0;
-                v.review_terms.clear();
+                v.rule_editor.open = false;
+                v.rule_editor.search_text.clear();
+                v.rule_editor.group_filter.clear();
+                v.rule_editor.conflicts.clear();
+                v.rule_editor
+                    .search
+                    .update(cx, |f, cx| f.set_value(String::new(), cx));
+                v.processing.review_terms.clear();
                 v.sandbox_out.clear();
-                v.cover = Cover::Text;
-                v.cover_label = "文字封面".into();
-                v.embed_font = false;
-                v.font_bytes = None;
-                v.font_label = "未选择字体".into();
-                v.review_pairs.clear();
-                v.pairs_enabled = false;
-                v.pinyin_pairs.clear();
-                v.pinyin_enabled = false;
-                v.audit_findings.clear();
-                v.audit_fixes.clear();
+                // 恢复工作现场：封面/字体/主题/导出配置与词对定义。
+                // 执行授权不随存档恢复：词对/拼音与规则一样默认停用。
+                v.export.cover = match &p.extras.cover {
+                    Some(c) => Cover::Image {
+                        bytes: c.bytes.clone(),
+                        mime: c.mime.clone(),
+                    },
+                    None => Cover::Text,
+                };
+                v.export.cover_thumb = decode_cover_thumb(&v.export.cover);
+                v.export.cover_label = match &v.export.cover {
+                    Cover::Image { .. } => "图片封面（项目存档）".into(),
+                    Cover::Text => "文字封面".into(),
+                };
+                v.export.font_path = p.extras.font_path.clone();
+                v.export.font_bytes = p
+                    .extras
+                    .font_path
+                    .as_ref()
+                    .and_then(|path| fs::read(path).ok());
+                v.export.embed_font = v.export.font_bytes.is_some();
+                v.export.font_label = match (&v.export.font_bytes, &v.export.font_path) {
+                    (Some(_), Some(path)) => Path::new(path)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    (None, Some(path)) => format!("字体缺失：{path}"),
+                    _ => "未选择字体".into(),
+                };
+                v.export.theme = match p.extras.theme.as_deref() {
+                    Some("webnovel") => Theme::Webnovel,
+                    Some("classic") => Theme::Classic,
+                    _ => Theme::Simple,
+                };
+                v.export.epub_version = if p.extras.epub_version == Some(3) {
+                    EpubVersion::V3
+                } else {
+                    EpubVersion::V2
+                };
+                v.export.format = match p.extras.kindle_format.as_deref() {
+                    Some("mobi") => Format::Mobi,
+                    Some("azw3") => Format::Azw3,
+                    Some("all") => Format::All,
+                    _ => Format::Epub,
+                };
+                v.processing.review_pairs = p.extras.review_pairs.clone();
+                v.processing.pairs_enabled = false;
+                v.processing.pinyin_pairs = p.extras.pinyin_pairs.clone();
+                v.processing.pinyin_enabled = false;
+                v.audit_plan_before = None;
+                v.audit.clear_results();
+                v.audit.whitelist = p.extras.audit_whitelist.clone();
                 v.last_result = None;
+                v.last_organize = None;
+                v.rerun_prompt = None;
+                v.export.check = None;
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
                 v.collapsed.clear();
-                v.selected = 0;
+                // 恢复章节折叠状态（按稳定 ID，报告 2.5）。
+                if let Some(arr) = p
+                    .view_state
+                    .as_ref()
+                    .and_then(|s| s.get("collapsed"))
+                    .and_then(|c| c.as_array())
+                {
+                    v.collapsed = arr.iter().filter_map(|n| n.as_u64()).collect();
+                }
+                // 恢复上次工作位置（视图状态）；越界时钳制到末章。
+                v.selected = p
+                    .view_state
+                    .as_ref()
+                    .and_then(|s| s.get("selected"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0)
+                    .min(p.book.chapters.len().saturating_sub(1));
                 v.chapter_scroll = UniformListScrollHandle::new();
+                v.chapter_filter.text.clear();
+                v.chapter_filter.flagged_only = false;
+                v.chapter_filter
+                    .search
+                    .update(cx, |f, cx| f.set_value(String::new(), cx));
+                v.invalidate_search();
+                v.image_list.clear();
+                v.reading_page = 0;
+                v.project.dirty = false;
+                v.project.last_saved = None;
                 let file = path.display().to_string();
                 project::push_recent(&file);
-                v.recent = project::load_recent();
+                v.project.recent = project::load_recent();
                 v.loaded = Some(Loaded {
                     doc: Document::new(p.book),
                     source: p.source_path.map(PathBuf::from),
@@ -208,14 +305,35 @@ impl AppView {
                     recovery: Recovery::new(),
                 });
                 v.refresh(cx);
-                v.report(
-                    format!("{file} · {} · {:?}", project::encoding_label(meta), nl),
-                    cx,
-                );
+                let restored_recovery = project_file
+                    && path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("recovery-"));
+                if restored_recovery {
+                    v.report(
+                        format!("{file} · 已恢复自动存档，请用「保存项目」另存为正式项目"),
+                        cx,
+                    );
+                } else {
+                    let font_warn = if v.export.font_path.is_some() && v.export.font_bytes.is_none()
+                    {
+                        " · 字体文件缺失，嵌入已停用"
+                    } else {
+                        ""
+                    };
+                    v.report(
+                        format!(
+                            "{file} · {} · {:?}{font_warn}",
+                            project::encoding_label(meta),
+                            nl
+                        ),
+                        cx,
+                    );
+                }
             },
         );
     }
-    fn current_book(&self, _cx: &App) -> Option<OwnedBook> {
+    pub(super) fn current_book(&self, _cx: &App) -> Option<OwnedBook> {
         // 输入框的已上屏编辑已进入 Document；导出和快照绝不混入 IME 组字或预览值。
         Some(self.loaded.as_ref()?.doc.book().clone())
     }
@@ -236,14 +354,52 @@ impl AppView {
                 .ok()?;
             book = draft.book().clone();
         }
-        Some(Project::from_book(
+        let mut p = Project::from_book(
             book,
             self.rules.clone(),
             self.plan.clone(),
             l.meta,
             l.newline,
             l.source.as_deref(),
-        ))
+        );
+        // 完整工作现场：词对/拼音定义（不含执行授权）、封面、字体引用、导出配置。
+        p.extras.review_pairs = self.processing.review_pairs.clone();
+        p.extras.pinyin_pairs = self.processing.pinyin_pairs.clone();
+        p.extras.cover = match &self.export.cover {
+            Cover::Image { bytes, mime } => Some(project::ProjectCover {
+                mime: mime.clone(),
+                bytes: bytes.clone(),
+            }),
+            Cover::Text => None,
+        };
+        p.extras.font_path = self.export.font_path.clone();
+        p.extras.audit_whitelist = self.audit.whitelist.clone();
+        p.extras.theme = Some(
+            match self.export.theme {
+                Theme::Webnovel => "webnovel",
+                Theme::Classic => "classic",
+                _ => "simple",
+            }
+            .to_owned(),
+        );
+        p.extras.epub_version = Some(match self.export.epub_version {
+            EpubVersion::V3 => 3,
+            _ => 2,
+        });
+        p.extras.kindle_format = Some(
+            match self.export.format {
+                Format::Mobi => "mobi",
+                Format::Azw3 => "azw3",
+                Format::All => "all",
+                _ => "epub",
+            }
+            .to_owned(),
+        );
+        p.view_state = Some(serde_json::json!({
+            "selected": self.selected,
+            "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
+        }));
+        Some(p)
     }
     /// 关闭/换书不能依赖下一帧或异步回调。用同一会话的更高序号同步提交，
     /// 即使先前的后台任务迟到，也不能把最终快照覆盖回去。
@@ -253,17 +409,17 @@ impl AppView {
         };
         let editor = self.editor.read(cx);
         let unobserved = self.edit_mode && !editor.composing() && editor.value() != self.draft;
-        if !self.recovery_pending && !unobserved {
+        if !self.project.recovery_pending && !unobserved {
             return Ok(());
         }
-        self.edit_timer = None;
-        self.recovery_pending = true;
-        self.save_sequence += 1;
+        self.project.edit_timer = None;
+        self.project.recovery_pending = true;
+        self.project.save_sequence += 1;
         let snapshot = self
             .snapshot(cx)
             .ok_or_else(|| core::Error::Book("无法创建恢复快照".into()))?;
-        l.recovery.save(self.save_sequence, &snapshot)?;
-        self.recovery_pending = false;
+        l.recovery.save(self.project.save_sequence, &snapshot)?;
+        self.project.recovery_pending = false;
         Ok(())
     }
     pub(super) fn prepare_to_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -279,45 +435,46 @@ impl AppView {
     }
     pub(super) fn defer_save(&mut self, cx: &mut Context<Self>) {
         // 不能等到防抖期结束才使上一个后台保存的回调失效。
-        self.save_sequence += 1;
-        self.recovery_pending = true;
+        self.project.save_sequence += 1;
+        self.project.recovery_pending = true;
         let timer = cx.background_executor().timer(Duration::from_millis(800));
-        self.edit_timer = Some(cx.spawn(async move |this, cx| {
+        self.project.edit_timer = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |v, cx| v.save_recovery(cx));
         }));
     }
     pub(super) fn settings_changed(&mut self, cx: &mut Context<Self>) {
         if self.loaded.is_some() {
+            self.project.dirty = true;
             self.defer_save(cx);
         }
         cx.notify();
     }
     pub(super) fn save_recovery(&mut self, cx: &mut Context<Self>) {
-        self.edit_timer = None;
+        self.project.edit_timer = None;
         let Some(l) = &self.loaded else {
             return;
         };
         let session = l.recovery.clone();
-        self.recovery_pending = true;
-        self.save_sequence += 1;
+        self.project.recovery_pending = true;
+        self.project.save_sequence += 1;
         let Some(p) = self.snapshot(cx) else {
             self.report("自动保存失败：无法创建恢复快照", cx);
             return;
         };
-        let seq = self.save_sequence;
+        let seq = self.project.save_sequence;
         let job = cx
             .background_executor()
             .spawn(async move { session.save(seq, &p) });
         cx.spawn(async move |this, cx| {
             let saved = job.await;
             let _ = this.update(cx, |v, cx| {
-                if v.save_sequence == seq {
+                if v.project.save_sequence == seq {
                     if let Err(e) = saved {
                         v.report(format!("自动保存失败：{e}"), cx);
                     } else {
-                        v.recovery_pending = false;
-                        v.recoveries = project::recoveries();
+                        v.project.recovery_pending = false;
+                        v.project.recoveries = project::recovery_infos();
                         cx.notify();
                     }
                 }
@@ -325,7 +482,26 @@ impl AppView {
         })
         .detach();
     }
+    /// Cmd/Ctrl+S：已有正式项目路径时直接覆盖保存（原子写）；
+    /// 尚未保存过或当前是自动恢复存档时走「另存为」。
     pub(super) fn save_project(&mut self, cx: &mut Context<Self>) {
+        let label = self.project.label.clone();
+        let path = Path::new(&label);
+        let is_formal = !label.is_empty()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"))
+            && !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("recovery-"));
+        if is_formal {
+            self.save_project_to(PathBuf::from(label), cx);
+        } else {
+            self.save_project_as(cx);
+        }
+    }
+    /// Cmd/Ctrl+Shift+S：始终弹出另存为。
+    pub(super) fn save_project_as(&mut self, cx: &mut Context<Self>) {
         self.choose(
             rfd::AsyncFileDialog::new()
                 .add_filter("项目", &["ngproj"])
@@ -340,23 +516,84 @@ impl AppView {
                     v.report("请使用 .ngproj 扩展名", cx);
                     return;
                 }
-                let Some(p) = v.snapshot(cx) else {
-                    return;
-                };
-                v.work(
-                    "保存中…",
-                    cx,
-                    move || {
-                        p.save(&path)?;
-                        Ok(path)
-                    },
-                    |v, path, cx| {
-                        v.project_label = path.display().to_string();
-                        v.report(format!("已保存 {}", path.display()), cx);
-                    },
-                );
+                v.save_project_to(path, cx);
             },
         );
+    }
+    fn save_project_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(p) = self.snapshot(cx) else {
+            return;
+        };
+        self.work(
+            "保存中…",
+            cx,
+            move || {
+                p.save(&path)?;
+                Ok(path)
+            },
+            |v, path, cx| {
+                v.project.label = path.display().to_string();
+                v.project.dirty = false;
+                v.project.last_saved = Some(SystemTime::now());
+                v.report(format!("已保存 {}", path.display()), cx);
+            },
+        );
+    }
+    /// 请求删除恢复存档：首次点击标记确认，再次点击才真正删除。
+    /// 只接受恢复文件名，绝不删除正式项目。
+    pub(super) fn request_delete_recovery(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.project.delete_confirm.as_ref() == Some(&path) {
+            self.project.delete_confirm = None;
+            let name_ok = path.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n == "recovery.ngproj" || (n.starts_with("recovery-") && n.ends_with(".ngproj"))
+            });
+            if name_ok {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.project.recoveries = project::recovery_infos();
+                        self.report(format!("已删除恢复存档 {}", path.display()), cx);
+                    }
+                    Err(e) => self.report(format!("删除失败：{e}"), cx),
+                }
+            }
+        } else {
+            self.project.delete_confirm = Some(path);
+            self.report("再次点击「确认删除」才会删除（可能含未保存书稿）", cx);
+        }
+        cx.notify();
+    }
+    /// 保留最近 N 份恢复存档（份数可配置），清理更旧的；同样需要二次确认。
+    pub(super) fn request_recovery_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.project.cleanup_confirm {
+            self.project.cleanup_confirm = false;
+            let keep = self.project.keep;
+            let old: Vec<PathBuf> = self
+                .project
+                .recoveries
+                .iter()
+                .skip(keep)
+                .map(|i| i.path.clone())
+                .collect();
+            let mut n = 0;
+            for p in old {
+                if fs::remove_file(&p).is_ok() {
+                    n += 1;
+                }
+            }
+            self.project.recoveries = project::recovery_infos();
+            self.report(format!("已清理 {n} 份旧恢复存档（保留最近 {keep} 份）"), cx);
+        } else {
+            self.project.cleanup_confirm = true;
+            self.report(
+                format!(
+                    "再次点击确认：保留最近 {} 份恢复存档，删除其余",
+                    self.project.keep
+                ),
+                cx,
+            );
+        }
+        cx.notify();
     }
     /// 导出章节标题列表（顺序/标题/字数/检查标记），对应 txtFormat 的「导出章节标题列表」。
     pub(super) fn export_chapter_list(&mut self, cx: &mut Context<Self>) {
@@ -388,9 +625,9 @@ impl AppView {
                 let Some(l) = &v.loaded else {
                     return;
                 };
-                let book = l.doc.book().clone();
-                let meta = output_encoding(v.txt_encoding);
-                let nl = match v.txt_newline {
+                let snapshot = l.doc.snapshot();
+                let meta = output_encoding(v.export.txt_encoding);
+                let nl = match v.export.txt_newline {
                     0 => Newline::Lf,
                     2 => Newline::Cr,
                     _ => Newline::CrLf,
@@ -399,7 +636,7 @@ impl AppView {
                     "导出 TXT…",
                     cx,
                     move || {
-                        let content = text::restore_newline(&book.to_text(), nl);
+                        let content = text::restore_newline(&snapshot.to_text(), nl);
                         new_file(&path, &text::encode(&content, meta)?)?;
                         Ok(path)
                     },
@@ -441,8 +678,9 @@ impl AppView {
                         ))
                     },
                     |v, (path, cover), cx| {
-                        v.cover = cover;
-                        v.cover_label = path
+                        v.export.cover_thumb = decode_cover_thumb(&cover);
+                        v.export.cover = cover;
+                        v.export.cover_label = path
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
@@ -455,7 +693,7 @@ impl AppView {
     }
     pub(super) fn output_dir(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
-        let base = self.export_base.as_deref().or_else(|| {
+        let base = self.export.base.as_deref().or_else(|| {
             // 恢复存档不是小说所在目录；缺少来源时要求明确选择。
             if l.from_project {
                 return None;
@@ -479,42 +717,61 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 if let Some(f) = out {
-                    v.export_base = Some(f.path().to_owned());
+                    v.export.base = Some(f.path().to_owned());
                 }
                 cx.notify();
             });
         })
         .detach();
     }
+    /// 插图基准目录：与核心 [`Project::resource_base`] 同一语义——优先存档记录的
+    /// 源 TXT 目录（仍存在时），否则退回项目文件所在目录；不因另存项目而漂移。
+    pub(super) fn image_base(&self) -> Option<PathBuf> {
+        let l = self.loaded.as_ref()?;
+        if let Some(dir) = l
+            .source
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        {
+            return Some(dir.to_path_buf());
+        }
+        if l.from_project && !self.project.label.is_empty() {
+            return Some(
+                Path::new(&self.project.label)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            );
+        }
+        None
+    }
     pub(super) fn export_options(&self) -> ExportOptions {
-        let style = match self.theme {
+        let style = match self.export.theme {
             Theme::Webnovel => StyleOptions::webnovel(),
             Theme::Classic => StyleOptions::classic(),
             _ => StyleOptions::simple(),
         };
         ExportOptions {
-            version: self.epub_version,
-            cover: self.cover.clone(),
+            version: self.export.epub_version,
+            cover: self.export.cover.clone(),
             style,
             include_ncx: true,
             // 原始字体字节；导出时按全书用字自动子集化（单本/批处理逐文件裁剪）。
-            embed_font: if self.embed_font {
-                self.font_bytes.clone()
+            embed_font: if self.export.embed_font {
+                self.export.font_bytes.clone()
             } else {
                 None
             },
-            // 插图相对路径以已加载源文件所在目录解析。
-            image_base: self
-                .loaded
-                .as_ref()
-                .and_then(|l| l.source.as_deref())
-                .and_then(std::path::Path::parent)
-                .map(std::path::Path::to_path_buf),
+            // 插图相对路径以资源基准目录解析（源 TXT 目录优先，项目目录兜底）。
+            image_base: self.image_base(),
         }
     }
     pub(super) fn pick_converter(&mut self, cx: &mut Context<Self>) {
         self.choose(rfd::AsyncFileDialog::new(), false, cx, |v, path, cx| {
-            v.converter_field
+            v.export
+                .converter_field
                 .update(cx, |f, cx| f.set_value(path.display().to_string(), cx));
             v.report(format!("已指定 Calibre：{}", path.display()), cx);
         });
@@ -530,13 +787,14 @@ impl AppView {
                     cx,
                     move || Ok((path.clone(), fs::read(&path)?)),
                     |v, (path, bytes), cx| {
-                        v.font_label = path
+                        v.export.font_label = path
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        v.font_bytes = Some(bytes);
-                        v.embed_font = true;
+                        v.export.font_path = Some(path.display().to_string());
+                        v.export.font_bytes = Some(bytes);
+                        v.export.embed_font = true;
                         v.report("已载入字体，导出时按用字子集化嵌入", cx);
                     },
                 );
@@ -547,9 +805,12 @@ impl AppView {
         self.import(
             "txt",
             |v, s| {
-                v.pairs_enabled = false;
-                v.review_pairs = core::review::parse_pairs(s);
-                Ok(format!("导入 {} 对错字/敏感词替换", v.review_pairs.len()))
+                v.processing.pairs_enabled = false;
+                v.processing.review_pairs = core::review::parse_pairs(s);
+                Ok(format!(
+                    "导入 {} 对错字/敏感词替换",
+                    v.processing.review_pairs.len()
+                ))
             },
             cx,
         );
@@ -559,11 +820,11 @@ impl AppView {
         self.import(
             "txt",
             |v, s| {
-                v.pinyin_enabled = false;
-                v.pinyin_pairs = core::review::parse_pairs(s);
+                v.processing.pinyin_enabled = false;
+                v.processing.pinyin_pairs = core::review::parse_pairs(s);
                 Ok(format!(
                     "导入 {} 对拼音还原词（仅用户确认）",
-                    v.pinyin_pairs.len()
+                    v.processing.pinyin_pairs.len()
                 ))
             },
             cx,
@@ -573,28 +834,41 @@ impl AppView {
         if !self.idle() {
             return;
         }
-        let Some(book) = self.current_book(cx) else {
-            return;
-        };
-        if book.title.is_empty() {
-            self.report("请填写书名", cx);
-            return;
-        }
         let Some(dir) = self.output_dir() else {
             self.report("请先选择输出目录", cx);
             return;
         };
+        self.preflight_export(dir, cx);
+    }
+    /// 只发布当前已确认书稿到指定目录，不重复执行任何整理（导出页与
+    /// 「仅导出当前书稿」共用）。
+    pub(super) fn export_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        if l.doc.book().title.is_empty() {
+            self.report("请填写书名", cx);
+            return;
+        }
+        let snapshot = l.doc.snapshot();
         let opts = self.export_options();
-        let formats = self.format.kinds();
+        let formats = self.export.format.kinds();
         let converter = self.converter_path(cx);
         self.work(
             "正在制作电子书…",
             cx,
             move || {
                 // 只发布已确认的书籍，不再次运行当前方案或已授权的规则。
-                core::workflow::Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])?
-                    .run(book)?
-                    .publish(&dir, formats, converter.as_deref(), &opts)?;
+                core::service::export_confirmed(
+                    &snapshot,
+                    &dir,
+                    formats,
+                    converter.as_deref(),
+                    &opts,
+                )?;
                 Ok(dir)
             },
             |v, dir, cx| v.report(format!("完成：{}", dir.display()), cx),
@@ -664,9 +938,9 @@ impl AppView {
         self.import(
             "txt",
             |v, s| {
-                v.review_terms = core::legacy_import::parse_review_list(s);
-                v.review_count = None;
-                Ok(format!("导入 {} 个审阅词", v.review_terms.len()))
+                v.processing.review_terms = core::legacy_import::parse_review_list(s);
+                v.processing.review_count = None;
+                Ok(format!("导入 {} 个审阅词", v.processing.review_terms.len()))
             },
             cx,
         );
@@ -728,7 +1002,7 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 if let Some(files) = files {
-                    v.batch_inputs = files.into_iter().map(|f| f.path().to_owned()).collect();
+                    v.batch.inputs = files.into_iter().map(|f| f.path().to_owned()).collect();
                 }
                 cx.notify();
             });
@@ -743,7 +1017,7 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 if let Some(f) = out {
-                    v.batch_out = Some(f.path().to_owned());
+                    v.batch.out = Some(f.path().to_owned());
                 }
                 cx.notify();
             });
@@ -751,10 +1025,18 @@ impl AppView {
         .detach();
     }
     pub(super) fn batch_run(&mut self, cx: &mut Context<Self>) {
-        let Some(out_dir) = self.batch_out.clone() else {
+        if !self.idle() {
+            return;
+        }
+        let Some(out_dir) = self.batch.out.clone() else {
             return;
         };
-        let inputs = match core::batch::collect_inputs(&self.batch_inputs, self.batch_recursive) {
+        // 排除本次输出目录及其子目录，防止递归扫描把上一轮产物当作新输入。
+        let inputs = match core::batch::collect_inputs_with_output(
+            &self.batch.inputs,
+            self.batch.recursive,
+            &out_dir,
+        ) {
             Ok(v) if !v.is_empty() => v,
             Ok(_) => {
                 self.report("批处理未找到任何 TXT 输入", cx);
@@ -765,11 +1047,12 @@ impl AppView {
                 return;
             }
         };
+        let total = inputs.len();
         let job = core::batch::BatchJob {
             inputs,
             rules: self.rules.clone(),
             out_dir,
-            formats: self.format.kinds().to_vec(),
+            formats: self.export.format.kinds().to_vec(),
             export_epub: true,
         };
         let plan = self.plan.clone();
@@ -777,39 +1060,67 @@ impl AppView {
         let pairs = self.authorized_pairs();
         let pinyin = self.authorized_pinyin();
         let retry = self
-            .batch_retry_field
+            .batch
+            .retry_field
             .read(cx)
             .value()
             .trim()
             .parse::<usize>()
             .unwrap_or(0);
         // 每次启动重置取消标志，供「取消批处理」按钮置位。
-        self.batch_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel = self.batch_cancel.clone();
-        self.batch_running = true;
+        self.batch.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.batch.cancelling = false;
+        let cancel = self.batch.cancel.clone();
+        // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
+        let converter = self.converter_path(cx);
+        // 进度共享给后台回调；UI 定时刷新，运行中始终可见进度与取消入口。
+        let progress_state = self.batch.progress.clone();
+        *progress_state.lock().unwrap() = (0, total, String::new());
+        self.batch.running = true;
         let control = core::batch::BatchControl {
             pinyin,
             cancel,
             retries: retry,
         };
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let Ok(keep) = this.update(cx, |v, cx| {
+                if v.batch.running {
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }) else {
+                break;
+            };
+            if !keep {
+                break;
+            }
+        })
+        .detach();
         self.work(
             "正在批量处理…",
             cx,
             move || {
                 Ok(core::batch::run_controlled(
                     &job,
-                    None,
+                    converter.as_deref(),
                     &plan,
                     &options,
                     pairs,
                     &control,
-                    |_, _, _| {},
+                    move |i, total, file| {
+                        *progress_state.lock().unwrap() = (i, total, file.to_owned());
+                    },
                 ))
             },
             |v, reports, cx| {
                 let n = reports.iter().filter(|r| r.ok).count();
                 v.report(format!("批处理成功 {n}/{}", reports.len()), cx);
-                v.batch_reports = reports;
+                v.batch.reports = reports;
             },
         );
     }
@@ -822,7 +1133,7 @@ impl AppView {
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 if let Some(dir) = dir {
-                    v.batch_inputs.push(dir.path().to_owned());
+                    v.batch.inputs.push(dir.path().to_owned());
                 }
                 cx.notify();
             });
@@ -831,8 +1142,10 @@ impl AppView {
     }
     /// 协作取消正在运行的批处理：当前文件处理完后不再开始新文件。
     pub(super) fn batch_cancel(&mut self, cx: &mut Context<Self>) {
-        self.batch_cancel
+        self.batch
+            .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.batch.cancelling = true;
         self.report("已请求取消批处理（当前文件完成后停止）", cx);
     }
     /// 文件拖入窗口打开：仅接受 .txt / .ngproj，其余提示不支持。

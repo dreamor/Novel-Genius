@@ -174,6 +174,44 @@ pub fn pinyin_suggestions(text: &str) -> Vec<(Range<usize>, String)> {
         .collect()
 }
 
+/// 单遍多模式词典扫描：全部词构建为一条正则 alternation，一次扫描全文，
+/// 避免大词典逐词 O(词数×全文)。重叠词按最长优先计一处（位置计数）。
+pub fn scan_terms(text: &str, terms: &[String]) -> crate::Result<usize> {
+    let mut sorted: Vec<&str> = terms
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sorted.is_empty() {
+        return Ok(0);
+    }
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    sorted.dedup();
+    let pattern = sorted
+        .iter()
+        .map(|s| regex::escape(s))
+        .collect::<Vec<_>>()
+        .join("|");
+    let re = regex::Regex::new(&pattern).map_err(|e| crate::Error::RegexCompile {
+        rule: "词典扫描".into(),
+        message: e.to_string(),
+    })?;
+    Ok(re.find_iter(text).count())
+}
+
+/// 从文本中提取「拼音音节 → 建议汉字」对（去掉「需人工确认」标注）。
+/// 供审核问题清单的「加入拼音词表」：加入后默认停用，仍须预览确认才执行。
+pub fn pinyin_suggestion_pairs(text: &str) -> Vec<(String, String)> {
+    pinyin_suggestions(text)
+        .into_iter()
+        .map(|(range, suggestion)| {
+            let han = suggestion.split('（').next().unwrap_or("").to_owned();
+            (text[range].to_owned(), han)
+        })
+        .filter(|(syllable, han)| !syllable.is_empty() && !han.is_empty())
+        .collect()
+}
+
 /// 用户确认词表的拼音还原（**需预览确认后调用，可撤销**）。
 ///
 /// 与 [`pinyin_suggestions`] 的只读建议不同：本函数按用户导入并确认的
@@ -467,40 +505,35 @@ fn audit_sample(line_no: usize, line: &str) -> String {
 #[derive(Default)]
 struct Tally {
     count: usize,
-    samples: Vec<String>,
+    /// 命中行（行号, 截断行文本）；每行至多一条，每类上限 1000 条防内存膨胀。
+    hits: Vec<(usize, String)>,
     last_line: usize,
 }
+
+const MAX_HITS_PER_LABEL: usize = 1000;
 
 impl Tally {
     fn hit(&mut self, line_no: usize, line: &str) {
         self.add(1, line_no, line);
     }
 
-    /// 累加 n 次命中；样例每行至多一条、每类至多 3 条。
+    /// 累加 n 次命中；命中行每行至多一条、每类至多 [`MAX_HITS_PER_LABEL`] 条。
     fn add(&mut self, n: usize, line_no: usize, line: &str) {
         if n == 0 {
             return;
         }
         self.count += n;
-        if self.samples.len() < 3 && self.last_line != line_no {
-            self.samples.push(audit_sample(line_no, line));
+        if self.hits.len() < MAX_HITS_PER_LABEL && self.last_line != line_no {
+            let t: String = line.trim().chars().take(80).collect();
+            self.hits.push((line_no, t));
             self.last_line = line_no;
         }
     }
 }
 
-/// txtFormat「快速审核」的只读实现：对 **LF 规范文本** 逐行扫描，
-/// 返回 [`LABELS`] 全部 18 个类别（含 count=0 项）。O(n) 级别，不修改文本。
-///
-/// 计数单位：
-/// - 字符级（间隔符/半角标点/繁体字/干扰符/特殊字符/括号字符/不匹配符）按字符计；
-/// - 字母串/数字串/不规则标点/中文间空格按「段」计；
-/// - 含 PS 的行按行计；重复章节名按「多余出现次数」计（同名 n 次记 n-1）；
-/// - 拼音按 [`pinyin_suggestions`] 的建议数计；HTML 按匹配数计。
-///
-/// 标题行（[`heading::is_heading`]）豁免：字母串、数字串、中文间空格
-/// （Chapter/番号/「第一章 标题」的分隔空格均属正常）、硬回车。
-pub fn quick_audit(text: &str) -> Vec<AuditFinding> {
+/// 内部扫描：返回各类别命中统计与全部标题行（行号, 标题文本）。
+/// 计数单位见 [`quick_audit`] 文档。
+fn scan(text: &str) -> (Vec<Tally>, Vec<(usize, String)>) {
     let mut tallies: Vec<Tally> = LABELS.iter().map(|_| Tally::default()).collect();
     // 标题行 → 出现行号；用于重复章节名统计。
     let mut titles: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -700,15 +733,122 @@ pub fn quick_audit(text: &str) -> Vec<AuditFinding> {
         }
     }
 
+    let mut heading_lines: Vec<(usize, String)> = titles
+        .iter()
+        .flat_map(|(t, lns)| lns.iter().map(move |ln| (*ln, (*t).to_owned())))
+        .collect();
+    heading_lines.sort_by_key(|(ln, _)| *ln);
+    (tallies, heading_lines)
+}
+
+/// txtFormat「快速审核」的只读实现：对 **LF 规范文本** 逐行扫描，
+/// 返回 [`LABELS`] 全部 18 个类别（含 count=0 项）。O(n) 级别，不修改文本。
+///
+/// 计数单位：
+/// - 字符级（间隔符/半角标点/繁体字/干扰符/特殊字符/括号字符/不匹配符）按字符计；
+/// - 字母串/数字串/不规则标点/中文间空格按「段」计；
+/// - 含 PS 的行按行计；重复章节名按「多余出现次数」计（同名 n 次记 n-1）；
+/// - 拼音按 [`pinyin_suggestions`] 的建议数计；HTML 按匹配数计。
+///
+/// 标题行（[`heading::is_heading`]）豁免：字母串、数字串、中文间空格
+/// （Chapter/番号/「第一章 标题」的分隔空格均属正常）、硬回车。
+pub fn quick_audit(text: &str) -> Vec<AuditFinding> {
+    let (tallies, _) = scan(text);
     LABELS
         .iter()
         .enumerate()
         .map(|(i, &label)| AuditFinding {
             label,
             count: tallies[i].count,
-            samples: std::mem::take(&mut tallies[i].samples),
+            samples: tallies[i]
+                .hits
+                .iter()
+                .take(3)
+                .map(|(ln, t)| audit_sample(*ln, t))
+                .collect(),
         })
         .collect()
+}
+
+/// 一条可定位的审核命中（行号为输入文本内 1 起物理行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocatedAudit {
+    pub label: &'static str,
+    pub line: usize,
+    pub text: String,
+}
+
+/// 与 [`quick_audit`] 同一扫描，但返回全部命中行（每类上限 1000 条），
+/// 供问题清单逐条跳转处理，而不只是前 3 条样例。
+pub fn audit_located(text: &str) -> Vec<LocatedAudit> {
+    let (tallies, _) = scan(text);
+    let mut out = Vec::new();
+    for (i, t) in tallies.iter().enumerate() {
+        for (ln, txt) in &t.hits {
+            out.push(LocatedAudit {
+                label: LABELS[i],
+                line: *ln,
+                text: txt.clone(),
+            });
+        }
+    }
+    out.sort_by_key(|h| h.line);
+    out
+}
+
+/// 全书可定位审核问题：类别 + 章节下标 + 章内行号（1 起，含标题行）+ 行文本。
+/// 「重复章节名」跨章统计（同名 n 次记 n-1，指向重复出现处）；其余类别逐章扫描。
+pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
+    let mut out = Vec::new();
+    let mut titles: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (ci, c) in book.chapters.iter().enumerate() {
+        let mut text = String::new();
+        if let Some(h) = &c.heading {
+            text.push_str(h);
+        }
+        text.push_str(&c.body);
+        let (tallies, heading_lines) = scan(&text);
+        for (i, t) in tallies.iter().enumerate() {
+            if LABELS[i] == "重复章节名" {
+                continue; // 跨章统一统计
+            }
+            for (ln, txt) in &t.hits {
+                out.push(AuditHit {
+                    label: LABELS[i],
+                    chapter: ci,
+                    line: *ln,
+                    text: txt.clone(),
+                });
+            }
+        }
+        for (ln, t) in heading_lines {
+            titles.entry(t).or_default().push((ci, ln));
+        }
+    }
+    let mut groups: Vec<(&String, &Vec<(usize, usize)>)> =
+        titles.iter().filter(|(_, v)| v.len() > 1).collect();
+    groups.sort_by_key(|(_, v)| v[0]);
+    for (title, locs) in groups {
+        for &(ci, ln) in &locs[1..] {
+            out.push(AuditHit {
+                label: "重复章节名",
+                chapter: ci,
+                line: ln,
+                text: title.clone(),
+            });
+        }
+    }
+    out.sort_by_key(|h| (h.chapter, h.line));
+    out
+}
+
+/// 一条全书审核问题：类别 + 章节下标 + 章内行号 + 行文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditHit {
+    pub label: &'static str,
+    pub chapter: usize,
+    pub line: usize,
+    pub text: String,
 }
 
 #[cfg(test)]
@@ -750,5 +890,49 @@ mod tests {
         let (out, n) = pinyin_restore("wǒ 和 nǐ 一起", &p);
         assert_eq!(n, 2);
         assert_eq!(out, "我 和 你 一起");
+    }
+
+    #[test]
+    fn scan_terms_single_pass_longest_first() {
+        let terms = vec!["张三".to_owned(), "张三丰".to_owned(), "广告".to_owned()];
+        let text = "张三丰来了，张三走了，广告广告。";
+        // 张三丰 1 处（最长优先）、张三 1 处、广告 2 处。
+        assert_eq!(scan_terms(text, &terms).unwrap(), 4);
+        assert_eq!(scan_terms(text, &[]).unwrap(), 0);
+        assert_eq!(scan_terms("普通正文", &terms).unwrap(), 0);
+    }
+
+    #[test]
+    fn pinyin_suggestion_pairs_strip_confirmation_note() {
+        let pairs = pinyin_suggestion_pairs("他dēng上山顶，sè彩。");
+        assert!(pairs.contains(&("dēng".to_owned(), "灯".to_owned())));
+        assert!(pairs.contains(&("sè".to_owned(), "色".to_owned())));
+        assert!(pinyin_suggestion_pairs("普通英文 hello").is_empty());
+    }
+
+    #[test]
+    fn audit_hits_locate_chapters_lines_and_duplicate_titles() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章 起\n他dēng上山顶。\n第2章 承\n你好,世界。\n第1章 起\n重复正文。\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let hits = audit_hits(&book);
+        let py = hits.iter().find(|h| h.label == "拼音").expect("拼音命中");
+        assert_eq!(py.chapter, 0);
+        assert_eq!(py.line, 2); // 标题为第 1 行
+        assert!(hits
+            .iter()
+            .any(|h| h.label == "半角标点符号" && h.chapter == 1));
+        // 重复章节名跨章统计：同名 2 次记 1，指向重复出现处。
+        let dup: Vec<_> = hits.iter().filter(|h| h.label == "重复章节名").collect();
+        assert_eq!(dup.len(), 1);
+        assert_eq!(dup[0].chapter, 2);
+        // 与 quick_audit 的计数一致（除重复章节名按全书统计外）。
+        let findings = quick_audit(&book.to_text());
+        let total: usize = findings.iter().map(|f| f.count).sum();
+        assert!(total >= hits.len());
     }
 }

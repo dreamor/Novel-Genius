@@ -10,10 +10,11 @@ use novel_genius_core::{
     heading::{self, IssueKind},
     kindle::{self, KindleFormat},
     legacy_import,
-    model::OwnedBook,
+    model::{LengthSplitMode, OwnedBook},
     project::Project,
     publication, review,
     rulelib::RuleLibrary,
+    service,
     text::{
         decode_strict, decode_strict_with_meta, decode_with_encoding, detect_newline,
         normalize_to_lf, Encoding,
@@ -42,6 +43,8 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --heading 正则           替代默认分章规则，逐行去首尾空白后从行首匹配
   --additional 正则        附加分章表达式（EasyPub 风格），与主规则取并集
   --split-length 字数      按指定字数均分章节（替代标题分章，单本）
+  --split-mode 模式        均分边界：lines（默认）| paragraphs | sentences | strict
+                           strict 为严格字数上限，可能切断句子；须配合 --split-length
   --encoding 编码          auto（默认）| utf8 | gb18030 | big5 | utf16le | utf16be
   --format 格式            mobi（默认双格式）| epub | mobi7 | azw3 | all
   --converter 程序路径     可选，指定可信的 Calibre ebook-convert
@@ -83,6 +86,7 @@ struct Options {
     heading: Option<String>,
     additional: Option<String>,
     split_length: Option<usize>,
+    split_mode: Option<LengthSplitMode>,
     encoding: Option<Encoding>,
     formats: &'static [KindleFormat],
     converter: Option<PathBuf>,
@@ -124,6 +128,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         heading: None,
         additional: None,
         split_length: None,
+        split_mode: None,
         encoding: None,
         formats: &[KindleFormat::Dual],
         converter: None,
@@ -280,6 +285,15 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
                     .parse()
                     .map_err(|_| Error::Book("--retry 须为非负整数".into()))?;
             }
+            Some("--split-mode") => {
+                options.split_mode = Some(match value.as_str() {
+                    "lines" => LengthSplitMode::Lines,
+                    "paragraphs" => LengthSplitMode::Paragraphs,
+                    "sentences" => LengthSplitMode::Sentences,
+                    "strict" => LengthSplitMode::Strict,
+                    _ => return Err(usage()),
+                });
+            }
             Some("--convert") => {
                 options.convert = match value.as_str() {
                     "s2t" => Some(Variant::Traditional),
@@ -338,6 +352,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--heading", options.heading.is_some()),
             ("--additional", options.additional.is_some()),
             ("--split-length", options.split_length.is_some()),
+            ("--split-mode", options.split_mode.is_some()),
             ("--encoding", options.encoding.is_some()),
             ("--audit", options.audit),
             ("--reorder", options.reorder),
@@ -375,6 +390,9 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         return Err(Error::Book(
             "--split-length 与 --heading/--additional 互斥".into(),
         ));
+    }
+    if options.split_mode.is_some() && options.split_length.is_none() {
+        return Err(Error::Book("--split-mode 须配合 --split-length".into()));
     }
     // .ngproj 已是确认边界，重分章/改编码会破坏手工切点，明确拒绝。
     let is_project = options
@@ -567,8 +585,9 @@ fn run_batch(opts: Options) -> Result<()> {
     let library = build_library(&opts)?;
     let plan = load_plan(&opts)?;
     let options = export_options(&opts)?;
-    // 目录输入展开为 TXT 列表（--recursive 递归子目录），按文件名自然排序、去重。
-    let inputs = batch::collect_inputs(&opts.batch_inputs, opts.recursive)?;
+    // 目录输入展开为 TXT 列表（--recursive 递归子目录），按文件名自然排序、去重；
+    // 排除本次输出目录及其子目录，避免把上一轮生成的 book.txt 当作新输入。
+    let inputs = batch::collect_inputs_with_output(&opts.batch_inputs, opts.recursive, &out_dir)?;
     if inputs.is_empty() {
         return Err(Error::Book("批处理未找到任何 TXT 输入".into()));
     }
@@ -634,13 +653,18 @@ fn run(opts: Options) -> Result<()> {
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"));
-    let (book, meta, newline) = if is_project {
+    let (book, meta, newline, resource_base, original_source) = if is_project {
         // .ngproj：导出已确认的书。默认不重新分章、不执行存档内规则/方案，
         // 与桌面一致——显式 --plan/--auto/--rules/--custreg/--remove/--review/
         // --convert/--reorder/--renumber/--delete-duplicates 才授权再处理。
-        let project = Project::load(&source)?;
+        let opened = service::open_project(&source)?;
+        let project = opened.project;
         let meta = project.encoding_meta()?;
         let newline = project.newline_kind()?;
+        // 插图基准目录取存档记录的源 TXT 目录，而不是项目文件所在目录；
+        // 另存项目时继续保留原始源路径，资源解析不随存档位置漂移。
+        let base = opened.resource_base;
+        let original = project.source_path.clone().map(PathBuf::from);
         let mut book = project.book;
         if let Some(t) = &opts.title {
             book.title = t.clone();
@@ -648,7 +672,7 @@ fn run(opts: Options) -> Result<()> {
         if let Some(a) = &opts.author {
             book.author = Some(a.clone());
         }
-        (book, meta, newline)
+        (book, meta, newline, base, original)
     } else {
         let raw = fs::read(&source)?;
         let (decoded, meta) = match opts.encoding {
@@ -672,7 +696,13 @@ fn run(opts: Options) -> Result<()> {
         let title = opts.title.clone().unwrap_or(suggested_title);
         let author = opts.author.clone().or(suggested_author);
         let book = if let Some(n) = opts.split_length {
-            OwnedBook::split_by_length(&text, &title, author.as_deref(), n)?
+            OwnedBook::split_by_length_with_mode(
+                &text,
+                &title,
+                author.as_deref(),
+                n,
+                opts.split_mode.unwrap_or_default(),
+            )?
         } else {
             OwnedBook::from_book(&chapter::split_with_additional(
                 &text,
@@ -683,7 +713,12 @@ fn run(opts: Options) -> Result<()> {
             )?)
         };
         drop(text);
-        (book, meta, newline)
+        let base = source
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        (book, meta, newline, base, Some(source.clone()))
     };
     let before = summary(&workflow::Analysis::new(&book));
     println!(
@@ -747,12 +782,8 @@ fn run(opts: Options) -> Result<()> {
     };
 
     let mut options = export_options(&opts)?;
-    // 插图相对路径以源文件所在目录解析。
-    options.image_base = opts
-        .source
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
+    // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
+    options.image_base = Some(resource_base);
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
     if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");
@@ -795,7 +826,7 @@ fn run(opts: Options) -> Result<()> {
             plan,
             meta,
             newline,
-            Some(&source),
+            original_source.as_deref(),
         );
         project
             .save(path)

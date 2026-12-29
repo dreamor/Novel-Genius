@@ -49,6 +49,8 @@ pub mod publication;
 pub mod review;
 pub mod rulelib;
 pub mod rules;
+pub mod search;
+pub mod service;
 pub mod text;
 pub mod verify;
 pub mod workflow;

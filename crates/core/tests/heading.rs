@@ -83,7 +83,15 @@ fn normalize_only_changes_explicit_physical_titles() {
     let mut b = book(" 第 004 章 ：雨停了。\n正文\n第5章 求月票（下）");
     heading::normalize(&mut b, Keep).unwrap();
     assert_eq!(b.to_text(), "第004章：雨停了。\n正文\n第5章 求月票（下）");
-    assert_eq!(book(&b.to_text()), b);
+    // 稳定 ID 每次解析重新分配：跨解析比较内容而非 ID。
+    let reparsed = book(&b.to_text());
+    assert_eq!(reparsed.to_text(), b.to_text());
+    assert_eq!(reparsed.chapters.len(), b.chapters.len());
+    for (a, c) in reparsed.chapters.iter().zip(&b.chapters) {
+        assert_eq!(a.title, c.title);
+        assert_eq!(a.level, c.level);
+        assert_eq!(a.body, c.body);
+    }
     assert_eq!(indices(&heading::analyze(&b), PossibleAd), [1]);
 }
 
