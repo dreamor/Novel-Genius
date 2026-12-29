@@ -436,6 +436,30 @@ fn rich_project(src: &Path) -> (OwnedBook, RuleLibrary, Plan) {
     (book, rules, plan)
 }
 
+/// EPUB3 的 content.opf 含取当前时间（秒级）的 dcterms:modified，跨秒构建即不同；
+/// 归一化为「条目名 + 解压内容」（剔除该行），避开内容时间戳与 zip DOS 时间戳差异。
+fn normalize_epub3_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let name = f.name().to_owned();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        if name.ends_with("content.opf") {
+            let s = String::from_utf8(data).unwrap();
+            let s = s
+                .lines()
+                .filter(|l| !l.contains("dcterms:modified"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            data = s.into_bytes();
+        }
+        out.push((name, data));
+    }
+    out
+}
+
 /// NG-008：--save-project 另存保留原存档规则/方案/工作现场，导出继承存档配置。
 #[test]
 fn save_project_preserves_rules_plan_extras_and_inherits_export() {
@@ -473,28 +497,10 @@ fn save_project_preserves_rules_plan_extras_and_inherits_export() {
     let mut expected = Vec::new();
     epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
     let actual = fs::read(dir.join("book.epub")).unwrap();
-    let normalize = |bytes: &[u8]| -> Vec<(String, Vec<u8>)> {
-        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
-        let mut out = Vec::new();
-        for i in 0..zip.len() {
-            let mut f = zip.by_index(i).unwrap();
-            let name = f.name().to_owned();
-            let mut data = Vec::new();
-            f.read_to_end(&mut data).unwrap();
-            if name.ends_with("content.opf") {
-                let s = String::from_utf8(data).unwrap();
-                let s = s
-                    .lines()
-                    .filter(|l| !l.contains("dcterms:modified"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                data = s.into_bytes();
-            }
-            out.push((name, data));
-        }
-        out
-    };
-    assert_eq!(normalize(&actual), normalize(&expected));
+    assert_eq!(
+        normalize_epub3_entries(&actual),
+        normalize_epub3_entries(&expected)
+    );
 }
 
 /// NG-008：显式 CLI 开关覆盖对应存档配置，其余部分仍保留。
@@ -528,13 +534,17 @@ fn save_project_explicit_flags_override_inherited_config() {
     assert_eq!(loaded.rules, rules);
     assert_eq!(loaded.plan, plan);
 
-    // 导出用显式 webnovel 样式 + 继承的 EPUB3。
+    // 导出用显式 webnovel 样式 + 继承的 EPUB3（比对时忽略 dcterms:modified 时间戳）。
     let mut opts = ExportOptions::epub2_default();
     opts.version = EpubVersion::V3;
     opts.style = StyleOptions::webnovel();
     let mut expected = Vec::new();
     epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
-    assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
+    let actual = fs::read(dir.join("book.epub")).unwrap();
+    assert_eq!(
+        normalize_epub3_entries(&actual),
+        normalize_epub3_entries(&expected)
+    );
 }
 
 /// NG-017：首次以相对路径输入 TXT 并另存项目到子目录，源路径须相对调用时
