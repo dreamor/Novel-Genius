@@ -577,3 +577,122 @@ fn save_project_relative_source_resolves_against_cwd_not_archive_dir() {
         .unwrap();
     assert_eq!(img, png, "跨目录重开嵌入了错误图片");
 }
+
+/// NG-026：显式 --convert 只覆盖转换方向，不清空原方案的缩进/重排等其余配置。
+#[test]
+fn save_project_partial_convert_keeps_rest_of_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let (_book, _rules, plan) = rich_project(&src);
+    // 原档再启用安全重排，验证局部覆盖不丢失。
+    let mut p = Project::load(&src).unwrap();
+    p.plan.reorder = true;
+    p.save(&src).unwrap();
+
+    let out = tmp.path().join("out");
+    let copy = tmp.path().join("副本.ngproj");
+    let result = command(&src)
+        .arg(&out)
+        .args([
+            "--format",
+            "epub",
+            "--convert",
+            "s2t",
+            "--save-project",
+            copy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&copy).unwrap();
+    assert_eq!(loaded.plan.indent, plan.indent, "缩进不得被清空");
+    assert!(loaded.plan.reorder, "安全重排不得被清空");
+    assert_eq!(
+        loaded.plan.convert,
+        Some(novel_genius_core::convert::Variant::Traditional),
+        "显式转换方向须生效"
+    );
+}
+
+/// NG-027：实际生成 EPUB3 时，命令行输出与处理历史均反映 EPUB3（继承存档版本）。
+#[test]
+fn epub3_project_output_and_history_report_epub3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    rich_project(&src); // extras.epub_version = 3
+    let out = tmp.path().join("out");
+    let copy = tmp.path().join("副本.ngproj");
+    let result = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", copy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    assert!(
+        stdout(&result).contains("EPUB3"),
+        "输出须反映实际版本：{}",
+        stdout(&result)
+    );
+    let loaded = Project::load(&copy).unwrap();
+    assert!(
+        loaded.extras.history[0].detail.contains("EPUB3"),
+        "{:?}",
+        loaded.extras.history[0]
+    );
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut opf = String::new();
+    zip.by_name("OEBPS/content.opf")
+        .unwrap()
+        .read_to_string(&mut opf)
+        .unwrap();
+    assert!(opf.contains("version=\"3.0\""), "{opf}");
+}
+
+/// NG-028：可移植项目相对字体路径以项目目录解析，跨 CWD 运行 CLI 仍嵌入。
+#[test]
+fn portable_relative_font_resolves_from_project_dir_not_cwd() {
+    let candidates = [
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ];
+    let Some(font) = candidates.iter().map(Path::new).find(|p| p.is_file()) else {
+        eprintln!("跳过：本机无可用系统 TTF（与 font.rs 门控同思路）");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    fs::copy(font, proj_dir.join("fonts/test.ttf")).unwrap();
+    let book = OwnedBook::from_text("第1章 起\n你好世界\n", "字体书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(true);
+    p.extras.font_path = Some("fonts/test.ttf".into());
+    let src = proj_dir.join("字体.ngproj");
+    p.save(&src).unwrap();
+
+    let other = tmp.path().join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let out = tmp.path().join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(&other)
+        .arg(&src)
+        .arg(&out)
+        .args(["--format", "epub"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    assert!(
+        zip.by_name("OEBPS/font.ttf").is_ok(),
+        "相对字体须从项目目录嵌入而非进程 CWD"
+    );
+}

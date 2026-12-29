@@ -262,6 +262,19 @@ fn absolute_source_path(p: &Path) -> PathBuf {
     }
 }
 
+/// 解析项目内记录的相对资源路径（字体等）：相对路径以项目目录为基准，
+/// 绝对路径原样返回（NG-028：CLI 与桌面同一语义，不依赖进程 CWD）。
+pub fn resolve_project_path(path: &str, project_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        project_dir
+            .map(|d| d.join(p))
+            .unwrap_or_else(|| p.to_path_buf())
+    }
+}
+
 /// 编码 + BOM 状态对应的存档标签。
 pub fn encoding_label(meta: EncodingMeta) -> &'static str {
     match meta.encoding {
@@ -1140,6 +1153,24 @@ mod tests {
         let back = Project::load(&archive).unwrap();
         assert_eq!(back.source_path.as_deref(), expected.to_str());
         assert!(!back.source_path.as_deref().unwrap().contains("projects"));
+    }
+
+    #[test]
+    fn resolve_project_path_uses_project_dir_not_cwd() {
+        // NG-028：相对字体路径以项目目录解析，绝对路径原样。
+        let base = Path::new("/proj");
+        assert_eq!(
+            resolve_project_path("fonts/x.ttf", Some(base)),
+            Path::new("/proj/fonts/x.ttf")
+        );
+        assert_eq!(
+            resolve_project_path("/abs/x.ttf", Some(base)),
+            Path::new("/abs/x.ttf")
+        );
+        assert_eq!(
+            resolve_project_path("fonts/x.ttf", None),
+            Path::new("fonts/x.ttf")
+        );
     }
 
     #[test]
