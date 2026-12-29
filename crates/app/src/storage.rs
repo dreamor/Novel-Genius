@@ -1448,82 +1448,13 @@ fn cleanup_paths(
 /// - 生成 打包清单.txt 记录复制/改写/缺失明细。
 fn write_package(
     mut p: Project,
-    dest: &Path,
+    parent: &Path,
     base: Option<&Path>,
     font_bytes: Option<&[u8]>,
 ) -> core::Result<String> {
     use std::path::Component;
-    fs::create_dir_all(dest)?;
-    let inv = core::epub::image_inventory(&p.book.as_book(), base);
-    let mut copied = Vec::new();
-    let mut missing = Vec::new();
-    let mut rewrites: Vec<(String, String)> = Vec::new();
-    for (idx, (raw, ok)) in inv.iter().enumerate() {
-        if !ok {
-            missing.push(raw.clone());
-            continue;
-        }
-        let rp = Path::new(raw);
-        let src = if rp.is_absolute() {
-            rp.to_path_buf()
-        } else {
-            base.map(|b| b.join(rp)).unwrap_or_else(|| rp.to_path_buf())
-        };
-        let safe = rp.is_relative()
-            && rp
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-        let rel: PathBuf = if safe {
-            rp.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .collect()
-        } else {
-            let fname = rp
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "image".into());
-            Path::new("assets").join(format!("{idx}-{fname}"))
-        };
-        let target = dest.join(&rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&src, &target)?;
-        // 包内引用一律用正斜杠（Markdown/EPUB 路径语法）；Windows 的
-        // PathBuf::display 会输出反斜杠，直接改写正文会产生非法引用。
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str != *raw {
-            rewrites.push((raw.clone(), rel_str.clone()));
-        }
-        copied.push(format!("{raw} → {rel_str}"));
-    }
-    rewrites.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
-    for ch in &mut p.book.chapters {
-        for (from, to) in &rewrites {
-            if ch.body.contains(from.as_str()) {
-                ch.body = ch.body.replace(from.as_str(), to);
-            }
-        }
-    }
-    let mut font_note = "无字体".to_owned();
-    if let Some(fp) = p.extras.font_path.clone() {
-        if let Some(bytes) = font_bytes {
-            let fname = Path::new(&fp)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "font.ttf".into());
-            let rel = format!("fonts/{fname}");
-            fs::create_dir_all(dest.join("fonts"))?;
-            fs::write(dest.join(&rel), bytes)?;
-            p.extras.font_path = Some(rel.clone());
-            font_note = format!("已打包 {rel}");
-        } else {
-            p.extras.font_path = None;
-            font_note = "字体文件缺失，未打包（嵌入已停用）".into();
-        }
-    }
-    p.source_path = None;
-    p.extras.resource_base = None;
+    fs::create_dir_all(parent)?;
+    // 书名净化为合法目录/文件名。
     let name: String = p
         .book
         .title
@@ -1538,8 +1469,123 @@ fn write_package(
         .collect();
     let name = name.trim();
     let name = if name.is_empty() { "book" } else { name };
-    let proj = dest.join(format!("{name}.ngproj"));
-    p.save(&proj)?;
+
+    // NG-018：先在父目录内的临时目录完整制作，成功后整体改名发布到独立新子目录，
+    // 绝不覆盖用户已有项目/素材；中途失败只清理临时目录，不在父目录留下半成品。
+    let staging = tempfile::tempdir_in(parent)?;
+    let dest = staging.into_path(); // 取得路径所有权，禁止自动删除（随后改名发布）
+    let built = (|| -> core::Result<(Vec<String>, Vec<String>, String)> {
+        let inv = core::epub::image_inventory(&p.book.as_book(), base);
+        let mut copied = Vec::new();
+        let mut missing = Vec::new();
+        let mut rewrites: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (idx, (raw, ok)) in inv.iter().enumerate() {
+            if !ok {
+                missing.push(raw.clone());
+                continue;
+            }
+            let rp = Path::new(raw);
+            let src = if rp.is_absolute() {
+                rp.to_path_buf()
+            } else {
+                base.map(|b| b.join(rp)).unwrap_or_else(|| rp.to_path_buf())
+            };
+            let safe = rp.is_relative()
+                && rp
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+            let rel: PathBuf = if safe {
+                rp.components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .collect()
+            } else {
+                let fname = rp
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image".into());
+                Path::new("assets").join(format!("{idx}-{fname}"))
+            };
+            let target = dest.join(&rel);
+            if let Some(dir) = target.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            // 临时目录全新，目标必不存在；防御性拒绝覆盖任何已有文件。
+            if target.exists() {
+                return Err(core::Error::Book(format!(
+                    "打包目标已存在，拒绝覆盖：{}",
+                    target.display()
+                )));
+            }
+            fs::copy(&src, &target)?;
+            // 包内引用一律正斜杠（Markdown/EPUB 路径语法）。
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str != *raw {
+                rewrites.insert(raw.clone(), rel_str.clone());
+            }
+            copied.push(format!("{raw} → {rel_str}"));
+        }
+        // NG-019：仅改写图片引用内部路径，普通正文中相同字符串逐字保留。
+        for ch in &mut p.book.chapters {
+            ch.body = core::epub::rewrite_image_refs(&ch.body, &rewrites);
+        }
+        let mut font_note = "无字体".to_owned();
+        if let Some(fp) = p.extras.font_path.clone() {
+            if let Some(bytes) = font_bytes {
+                let fname = Path::new(&fp)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "font.ttf".into());
+                let rel = format!("fonts/{fname}");
+                fs::create_dir_all(dest.join("fonts"))?;
+                let ftarget = dest.join(&rel);
+                if ftarget.exists() {
+                    return Err(core::Error::Book(format!(
+                        "打包目标已存在，拒绝覆盖：{}",
+                        ftarget.display()
+                    )));
+                }
+                fs::write(&ftarget, bytes)?;
+                p.extras.font_path = Some(rel.clone());
+                font_note = format!("已打包 {rel}");
+            } else {
+                p.extras.font_path = None;
+                font_note = "字体文件缺失，未打包（嵌入已停用）".into();
+            }
+        }
+        p.source_path = None;
+        p.extras.resource_base = None;
+        let proj = dest.join(format!("{name}.ngproj"));
+        if proj.exists() {
+            return Err(core::Error::Book(format!(
+                "打包目标已存在，拒绝覆盖：{}",
+                proj.display()
+            )));
+        }
+        p.save(&proj)?;
+        Ok((copied, missing, font_note))
+    })();
+    let (copied, missing, font_note) = match built {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dest);
+            return Err(e);
+        }
+    };
+    // 发布到独立新子目录：{书名}-可移植项目；已存在则编号递增，绝不覆盖。
+    let base_name = format!("{name}-可移植项目");
+    let mut final_dir = parent.join(&base_name);
+    let mut n = 2;
+    while final_dir.exists() {
+        final_dir = parent.join(format!("{base_name}-{n}"));
+        n += 1;
+    }
+    if let Err(e) = fs::rename(&dest, &final_dir) {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(core::Error::Book(format!("发布打包目录失败：{e}")));
+    }
+    // 清单写入发布后的目录，引用最终项目路径。
+    let proj = final_dir.join(format!("{name}.ngproj"));
     let mut manifest = format!(
         "Novel-Genius 可移植项目打包清单\n项目：{}\n插图（{} 项）：\n",
         proj.display(),
@@ -1558,10 +1604,15 @@ fn write_package(
             manifest.push_str(&format!("  {m}\n"));
         }
     }
-    fs::write(dest.join("打包清单.txt"), manifest)?;
+    fs::write(final_dir.join("打包清单.txt"), manifest)?;
+    let status = if missing.is_empty() {
+        "已打包"
+    } else {
+        "已打包（部分插图缺失）"
+    };
     Ok(format!(
-        "已打包到 {}：插图复制 {} 项、缺失 {} 项；字体：{font_note}；详见 打包清单.txt",
-        dest.display(),
+        "{status}到 {}：插图复制 {} 项、缺失 {} 项；字体：{font_note}；详见 打包清单.txt",
+        final_dir.display(),
         copied.len(),
         missing.len()
     ))
@@ -1671,18 +1722,21 @@ mod tests {
         p.extras.resource_base = Some("/旧机器/素材".into());
         let summary = write_package(p, dest.path(), Some(&base), Some(b"font-bytes")).unwrap();
         assert!(summary.contains("缺失 1 项"), "{summary}");
+        // NG-018：发布到独立新子目录，不直接落在所选目录。
+        let pkg = dest.path().join("书_名___-可移植项目");
+        assert!(pkg.is_dir(), "{}", pkg.display());
         // 文件名净化：非法字符替换为下划线。
-        let proj = dest.path().join("书_名___.ngproj");
+        let proj = pkg.join("书_名___.ngproj");
         assert!(proj.is_file(), "{}", proj.display());
         // 安全相对路径原样保留；越界/绝对引用进 assets/ 并改写正文。
-        assert_eq!(fs::read(dest.path().join("pic/a.png")).unwrap(), b"png-a");
+        assert_eq!(fs::read(pkg.join("pic/a.png")).unwrap(), b"png-a");
         let loaded = Project::load(&proj).unwrap();
         let body = &loaded.book.chapters[0].body;
         assert!(body.contains("![A](pic/a.png)"), "{body}");
         assert!(!body.contains("../up.png"), "{body}");
         assert!(!body.contains(&abs), "{body}");
         assert!(body.contains("![G](gone.png)"), "缺失引用保留字面：{body}");
-        let assets: Vec<_> = fs::read_dir(dest.path().join("assets"))
+        let assets: Vec<_> = fs::read_dir(pkg.join("assets"))
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
@@ -1691,17 +1745,14 @@ mod tests {
             assert!(body.contains(&a.file_name().unwrap().to_string_lossy().into_owned()));
         }
         // 字体进 fonts/ 并改为包内相对引用；自包含：无源路径、无手动基准。
-        assert_eq!(
-            fs::read(dest.path().join("fonts/font.ttf")).unwrap(),
-            b"font-bytes"
-        );
+        assert_eq!(fs::read(pkg.join("fonts/font.ttf")).unwrap(), b"font-bytes");
         assert_eq!(loaded.extras.font_path.as_deref(), Some("fonts/font.ttf"));
         assert!(loaded.source_path.is_none());
         assert!(loaded.extras.resource_base.is_none());
         // 打包后的项目以包目录为基准可解析全部插图（除缺失项）。
-        let missing = core::epub::missing_images(&loaded.book.as_book(), Some(dest.path()));
+        let missing = core::epub::missing_images(&loaded.book.as_book(), Some(&pkg));
         assert_eq!(missing, vec!["gone.png".to_owned()]);
-        let manifest = fs::read_to_string(dest.path().join("打包清单.txt")).unwrap();
+        let manifest = fs::read_to_string(pkg.join("打包清单.txt")).unwrap();
         assert!(manifest.contains("gone.png"));
         assert!(manifest.contains("fonts/font.ttf"));
     }
@@ -1736,19 +1787,14 @@ mod tests {
             None,
         );
         write_package(p, dest.path(), Some(&base), None).unwrap();
+        let pkg = dest.path().join("同名书-可移植项目");
         // 安全相对路径：目录结构保留，同名片分别落位、字节互不串扰。
-        assert_eq!(fs::read(dest.path().join("a/pic.png")).unwrap(), b"png-A");
-        assert_eq!(fs::read(dest.path().join("b/pic.png")).unwrap(), b"png-B");
+        assert_eq!(fs::read(pkg.join("a/pic.png")).unwrap(), b"png-A");
+        assert_eq!(fs::read(pkg.join("b/pic.png")).unwrap(), b"png-B");
         // 越界同名引用：按出现序号前缀进 assets/，不碰撞。
-        assert_eq!(
-            fs::read(dest.path().join("assets/2-pic.png")).unwrap(),
-            b"png-X"
-        );
-        assert_eq!(
-            fs::read(dest.path().join("assets/3-pic.png")).unwrap(),
-            b"png-Y"
-        );
-        let proj = dest.path().join("同名书.ngproj");
+        assert_eq!(fs::read(pkg.join("assets/2-pic.png")).unwrap(), b"png-X");
+        assert_eq!(fs::read(pkg.join("assets/3-pic.png")).unwrap(), b"png-Y");
+        let proj = pkg.join("同名书.ngproj");
         let loaded = Project::load(&proj).unwrap();
         let body = &loaded.book.chapters[0].body;
         assert!(body.contains("![A](a/pic.png)"), "{body}");
@@ -1760,7 +1806,7 @@ mod tests {
             "{body}"
         );
         // 打包后以包目录为基准可解析全部插图。
-        assert!(core::epub::missing_images(&loaded.book.as_book(), Some(dest.path())).is_empty());
+        assert!(core::epub::missing_images(&loaded.book.as_book(), Some(&pkg)).is_empty());
     }
 
     #[test]
@@ -1781,9 +1827,73 @@ mod tests {
         p.extras.font_path = Some("/不存在/font.ttf".into());
         let summary = write_package(p, dest.path(), None, None).unwrap();
         assert!(summary.contains("字体文件缺失"), "{summary}");
-        let loaded = Project::load(&dest.path().join("书.ngproj")).unwrap();
+        let pkg = dest.path().join("书-可移植项目");
+        let loaded = Project::load(&pkg.join("书.ngproj")).unwrap();
         assert!(loaded.extras.font_path.is_none());
-        assert!(!dest.path().join("fonts").exists());
+        assert!(!pkg.join("fonts").exists());
+    }
+
+    /// NG-019：打包只改写图片引用内部路径，正文中恰好相同的路径字符串逐字保留。
+    #[test]
+    fn write_package_rewrites_only_image_refs_not_prose() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let base = src.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(src.path().join("test.png"), b"png-test").unwrap();
+        // 第一行是普通正文（含相同路径字符串），第二行才是图片引用。
+        let text = "第1章 起\n文件路径是 ../test.png。\n![图](../test.png)\n";
+        let book = OwnedBook::from_text(text, "正文保护", None, None).unwrap();
+        let p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+            Newline::Lf,
+            None,
+        );
+        write_package(p, dest.path(), Some(&base), None).unwrap();
+        let pkg = dest.path().join("正文保护-可移植项目");
+        let loaded = Project::load(&pkg.join("正文保护.ngproj")).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("文件路径是 ../test.png。"), "普通正文被误改：{body}");
+        assert!(body.contains("![图](assets/0-test.png)"), "{body}");
+        assert!(!body.contains("![图](../test.png)"), "{body}");
+    }
+
+    /// NG-018：打包绝不覆盖已有项目/素材；同名子目录已存在时编号递增。
+    #[test]
+    fn write_package_never_overwrites_existing_project() {
+        let dest = tempfile::tempdir().unwrap();
+        let book = OwnedBook::from_text("第1章 起\n甲\n", "书", None, None).unwrap();
+        let make = || {
+            Project::from_book(
+                book.clone(),
+                Default::default(),
+                Default::default(),
+                EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+                Newline::Lf,
+                None,
+            )
+        };
+        // 预先在目标子目录放一个同名项目（哨兵内容）。
+        let existing = dest.path().join("书-可移植项目");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("书.ngproj"), b"SENTINEL").unwrap();
+        fs::write(existing.join("用户素材.txt"), b"USER DATA").unwrap();
+
+        let summary = write_package(make(), dest.path(), None, None).unwrap();
+        // 原项目与素材逐字保留。
+        assert_eq!(fs::read(existing.join("书.ngproj")).unwrap(), b"SENTINEL");
+        assert_eq!(fs::read(existing.join("用户素材.txt")).unwrap(), b"USER DATA");
+        // 新打包落在编号递增的子目录。
+        let pkg2 = dest.path().join("书-可移植项目-2");
+        assert!(pkg2.join("书.ngproj").is_file(), "{summary}");
+        assert!(summary.contains("书-可移植项目-2"), "{summary}");
+        // 再次打包继续递增，不覆盖前两次。
+        write_package(make(), dest.path(), None, None).unwrap();
+        assert!(dest.path().join("书-可移植项目-3").join("书.ngproj").is_file());
+        assert_eq!(fs::read(existing.join("书.ngproj")).unwrap(), b"SENTINEL");
     }
 
     #[test]

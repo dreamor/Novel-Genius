@@ -18,10 +18,10 @@ gpui.workspace = true
 gpui_platform.workspace = true
 regex.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 rfd = "0.15"
 
 [dev-dependencies]
-tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 
 [build-dependencies]

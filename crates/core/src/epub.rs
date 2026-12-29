@@ -190,6 +190,28 @@ pub fn image_inventory(book: &Book<'_>, base: Option<&Path>) -> Vec<(String, boo
     out
 }
 
+/// 仅改写 `![描述](路径)` 引用内部的路径部分（NG-019）：按精确匹配区间替换，
+/// 普通正文中恰好相同的路径字符串逐字保留。`map` 键为去除首尾空白的原路径，
+/// 值为新路径；不在 map 中的引用原样保留。alt 文本与括号结构不变。
+pub fn rewrite_image_refs(
+    body: &str,
+    map: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0;
+    for cap in IMAGE_REF.captures_iter(body) {
+        let path_g = cap.get(2).expect("IMAGE_REF 必有路径组");
+        let raw = path_g.as_str().trim();
+        if let Some(to) = map.get(raw) {
+            out.push_str(&body[last..path_g.start()]);
+            out.push_str(to);
+            last = path_g.end();
+        }
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
 /// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
 /// 未解析的引用保留字面（转义后），绝不丢字。
 /// 行内解析段：文本（待转义）、已解析插图、白名单成对标签、换行。
@@ -947,6 +969,24 @@ mod tests {
     use roxmltree::{Document, ParsingOptions};
     use std::io::{Cursor, Read};
     use zip::ZipArchive;
+
+    /// NG-019：仅改写图片引用内部路径，普通正文与 alt 逐字保留。
+    #[test]
+    fn rewrite_image_refs_touches_only_ref_paths() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("../test.png".to_owned(), "assets/0-test.png".to_owned());
+        let body = "文件路径是 ../test.png。\n![描述 ../test.png](../test.png)\n尾行";
+        let out = rewrite_image_refs(body, &map);
+        assert_eq!(
+            out,
+            "文件路径是 ../test.png。\n![描述 ../test.png](assets/0-test.png)\n尾行"
+        );
+        // 不在 map 中的引用原样保留；空 map 恒等。
+        assert_eq!(rewrite_image_refs(body, &Default::default()), body);
+        // 路径首尾空白按 trim 键匹配，替换整个路径组。
+        let out = rewrite_image_refs("![x]( ../test.png )", &map);
+        assert_eq!(out, "![x](assets/0-test.png)");
+    }
 
     fn sample() -> Book<'static> {
         Book {
