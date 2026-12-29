@@ -5,8 +5,8 @@ use novel_genius_core::{
     epub::{self, Cover, EpubVersion, ExportOptions},
     epub_style::StyleOptions,
     model::OwnedBook,
-    project::Project,
-    rulelib::RuleLibrary,
+    project::{ProcessingRecord, Project},
+    rulelib::{RuleEntry, RuleLibrary},
     text::{self, EncodingMeta},
 };
 use std::{
@@ -312,4 +312,114 @@ fn cli_illustration_embeds_relative_image_from_source_dir() {
         chapter.contains(r#"<img src="images/img0.png" alt="插图"/>"#),
         "{chapter}"
     );
+}
+
+/// 构造带规则/方案/导出配置/工作现场的存档，供 NG-008 另存测试复用。
+fn rich_project(src: &Path) -> (OwnedBook, RuleLibrary, Plan) {
+    let text = "第1章 甲\n正文甲\n第2章 乙\n正文乙\n";
+    let book = OwnedBook::from_text(text, "书名", None, None).unwrap();
+    let rules = RuleLibrary {
+        rules: vec![RuleEntry {
+            name: "自定义".into(),
+            pattern: "甲".into(),
+            replacement: Some("乙".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        }],
+        literals: vec!["旧词".into()],
+        literals_enabled: true,
+    };
+    let mut plan = Plan::default();
+    plan.indent = Some("　　".into());
+    let mut proj = Project::from_book(
+        book.clone(),
+        rules.clone(),
+        plan.clone(),
+        meta(),
+        text::detect_newline(text),
+        Some(src),
+    );
+    proj.extras.epub_version = Some(3);
+    proj.extras.theme = Some("classic".into());
+    proj.extras.kindle_format = Some("epub".into());
+    proj.extras.review_terms = vec!["禁词".into()];
+    proj.extras.history.push(ProcessingRecord {
+        at: 1,
+        action: "自动整理".into(),
+        detail: "旧记录".into(),
+    });
+    proj.view_state = Some(serde_json::json!({"cursor": 7}));
+    proj.save(src).unwrap();
+    (book, rules, plan)
+}
+
+/// NG-008：--save-project 另存保留原存档规则/方案/工作现场，导出继承存档配置。
+#[test]
+fn save_project_preserves_rules_plan_extras_and_inherits_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let (book, rules, plan) = rich_project(&src);
+
+    let dir = tmp.path().join("导出");
+    let dst = tmp.path().join("另存.ngproj");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--save-project"])
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+
+    let loaded = Project::load(&dst).unwrap();
+    assert_eq!(loaded.rules, rules, "规则库须原样保留");
+    assert_eq!(loaded.plan, plan, "整理方案须原样保留");
+    assert_eq!(loaded.view_state, Some(serde_json::json!({"cursor": 7})));
+    assert_eq!(loaded.extras.review_terms, vec!["禁词".to_string()]);
+    assert_eq!(loaded.extras.epub_version, Some(3));
+    assert_eq!(loaded.extras.theme.as_deref(), Some("classic"));
+    assert_eq!(loaded.extras.kindle_format.as_deref(), Some("epub"));
+    // 处理历史：本次 CLI 成书在首，旧记录保留。
+    assert_eq!(loaded.extras.history.first().unwrap().action, "CLI 成书");
+    assert!(loaded.extras.history.iter().any(|r| r.detail == "旧记录"));
+
+    // 导出继承 EPUB3 + classic 样式：与显式配置逐字节一致。
+    let mut opts = ExportOptions::epub2_default();
+    opts.version = EpubVersion::V3;
+    opts.style = StyleOptions::classic();
+    let mut expected = Vec::new();
+    epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
+    assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
+}
+
+/// NG-008：显式 CLI 开关覆盖对应存档配置，其余部分仍保留。
+#[test]
+fn save_project_explicit_flags_override_inherited_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let (book, rules, plan) = rich_project(&src);
+
+    let dir = tmp.path().join("导出");
+    let dst = tmp.path().join("另存.ngproj");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--style", "webnovel", "--save-project"])
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+
+    let loaded = Project::load(&dst).unwrap();
+    assert_eq!(loaded.extras.theme.as_deref(), Some("webnovel"), "显式样式覆盖");
+    assert_eq!(loaded.extras.epub_version, Some(3), "未显式指定的版本仍继承");
+    assert_eq!(loaded.rules, rules);
+    assert_eq!(loaded.plan, plan);
+
+    // 导出用显式 webnovel 样式 + 继承的 EPUB3。
+    let mut opts = ExportOptions::epub2_default();
+    opts.version = EpubVersion::V3;
+    opts.style = StyleOptions::webnovel();
+    let mut expected = Vec::new();
+    epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
+    assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
 }
