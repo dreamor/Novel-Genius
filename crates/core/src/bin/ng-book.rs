@@ -934,10 +934,18 @@ fn run(mut opts: Options) -> Result<()> {
         );
         let has = |flag: &str| opts.explicit.contains(flag);
         if let Some(saved) = &saved_project {
-            // NG-008：另存保留原存档的规则/方案/工作现场（extras/视图状态/历史），
-            // 只有显式 CLI 开关才覆盖对应部分。
-            if !has("--rules") && !has("--custreg") && !has("--remove") {
-                project.rules = saved.rules.clone();
+            // NG-008/NG-052：另存保留原规则库。--rules 整套替换；--custreg 追加
+            // 正则不丢原定义；--remove 只改删除清单不丢正则；均未显式则全量继承。
+            if !has("--rules") {
+                let mut rules = saved.rules.clone();
+                if has("--custreg") {
+                    rules.rules.extend(library.rules.iter().cloned());
+                }
+                if has("--remove") {
+                    rules.literals = library.literals.clone();
+                    rules.literals_enabled = library.literals_enabled;
+                }
+                project.rules = rules;
             }
             // NG-008/NG-026：另存保留原方案。显式整套方案（--plan/--auto）整体
             // 替换；局部开关（--convert/--convert-phrases/--easypub-migrate）只

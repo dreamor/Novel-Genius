@@ -167,12 +167,12 @@ impl Workflow {
         let mut plan = plan.clone();
         let mut rules = library.clone();
         let mut remove_blank = false;
-        // 仅把定义完全相同的内置预设提升为结构操作，不能只按可编辑名称匹配。
+        // NG-054：仅按执行语义（表达式/替换/方言）识别内置预设并提升为结构操作，
+        // 不依赖可编辑的展示名称——改名不改变行为/指纹/授权。
         for preset in builtin_presets().iter().filter(|p| matches!(p.id, 29 | 31)) {
             let expected = RuleEntry::from(preset.to_rule());
             for r in rules.rules.iter_mut().filter(|r| r.enabled) {
-                if r.name == expected.name
-                    && r.pattern == expected.pattern
+                if r.pattern == expected.pattern
                     && r.replacement == expected.replacement
                     && r.legacy == expected.legacy
                 {

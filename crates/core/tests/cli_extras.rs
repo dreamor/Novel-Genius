@@ -757,3 +757,51 @@ fn s2t_convert_preserves_chinese_image_filename() {
         .unwrap();
     assert_eq!(img, png, "简繁转换后须嵌入原图而非繁体同名图");
 }
+
+/// NG-052：--remove 只增删除清单，另存不丢原正则规则定义。
+#[test]
+fn save_project_remove_keeps_regex_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let book = OwnedBook::from_text("第1章 甲\n正文甲\n", "书", None, None).unwrap();
+    let mut rules = RuleLibrary::default();
+    rules.rules.push(RuleEntry {
+        name: "用户正则".into(),
+        pattern: "甲".into(),
+        replacement: Some("乙".into()),
+        enabled: false,
+        legacy: false,
+        group: String::new(),
+    });
+    let proj = Project::from_book(
+        book,
+        rules,
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        Some(&src),
+    );
+    proj.save(&src).unwrap();
+    let remove = tmp.path().join("remove.txt");
+    fs::write(&remove, "跳过此词\n").unwrap();
+    let out = tmp.path().join("out");
+    let copy = tmp.path().join("副本.ngproj");
+    let result = command(&src)
+        .arg(&out)
+        .args([
+            "--format",
+            "epub",
+            "--remove",
+            remove.to_str().unwrap(),
+            "--save-project",
+            copy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&copy).unwrap();
+    assert_eq!(loaded.rules.rules.len(), 1, "原正则规则不得丢失");
+    assert_eq!(loaded.rules.rules[0].name, "用户正则");
+    assert!(loaded.rules.literals.contains(&"跳过此词".to_string()));
+    assert!(loaded.rules.literals_enabled);
+}
