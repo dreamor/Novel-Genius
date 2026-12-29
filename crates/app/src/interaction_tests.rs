@@ -1047,3 +1047,119 @@ fn edit_state_recovery_captures_draft(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// NG-041：非末章草稿无结尾换行时，恢复存档仍保证与下一章标题独立成行。
+#[gpui::test]
+fn edit_state_recovery_preserves_chapter_boundary(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "边界.txt", "第1章\n甲\n第2章\n乙\n");
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("新草稿".into(), cx)); // 无结尾换行
+    view.update(cx, |v, cx| v.save_recovery(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let rec = v.project.recoveries.first().expect("恢复存档");
+        let loaded = Project::load(&rec.path).unwrap();
+        let text = loaded.book.to_text();
+        assert!(text.contains("新草稿\n第2章"), "草稿不得粘连下一章标题：{text}");
+    });
+}
+
+/// NG-042：编辑提交草稿后审核/审阅词命中与坐标一并失效。
+#[gpui::test]
+fn editing_clears_audit_and_term_hits(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "审核失效.txt", "第1章\n甲,乙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert!(!v.audit.hits.is_empty()));
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("甲X,乙。\n".into(), cx));
+    // 编辑态 F3 对应 find：提交草稿并重查，审核结果须失效。
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.audit.hits.is_empty(), "编辑后审核命中须失效");
+        assert!(v.audit_focus.is_none());
+        assert!(v.processing.term_hits.is_empty());
+    });
+}
+
+/// NG-043：正文已修改后，旧审核坐标的批量修复拒绝提交。
+#[gpui::test]
+fn stale_audit_batch_fix_is_rejected(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "过期.txt", "第1章\n甲,乙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    // 直接改正文（不经 commit_draft），审核命中仍持旧坐标。
+    view.update(cx, |v, _| {
+        v.loaded
+            .as_mut()
+            .unwrap()
+            .doc
+            .replace_body(0, "甲X,乙。\n")
+            .unwrap();
+    });
+    view.update(cx, |v, cx| v.fix_audit_kind("半角标点符号", cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.preview.is_none(), "过期命中不得生成修复预览");
+        assert!(v.status.contains("过期"), "{}", v.status);
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲X,乙。\n",
+            "不得误改正文"
+        );
+    });
+}
+
+/// NG-047：未提交草稿与正式章不同时，恢复存档不持久化有效整理标记。
+#[gpui::test]
+fn pending_draft_clears_organize_stamp_in_recovery(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "草稿整理.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let next = l.doc.book().clone();
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert!(v.last_organize.is_some()));
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("不同于正式章的草稿\n".into(), cx));
+    view.update(cx, |v, cx| v.save_recovery(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let rec = v.project.recoveries.first().expect("恢复存档");
+        let loaded = Project::load(&rec.path).unwrap();
+        assert!(
+            loaded.extras.last_organize.is_none(),
+            "含新草稿的恢复不得继承旧整理确认"
+        );
+    });
+}

@@ -150,12 +150,13 @@ impl AppView {
             self.report("请先确认或取消当前预览，再做同类修复", cx);
             return;
         }
-        let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        let mut edits: Vec<(usize, std::ops::Range<usize>, String, String)> = Vec::new();
         let mut skipped = 0usize;
         for h in self.audit.hits.iter().filter(|h| h.label == label) {
             let one = h.span.clone().and_then(|span| {
-                core::review::replacement_for(h.label, &h.text[span]).and_then(|rep| {
-                    Self::hit_body_range(h.field, h.range.as_ref()).map(|r| (h.chapter, r, rep))
+                core::review::replacement_for(h.label, &h.text[span.clone()]).and_then(|rep| {
+                    Self::hit_body_range(h.field, h.range.as_ref())
+                        .map(|r| (h.chapter, r, rep, h.text[span].to_owned()))
                 })
             });
             match one {
@@ -169,31 +170,48 @@ impl AppView {
         }
         // 从后往前替换避免字节位移；同章重叠区间只保留靠后的一条。
         edits.sort_by_key(|e| std::cmp::Reverse((e.0, e.1.start)));
-        let mut kept: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
-        for (ch, r, rep) in edits {
-            if let Some((lch, lr, _)) = kept.last() {
+        let mut kept: Vec<(usize, std::ops::Range<usize>, String, String)> = Vec::new();
+        for (ch, r, rep, before) in edits {
+            if let Some((lch, lr, _, _)) = kept.last() {
                 if *lch == ch && r.end > lr.start {
                     skipped += 1;
                     continue;
                 }
             }
-            kept.push((ch, r, rep));
+            kept.push((ch, r, rep, before));
         }
         let n = kept.len();
         self.preview_job(
             move |mut book| {
-                for (ch, r, rep) in kept {
-                    book.chapters[ch].body.replace_range(r, &rep);
+                // NG-043：逐处校验原文仍等于命中文字才替换；编辑后过期坐标
+                // （区间越界/文字已变）拒绝提交，与单点修复同一保护。
+                let mut applied = 0usize;
+                let mut stale = 0usize;
+                for (ch, r, rep, before) in kept {
+                    let Some(body) = book.chapters.get_mut(ch).map(|c| &mut c.body) else {
+                        stale += 1;
+                        continue;
+                    };
+                    if body.get(r.clone()) == Some(before.as_str()) {
+                        body.replace_range(r, &rep);
+                        applied += 1;
+                    } else {
+                        stale += 1;
+                    }
                 }
-                let summary = if skipped > 0 {
-                    format!("同类修复：{label} · {n} 处（另有 {skipped} 处需人工）")
-                } else {
-                    format!("同类修复：{label} · {n} 处")
-                };
+                if applied == 0 {
+                    return Err(core::Error::Edit(
+                        "审核命中已过期（正文已修改），请重新审核后再修复".into(),
+                    ));
+                }
+                let mut summary = format!("同类修复：{label} · {applied} 处");
+                if skipped + stale > 0 {
+                    summary.push_str(&format!("（另有 {} 处需人工/已过期）", skipped + stale));
+                }
                 Ok((
                     book,
                     summary,
-                    vec![format!("共替换 {n} 处，未套用排版方案")],
+                    vec![format!("共替换 {applied} 处，未套用排版方案")],
                 ))
             },
             cx,

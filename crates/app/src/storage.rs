@@ -548,8 +548,13 @@ impl AppView {
             embed_font: Some(self.export.embed_font),
             // NG-025：仅当整理记录仍对应当前书稿修订才持久化为有效标记；
             // 整理后又手工修改的书稿，重开后不得误判为「已整理」。
+            // NG-047：编辑草稿未提交且与正式章不同，恢复书稿叠加了草稿，
+            // 整理标记相对恢复内容已失效，同样不持久化为有效。
             last_organize: self.last_organize.as_ref().and_then(|r| {
                 let current = self.loaded.as_ref()?.doc.revision();
+                if self.pending_draft_differs(cx) {
+                    return None;
+                }
                 (r.revision == current).then(|| project::OrganizeStamp {
                     fingerprint: r.fingerprint.clone(),
                     at: r.at,
@@ -571,17 +576,40 @@ impl AppView {
     /// 零拷贝；编辑态只克隆一次书稿合并稳定草稿，后台保存不再克隆全书。
     /// §8.3：把编辑草稿覆盖到共享书稿快照上。仅在确有草稿时克隆一次，
     /// 供后台保存任务调用，避免 UI 线程克隆整本书。
+    /// NG-047：编辑态草稿（稳定值）是否与正式章正文不同（忽略结构性行尾换行）。
+    fn pending_draft_differs(&self, cx: &App) -> bool {
+        if !self.edit_mode {
+            return false;
+        }
+        let editor = self.editor.read(cx);
+        let stable = if editor.composing() {
+            self.draft.as_str()
+        } else {
+            editor.value()
+        };
+        let Some(l) = &self.loaded else {
+            return false;
+        };
+        let Some(ch) = l.doc.book().chapters.get(self.selected) else {
+            return false;
+        };
+        let trim = |s: &str| s.trim_end_matches(['\n', '\r']).to_owned();
+        trim(&text::normalize_to_lf(stable)) != trim(&ch.body)
+    }
     fn apply_draft_overlay(
         book: std::sync::Arc<OwnedBook>,
         overlay: Option<(usize, String)>,
     ) -> std::sync::Arc<OwnedBook> {
         match overlay {
             Some((idx, body)) => {
-                let mut b = (*book).clone();
-                if let Some(ch) = b.chapters.get_mut(idx) {
-                    ch.body = body;
+                // NG-041：复用 Document::replace_body 的统一章节边界保护——
+                // 非末章草稿补结构性换行，避免与下一章标题粘连；标题无换行时
+                // 首次写正文补分隔符。克隆在后台执行，不阻塞 UI 线程。
+                let mut doc = Document::new((*book).clone());
+                match doc.replace_body(idx, &body) {
+                    Ok(_) => std::sync::Arc::new(doc.into_book()),
+                    Err(_) => book,
                 }
-                std::sync::Arc::new(b)
             }
             None => book,
         }
