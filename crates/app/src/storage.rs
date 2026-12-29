@@ -301,6 +301,7 @@ impl AppView {
                         });
                 v.rerun_prompt = None;
                 v.export.check = None;
+                v.pending_organize_export = None;
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
                 v.collapsed.clear();
@@ -353,6 +354,17 @@ impl AppView {
                     recovery: Recovery::new(),
                 });
                 v.refresh(cx);
+                // 恢复阅读滚动位置（P1-04）：refresh 同章回选不再重置视图，
+                // 此处写回存档偏移，首帧布局时自动钳制到内容高度。
+                if let Some(y) = p
+                    .view_state
+                    .as_ref()
+                    .and_then(|s| s.get("scroll_y"))
+                    .and_then(|n| n.as_f64())
+                {
+                    v.content_scroll
+                        .set_offset(gpui::point(gpui::px(0.), gpui::px(y as f32)));
+                }
                 let restored_recovery = project_file
                     && path
                         .file_name()
@@ -747,6 +759,7 @@ impl AppView {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
+                        v.settings_changed(cx);
                         v.report("已载入图片封面", cx);
                     },
                 );
@@ -793,13 +806,23 @@ impl AppView {
     /// 源 TXT 目录（仍存在时），否则退回项目文件所在目录；不因另存项目而漂移。
     pub(super) fn image_base(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
-        if let Some(dir) = l
-            .source
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-        {
-            return Some(dir.to_path_buf());
+        if let Some(source) = l.source.as_deref() {
+            // 相对源路径先按项目目录解析，避免进程工作目录漂移误判资源基准（NG-005）。
+            let resolved = if source.is_relative() && !self.project.label.is_empty() {
+                Path::new(&self.project.label)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|dir| dir.join(source))
+                    .unwrap_or_else(|| source.to_path_buf())
+            } else {
+                source.to_path_buf()
+            };
+            if let Some(dir) = resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            {
+                return Some(dir.to_path_buf());
+            }
         }
         if l.from_project && !self.project.label.is_empty() {
             return Some(
@@ -885,6 +908,7 @@ impl AppView {
                         v.export.font_path = Some(path.display().to_string());
                         v.export.font_bytes = Some(bytes);
                         v.export.embed_font = true;
+                        v.settings_changed(cx);
                         v.report("已载入字体，导出时按用字子集化嵌入", cx);
                     },
                 );
@@ -1034,6 +1058,7 @@ impl AppView {
             self.report("请先选择输出目录", cx);
             return;
         };
+        self.pending_organize_export = None;
         self.preflight_export(dir, cx);
     }
     /// 只发布当前已确认书稿到指定目录，不重复执行任何整理（导出页与

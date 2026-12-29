@@ -437,6 +437,8 @@ struct AppView {
     last_organize: Option<workflow::OrganizeRecord>,
     /// 重复整理确认中的操作；工具区显示确认面板，确认前不执行。
     rerun_prompt: Option<workflow::Action>,
+    /// 「整理并导出」先过制作前检查（P1-07）：检查通过后继续整理+出版的输出目录。
+    pending_organize_export: Option<PathBuf>,
     /// 统计后台任务序号：每次 refresh 递增，过期任务回传时丢弃，避免阻塞 UI。
     stats_sequence: u64,
     issue_page: usize,
@@ -557,6 +559,7 @@ impl AppView {
             last_result: None,
             last_organize: None,
             rerun_prompt: None,
+            pending_organize_export: None,
             stats_sequence: 0,
             issue_page: 0,
             rule_page: 0,
@@ -660,6 +663,24 @@ impl AppView {
                 if changed {
                     this.settings_changed(cx);
                 }
+            })
+            .detach();
+        }
+        // 自定义样式/转换器路径等导出配置：已上屏即标脏并纳入自动存档（P1-04）。
+        for field in [
+            &view.export.custom_size,
+            &view.export.custom_line,
+            &view.export.custom_margin,
+            &view.export.custom_indent,
+            &view.export.custom_spacing,
+            &view.export.custom_font,
+            &view.export.converter_field,
+        ] {
+            cx.observe(field, |this, field, cx| {
+                if field.read(cx).composing() {
+                    return;
+                }
+                this.settings_changed(cx);
             })
             .detach();
         }
@@ -801,40 +822,59 @@ impl AppView {
         }
         out
     }
+    /// 编辑态切章/保存前提交当前章草稿（一次正文事务，可撤销）。
+    /// 组字中或提交失败返回 false；正文有变化时作废旧查找结果（NG-002）。
+    fn commit_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.edit_mode {
+            return true;
+        }
+        if self.editor.read(cx).composing() {
+            self.report("请先确认输入法组字", cx);
+            return false;
+        }
+        let body = text::normalize_to_lf(self.editor.read(cx).value());
+        let Some(l) = &mut self.loaded else {
+            return false;
+        };
+        match l.doc.replace_body(self.selected, &body) {
+            Ok(changed) => {
+                self.edit_mode = false;
+                self.discard_draft_confirm = false;
+                self.draft.clear();
+                self.project.dirty = true;
+                if changed {
+                    self.invalidate_search();
+                }
+                self.save_recovery(cx);
+                true
+            }
+            Err(e) => {
+                self.report(e.to_string(), cx);
+                false
+            }
+        }
+    }
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.edit_mode {
             // 切章自动保存当前章草稿（一次正文事务，可撤销）；组字中拒绝切章。
-            if self.editor.read(cx).composing() {
-                self.report("请先确认输入法组字，再切章", cx);
+            if !self.commit_draft(cx) {
                 return;
             }
-            let body = text::normalize_to_lf(self.editor.read(cx).value());
-            let Some(l) = &mut self.loaded else {
-                return;
-            };
-            match l.doc.replace_body(self.selected, &body) {
-                Ok(_) => {
-                    self.edit_mode = false;
-                    self.discard_draft_confirm = false;
-                    self.draft.clear();
-                    self.project.dirty = true;
-                    self.save_recovery(cx);
-                    self.report("已自动保存草稿并切章", cx);
-                }
-                Err(e) => {
-                    self.report(e.to_string(), cx);
-                    return;
-                }
-            }
+            self.report("已自动保存草稿并切章", cx);
         }
         let n = self.active().map_or(0, |b| b.chapters.len());
-        self.selected = i.min(n.saturating_sub(1));
-        self.reading_page = 0;
-        self.read_anchor = None;
-        self.read_sel = None;
+        let target = i.min(n.saturating_sub(1));
+        // 同章重选（含 refresh 回选）保留阅读位置与滚动（P1-04）。
+        let keep_view = target == self.selected;
+        self.selected = target;
+        if !keep_view {
+            self.reading_page = 0;
+            self.read_anchor = None;
+            self.read_sel = None;
+            self.content_scroll = gpui::ScrollHandle::new();
+        }
         // 单选导航（含告警跳转）同步多选集合，避免「删除选中」仍指向旧章节。
         self.selected_set = std::iter::once(self.selected).collect();
-        self.content_scroll = gpui::ScrollHandle::new();
         // 选中项若被折叠的卷隐藏（如告警跳转），展开其所属卷（按稳定 ID）。
         let expand_vol = self.active().and_then(|book| {
             if book
@@ -866,9 +906,7 @@ impl AppView {
     }
     /// 目录点击：单击单选；Cmd/Ctrl（按平台）切换多选成员；Shift 按可见顺序选范围。
     fn select_with(&mut self, i: usize, mods: gpui::Modifiers, cx: &mut Context<Self>) {
-        if self.edit_mode {
-            return;
-        }
+        // 编辑态也允许目录导航：select 会先自动提交草稿（NG-011）。
         let anchor = self.selected;
         if mods.shift {
             let visible = self.visible();
@@ -1230,14 +1268,16 @@ impl AppView {
             }
             return;
         }
-        // Alt+↑/↓：上一章 / 下一章。
+        // Alt+↑/↓：上一章 / 下一章。编辑态同样可用（先自动提交草稿，NG-011）。
         if modifiers.alt && !command {
+            let nav_ok = (self.idle() || (self.edit_mode && !self.busy()))
+                && self.loaded.is_some();
             let handled = match key {
-                "up" if self.idle() && self.loaded.is_some() => {
+                "up" if nav_ok => {
                     self.select(self.selected.saturating_sub(1), cx);
                     true
                 }
-                "down" if self.idle() && self.loaded.is_some() => {
+                "down" if nav_ok => {
                     let n = self.active().map_or(0, |b| b.chapters.len());
                     self.select((self.selected + 1).min(n.saturating_sub(1)), cx);
                     true
@@ -1262,12 +1302,23 @@ impl AppView {
                 self.copy_read_selection(cx);
                 true
             }
-            ("s", false) if self.idle() && self.loaded.is_some() => {
-                self.save_project(cx);
+            // 编辑态 Cmd+S：先提交当前章草稿再保存项目（NG-011）。
+            ("s", false)
+                if (self.idle() || (self.edit_mode && !self.busy()))
+                    && self.loaded.is_some() =>
+            {
+                if self.commit_draft(cx) {
+                    self.save_project(cx);
+                }
                 true
             }
-            ("s", true) if self.idle() && self.loaded.is_some() => {
-                self.save_project_as(cx);
+            ("s", true)
+                if (self.idle() || (self.edit_mode && !self.busy()))
+                    && self.loaded.is_some() =>
+            {
+                if self.commit_draft(cx) {
+                    self.save_project_as(cx);
+                }
                 true
             }
             ("f", false) if self.loaded.is_some() && self.idle() => {
@@ -1277,6 +1328,11 @@ impl AppView {
                 true
             }
             ("g", false) if self.loaded.is_some() && self.idle() => {
+                // 简洁模式下目录页不可达：退出简洁模式并说明原因（NG-011）。
+                if self.simple_mode {
+                    self.simple_mode = false;
+                    self.report("已切换到完整模式以使用目录跳转", cx);
+                }
                 self.panel = Panel::Chapters;
                 window.focus(&self.chapter_filter.search.read(cx).focus_handle(cx), cx);
                 cx.notify();
@@ -1512,7 +1568,10 @@ impl AppView {
                                     view.preview.as_ref().is_some_and(|p| p.changed_at(i));
                                 let flagged = view.flagged.contains(&i);
                                 let chars = view.chapter_chars.get(i).copied().unwrap_or(0);
-                                let locked = view.edit_mode || view.busy();
+                                // 编辑态仍可点击切章（自动提交草稿）；
+                                // 拖拽重排等结构操作在编辑态锁定（NG-011）。
+                                let locked = view.busy();
+                                let edit_locked = view.edit_mode || locked;
                                 let mut row = div()
                                     .id(("chapter", i))
                                     .h(px(30.))
@@ -1556,7 +1615,7 @@ impl AppView {
                                     .child(div().truncate().flex_1().min_w_0().child(format!(
                                         "{}{}{}",
                                         if changed { "● " } else { "" },
-                                        if flagged { "??? " } else { "" },
+                                        if flagged { "⚑ " } else { "" },
                                         c.title
                                     )))
                                     .child(
@@ -1576,7 +1635,7 @@ impl AppView {
                                         },
                                     ));
                                     // 仅章/节（level≥1）可拖拽重排；卷不动。落点生成结构预览。
-                                    if c.level >= 1 {
+                                    if c.level >= 1 && !edit_locked {
                                         let title = c.title.clone();
                                         clickable = clickable
                                             .on_drag(ChapterDrag(i), move |_, _, _, cx| {

@@ -1759,6 +1759,12 @@ impl AppView {
             self.report("书稿刚执行过相同整理方案，请选择是否重新整理", cx);
             return;
         }
+        // 「整理并导出」同样先过统一制作前检查（P1-07），通过后再整理+出版。
+        if let Action::Export(dir) = action {
+            self.pending_organize_export = Some(dir.clone());
+            self.preflight_export(dir, cx);
+            return;
+        }
         self.organize_inner(action, cx);
     }
     /// 当前文档修订与配置是否与最近一次成功提交的整理完全一致。
@@ -1779,12 +1785,18 @@ impl AppView {
     /// 确认重新整理：绕过重复执行防护，按当前方案再执行一次。
     pub(super) fn confirm_rerun(&mut self, cx: &mut Context<Self>) {
         if let Some(action) = self.rerun_prompt.take() {
-            self.organize_inner(action, cx);
+            if let Action::Export(dir) = action {
+                self.pending_organize_export = Some(dir.clone());
+                self.preflight_export(dir, cx);
+            } else {
+                self.organize_inner(action, cx);
+            }
         }
     }
     /// 不再整理，只把当前已确认书稿制作成电子书（导出页同一语义）。
     pub(super) fn export_without_reorganize(&mut self, cx: &mut Context<Self>) {
         if let Some(Action::Export(dir)) = self.rerun_prompt.take() {
+            self.pending_organize_export = None;
             self.preflight_export(dir, cx);
         }
     }
@@ -1827,14 +1839,8 @@ impl AppView {
         };
         let snapshot = l.doc.snapshot();
         let base = self.image_base();
-        let formats = self.export.format.kinds();
+        let formats = self.export.format.kinds().to_vec();
         let converter = self.converter_path(cx);
-        let empty = self.chapter_chars.iter().filter(|&&n| n == 0).count();
-        let dup = self
-            .issues
-            .iter()
-            .filter(|i| i.kind == heading::IssueKind::DuplicateNumber)
-            .count();
         let risky_rules = self
             .rules
             .rules
@@ -1842,58 +1848,26 @@ impl AppView {
             .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
             .count()
             + usize::from(self.rules.literals_enabled && !self.rules.literals.is_empty());
-        // 报告 §5.3 补项：输出目录可用性、EPUB 版本、字体缺失。
-        let out_parent_ok = dir.parent().is_some_and(|p| p.is_dir());
         let epub_version = self.export.epub_version;
         let font_missing = self.export.embed_font && self.export.font_bytes.is_none();
+        let check_dir = dir.clone();
         self.work(
             "制作前检查…",
             cx,
             move || {
                 let book = (*snapshot).clone();
-                let mut lines: Vec<(u8, String)> = Vec::new();
-                if book.title.trim().is_empty() {
-                    lines.push((2, "书名未填写".into()));
-                } else {
-                    lines.push((0, format!("书名：{}", book.title)));
-                }
-                lines.push((0, format!("共 {} 章", book.chapters.len())));
-                if out_parent_ok {
-                    lines.push((0, "输出目录可用".into()));
-                } else {
-                    lines.push((2, "输出目录的上级目录不存在或不可用".into()));
-                }
-                lines.push((0, format!("EPUB 版本：{epub_version:?}")));
-                let missing = core::epub::missing_images(&book.as_book(), base.as_deref());
-                if missing.is_empty() {
-                    lines.push((0, "插图引用全部可嵌入（或无插图）".into()));
-                } else {
-                    lines.push((2, format!("插图缺失：{}", missing.join("、"))));
-                }
-                if font_missing {
-                    lines.push((1, "已勾选嵌入字体但未选择字体文件".into()));
-                }
-                if book.author.as_deref().is_none_or(|a| a.trim().is_empty()) {
-                    lines.push((1, "作者未填写（Kindle 可能显示 Unknown）".into()));
-                }
-                if empty > 0 {
-                    lines.push((1, format!("存在 {empty} 个空章")));
-                }
-                if dup > 0 {
-                    lines.push((1, format!("存在 {dup} 处重号")));
-                }
-                if risky_rules > 0 {
-                    lines.push((1, format!("已启用 {risky_rules} 项高风险删除规则")));
-                }
-                if !formats.is_empty()
-                    && core::kindle::calibre::locate(converter.as_deref()).is_none()
-                {
-                    lines.push((
-                        1,
-                        "未找到 Calibre：Kindle 转换将失败（EPUB 仍会保留）".into(),
-                    ));
-                }
-                Ok(lines)
+                // 空章/重号/插图缺失等由核心从快照实时计算，
+                // 不依赖可能过期的界面统计（P1-07，与 CLI/批处理同一实现）。
+                Ok(core::service::preflight(core::service::PreflightInput {
+                    book: &book,
+                    image_base: base.as_deref(),
+                    dir: &check_dir,
+                    formats: &formats,
+                    converter: converter.as_deref(),
+                    epub_version,
+                    font_missing,
+                    risky_rules,
+                }))
             },
             move |v, lines, cx| {
                 let check = ExportCheck { dir, lines };
@@ -1904,19 +1878,28 @@ impl AppView {
                     v.export.check = Some(check);
                     v.report("制作前检查有风险项，请确认后继续", cx);
                 } else {
-                    v.export_to(check.dir, cx);
+                    v.finish_preflight(check.dir, cx);
                 }
             },
         );
     }
+    /// 制作前检查放行后：若来自「整理并导出」则继续整理+出版流程，否则直接出版。
+    fn finish_preflight(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if let Some(dir) = self.pending_organize_export.take() {
+            self.organize_inner(Action::Export(dir), cx);
+        } else {
+            self.export_to(dir, cx);
+        }
+    }
     pub(super) fn confirm_export_check(&mut self, cx: &mut Context<Self>) {
         if let Some(check) = self.export.check.take() {
             if !check.blocked() {
-                self.export_to(check.dir, cx);
+                self.finish_preflight(check.dir, cx);
             }
         }
     }
     pub(super) fn cancel_export_check(&mut self, cx: &mut Context<Self>) {
+        self.pending_organize_export = None;
         if self.export.check.take().is_some() {
             self.report("已返回，可修改后重新制作", cx);
         }
