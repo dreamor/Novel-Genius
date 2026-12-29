@@ -756,3 +756,52 @@ fn audit_fix_kind_covers_all_occurrences_and_locates_correct_line(cx: &mut TestA
         assert_eq!(body, "甲，乙，丙。\n", "同类修复须覆盖两处半角逗号");
     });
 }
+
+/// NG-025：整理后手工修改书稿，失效的整理标记不得持久化，重开不误判已整理。
+#[gpui::test]
+fn stale_organize_stamp_not_persisted_after_manual_edit(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "整理.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "整理后\n".into();
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    // 整理后手工修改正文：修订前进，整理记录相对当前书稿失效。
+    view.update(cx, |v, _| {
+        let l = v.loaded.as_mut().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "手工修改\n".into();
+        let rev = l.doc.revision();
+        l.doc.commit(rev, next).unwrap();
+    });
+    let proj = home.path().join("整理.ngproj");
+    view.update(cx, |v, cx| v.save_project_to(proj.clone(), cx));
+    cx.run_until_parked();
+    let saved = Project::load(&proj).unwrap();
+    assert!(
+        saved.extras.last_organize.is_none(),
+        "失效整理标记不得持久化为有效"
+    );
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert!(!v.matches_last_organize(), "重开后不得误判为已整理");
+    });
+}

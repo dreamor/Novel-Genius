@@ -532,10 +532,15 @@ impl AppView {
             // 审阅词清单、字体内嵌开关与最近整理戳随项目持久化（P1-04 / NG-009）。
             review_terms: self.processing.review_terms.clone(),
             embed_font: Some(self.export.embed_font),
-            last_organize: self.last_organize.as_ref().map(|r| project::OrganizeStamp {
-                fingerprint: r.fingerprint.clone(),
-                at: r.at,
-                detail: r.detail.clone(),
+            // NG-025：仅当整理记录仍对应当前书稿修订才持久化为有效标记；
+            // 整理后又手工修改的书稿，重开后不得误判为「已整理」。
+            last_organize: self.last_organize.as_ref().and_then(|r| {
+                let current = self.loaded.as_ref()?.doc.revision();
+                (r.revision == current).then(|| project::OrganizeStamp {
+                    fingerprint: r.fingerprint.clone(),
+                    at: r.at,
+                    detail: r.detail.clone(),
+                })
             }),
         };
         extras

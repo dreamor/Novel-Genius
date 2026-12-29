@@ -94,8 +94,20 @@ pub fn organize_fingerprint(
     pairs: &[(String, String)],
     pinyin: &[(String, String)],
 ) -> String {
-    let effective: Vec<&crate::rulelib::RuleEntry> =
-        rules.rules.iter().filter(|r| r.enabled).collect();
+    // NG-024：指纹只覆盖真正影响执行结果的语义——表达式/替换/方言/启用状态。
+    // 纯展示的名称与分组不参与：调整分组不改变行为，不应触发重复执行确认。
+    let effective: Vec<serde_json::Value> = rules
+        .rules
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| {
+            serde_json::json!({
+                "pattern": r.pattern,
+                "replacement": r.replacement,
+                "legacy": r.legacy,
+            })
+        })
+        .collect();
     let literals: &[String] = if rules.literals_enabled {
         &rules.literals
     } else {
@@ -283,6 +295,30 @@ mod tests {
         let mut edited = rules.clone();
         edited.rules[0].pattern = "甲甲".into();
         assert_ne!(base, organize_fingerprint(&plan, &edited, &[], &[]));
+    }
+
+    /// NG-024：纯展示的名称/分组不影响指纹；调整分组不触发重复执行确认。
+    #[test]
+    fn organize_fingerprint_ignores_display_name_and_group() {
+        let plan = Plan::default();
+        let mut rules = RuleLibrary::default();
+        rules.rules.push(crate::rulelib::RuleEntry {
+            name: "常用规则".into(),
+            pattern: "甲".into(),
+            replacement: Some("甲乙".into()),
+            enabled: true,
+            legacy: false,
+            group: "常用".into(),
+        });
+        let base = organize_fingerprint(&plan, &rules, &[], &[]);
+        let mut renamed = rules.clone();
+        renamed.rules[0].name = "网文规则".into();
+        renamed.rules[0].group = "网文".into();
+        assert_eq!(base, organize_fingerprint(&plan, &renamed, &[], &[]));
+        // 替换内容变化（实际行为改变）：指纹改变。
+        let mut changed = rules.clone();
+        changed.rules[0].replacement = Some("甲乙乙".into());
+        assert_ne!(base, organize_fingerprint(&plan, &changed, &[], &[]));
     }
 
     /// P1-07 回归：检查从书籍快照实时计算，空章/重号/缺书名都能发现。
