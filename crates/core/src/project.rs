@@ -275,7 +275,7 @@ pub fn parse_encoding_label(label: &str) -> Result<EncodingMeta> {
     Ok(EncodingMeta { encoding, has_bom })
 }
 
-fn newline_label(nl: Newline) -> &'static str {
+pub fn newline_label(nl: Newline) -> &'static str {
     match nl {
         Newline::Lf => "lf",
         Newline::CrLf => "crlf",
@@ -330,34 +330,28 @@ impl Project {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.version > PROJECT_VERSION {
-            return Err(Error::Book(format!(
-                "项目版本 {} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius",
-                self.version
-            )));
-        }
-        if self.book.chapters.is_empty() {
-            return Err(Error::Book("项目至少须有一个章节".into()));
-        }
-        self.encoding_meta()?;
-        self.newline_kind()?;
         // 方案是可编辑的草稿；保存或恢复正文不执行它。步骤冲突由 Plan::apply
         // 的前置校验拒绝，保留原值才能让用户在恢复后继续调整。
-        Ok(())
+        validate_fields(
+            self.version,
+            self.book.chapters.len(),
+            &self.encoding,
+            &self.newline,
+        )
     }
 
     fn write_temp(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
-        let json = self.to_json()?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(json.as_bytes())?;
-        temp.flush()?;
-        temp.as_file().sync_all()?;
-        Ok(temp)
+        write_json_temp(&self.to_json()?, path)
+    }
+
+    /// 落盘前归一相对源路径（P0-05）；绝对路径不克隆。
+    fn write_temp_normalized(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        if let Some(n) = normalize_source_path(self.source_path.as_deref(), path) {
+            let mut p = self.clone();
+            p.source_path = Some(n);
+            return p.write_temp(path);
+        }
+        self.write_temp(path)
     }
 
     /// 原子保存：父目录自动创建；先写同目录临时文件再改名覆盖目标，
@@ -365,33 +359,7 @@ impl Project {
     /// 相对源路径在落盘前归一为基于项目目录的绝对路径（P0-05），
     /// 避免换机器/换启动目录后资源解析漂移到进程 CWD。
     pub fn save(&self, path: &Path) -> Result<()> {
-        let normalized;
-        let project = if self
-            .source_path
-            .as_deref()
-            .is_some_and(|s| Path::new(s).is_relative())
-        {
-            let dir = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-            let mut p = self.clone();
-            p.source_path = self.source_path.as_deref().map(|s| {
-                let joined = dir.join(s);
-                joined
-                    .canonicalize()
-                    .unwrap_or(joined)
-                    .display()
-                    .to_string()
-            });
-            normalized = p;
-            &normalized
-        } else {
-            self
-        };
-        project
-            .write_temp(path)?
+        self.write_temp_normalized(path)?
             .persist(path)
             .map_err(|e| e.error)?;
         Ok(())
@@ -476,6 +444,132 @@ impl Project {
     }
 }
 
+/// 项目字段校验（拥有与借用视图共用）：版本、章节非空、编码/换行标签合法。
+fn validate_fields(version: u32, chapters: usize, encoding: &str, newline: &str) -> Result<()> {
+    if version > PROJECT_VERSION {
+        return Err(Error::Book(format!(
+            "项目版本 {version} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius"
+        )));
+    }
+    if chapters == 0 {
+        return Err(Error::Book("项目至少须有一个章节".into()));
+    }
+    parse_encoding_label(encoding)?;
+    match newline {
+        "lf" | "crlf" | "cr" => Ok(()),
+        other => Err(Error::Book(format!("未知的项目换行标签: {other}"))),
+    }
+}
+
+/// 原子写临时文件（拥有与借用视图共用）：同目录临时文件，落盘后由调用方改名。
+fn write_json_temp(json: &str, path: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(json.as_bytes())?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+/// 相对源路径归一为基于存档目录的绝对路径（P0-05）；绝对路径返回 None 不改写。
+fn normalize_source_path(source: Option<&str>, path: &Path) -> Option<String> {
+    let s = source.filter(|s| Path::new(s).is_relative())?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let joined = dir.join(s);
+    Some(
+        joined
+            .canonicalize()
+            .unwrap_or(joined)
+            .display()
+            .to_string(),
+    )
+}
+
+/// 恢复快照的小型随行数据（报告 §7.4）：书稿以共享快照单独传递，
+/// 自动保存只克隆配置，不再每次克隆整本书。
+#[derive(Clone, Debug)]
+pub struct RecoveryParts {
+    pub source_path: Option<String>,
+    pub encoding: String,
+    pub newline: String,
+    pub rules: RuleLibrary,
+    pub plan: Plan,
+    pub view_state: Option<serde_json::Value>,
+    pub extras: ProjectExtras,
+}
+
+/// 借用项目视图（报告 §7.4）：字段名与序列化行为与 [`Project`] 完全一致，
+/// 校验/原子写/源路径归一复用同一套规则，自动恢复存档不再克隆全书。
+#[derive(Clone, Serialize)]
+pub struct ProjectRef<'a> {
+    pub version: u32,
+    pub source_path: Option<String>,
+    pub encoding: String,
+    pub newline: String,
+    pub book: &'a OwnedBook,
+    pub rules: &'a RuleLibrary,
+    pub plan: &'a Plan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_state: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "ProjectExtras::is_empty")]
+    pub extras: &'a ProjectExtras,
+}
+
+impl<'a> ProjectRef<'a> {
+    pub fn new(book: &'a OwnedBook, parts: &'a RecoveryParts) -> Self {
+        Self {
+            version: PROJECT_VERSION,
+            source_path: parts.source_path.clone(),
+            encoding: parts.encoding.clone(),
+            newline: parts.newline.clone(),
+            book,
+            rules: &parts.rules,
+            plan: &parts.plan,
+            view_state: parts.view_state.as_ref(),
+            extras: &parts.extras,
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        validate_fields(
+            self.version,
+            self.book.chapters.len(),
+            &self.encoding,
+            &self.newline,
+        )?;
+        serde_json::to_string_pretty(self).map_err(|e| Error::Book(format!("项目序列化失败: {e}")))
+    }
+
+    fn write_temp(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        write_json_temp(&self.to_json()?, path)
+    }
+
+    /// 落盘前归一相对源路径（P0-05）；借用视图克隆只复制配置，不复制书稿。
+    fn write_temp_normalized(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        let mut view = self.clone();
+        if let Some(n) = normalize_source_path(self.source_path.as_deref(), path) {
+            view.source_path = Some(n);
+        }
+        view.write_temp(path)
+    }
+
+    /// 原子保存，行为与 [`Project::save`] 一致（含 P0-05 源路径归一）。
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.write_temp_normalized(path)?
+            .persist(path)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
 /// 跨平台配置目录（macOS `~/Library/Application Support`，Windows `%APPDATA%`，其余 `~/.config`）。
 pub fn config_dir() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
@@ -543,6 +637,29 @@ impl Recovery {
     /// 序号按编辑顺序分配（可从 0 开始），而不是按后台任务的启动顺序。
     /// 失败允许同序号重试，但不接受更早的快照或重复提交。
     pub fn save(&self, sequence: u64, snapshot: &Project) -> Result<()> {
+        self.save_inner(
+            sequence,
+            |p| snapshot.write_temp_normalized(p),
+            |p| snapshot.save(p),
+        )
+    }
+
+    /// 借用视图保存（报告 §7.4）：自动恢复存档不再克隆全书。
+    pub fn save_parts(&self, sequence: u64, book: &OwnedBook, parts: &RecoveryParts) -> Result<()> {
+        let view = ProjectRef::new(book, parts);
+        self.save_inner(
+            sequence,
+            |p| view.write_temp_normalized(p),
+            |p| view.save(p),
+        )
+    }
+
+    fn save_inner(
+        &self,
+        sequence: u64,
+        write_temp: impl Fn(&Path) -> Result<tempfile::NamedTempFile>,
+        save: impl Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -558,7 +675,7 @@ impl Recovery {
             .ok_or_else(|| Error::Book("无法确定恢复存档配置目录".into()))?;
         if first {
             // PID 可能被系统复用。首次发布必须原子地拒绝覆盖，不能先 exists 再改名。
-            let mut temp = snapshot.write_temp(path)?;
+            let mut temp = write_temp(path)?;
             loop {
                 match temp.persist_noclobber(&*path) {
                     Ok(_) => break,
@@ -570,7 +687,7 @@ impl Recovery {
                 }
             }
         } else {
-            snapshot.save(path)?;
+            save(path)?;
         }
         state.committed = Some(sequence);
         Ok(())
@@ -887,6 +1004,75 @@ mod tests {
         let paths = recoveries_in(dir.path());
         assert_eq!(paths.len(), 1);
         assert_eq!(Project::load(&paths[0]).unwrap().book.title, "8");
+    }
+
+    /// §7.4：借用视图（save_parts）与整本克隆（save）必须产出逐字节一致的存档，
+    /// 且共用同一套序号防护与源路径归一。
+    #[test]
+    fn recovery_parts_round_trip_matches_owned_save_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = sample();
+        p.view_state = Some(serde_json::json!({"selected": 1, "reading_page": 2}));
+        p.extras.review_pairs.push(("错".into(), "对".into()));
+        p.extras.embed_font = Some(true);
+        let parts = RecoveryParts {
+            source_path: p.source_path.clone(),
+            encoding: p.encoding.clone(),
+            newline: p.newline.clone(),
+            rules: p.rules.clone(),
+            plan: p.plan.clone(),
+            view_state: p.view_state.clone(),
+            extras: p.extras.clone(),
+        };
+        let owned_path = dir.path().join("owned.ngproj");
+        p.save(&owned_path).unwrap();
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        recovery.save_parts(0, &p.book, &parts).unwrap();
+        let paths = recoveries_in(dir.path());
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&paths[0]).unwrap(),
+            fs::read_to_string(&owned_path).unwrap()
+        );
+        let back = Project::load(&paths[0]).unwrap();
+        assert_eq!(back.book, p.book);
+        assert_eq!(back.view_state, p.view_state);
+        assert_eq!(back.extras.review_pairs, p.extras.review_pairs);
+        // 序号防护对借用视图同样生效：重复提交与过期快照被拒绝。
+        assert!(recovery.save_parts(0, &p.book, &parts).is_err());
+        let mut older = p.clone();
+        older.book.title = "过期".into();
+        recovery.save_parts(1, &older.book, &parts).unwrap();
+        assert!(recovery.save_parts(0, &p.book, &parts).is_err());
+        assert_eq!(Project::load(&paths[0]).unwrap().book.title, "过期");
+    }
+
+    /// §7.4：借用视图保存同样执行 P0-05 相对源路径归一。
+    #[test]
+    fn recovery_parts_normalizes_relative_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = sample();
+        p.source_path = Some("稿件/样例.txt".into());
+        let parts = RecoveryParts {
+            source_path: p.source_path.clone(),
+            encoding: p.encoding.clone(),
+            newline: p.newline.clone(),
+            rules: p.rules.clone(),
+            plan: p.plan.clone(),
+            view_state: None,
+            extras: p.extras.clone(),
+        };
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        recovery.save_parts(0, &p.book, &parts).unwrap();
+        let paths = recoveries_in(dir.path());
+        let back = Project::load(&paths[0]).unwrap();
+        let expected = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("稿件")
+            .join("样例.txt");
+        assert_eq!(back.source_path.as_deref(), expected.to_str());
     }
 
     #[test]

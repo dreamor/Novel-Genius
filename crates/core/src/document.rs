@@ -156,6 +156,11 @@ impl Document {
         self.book.clone()
     }
 
+    /// 取出独占书稿（§7.4）：无其他快照持有者时零拷贝，避免恢复快照二次克隆。
+    pub fn into_book(self) -> OwnedBook {
+        std::sync::Arc::try_unwrap(self.book).unwrap_or_else(|arc| (*arc).clone())
+    }
+
     /// 写时复制的可变访问：有快照存活时此处才复制全书。
     fn book_mut(&mut self) -> &mut OwnedBook {
         std::sync::Arc::make_mut(&mut self.book)

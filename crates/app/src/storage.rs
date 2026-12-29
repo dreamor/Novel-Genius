@@ -445,7 +445,7 @@ impl AppView {
             draft
                 .replace_body(self.selected, &text::normalize_to_lf(stable))
                 .ok()?;
-            book = draft.book().clone();
+            book = draft.into_book();
         }
         let mut p = Project::from_book(
             book,
@@ -455,48 +455,92 @@ impl AppView {
             l.newline,
             l.source.as_deref(),
         );
-        // 完整工作现场：词对/拼音定义（不含执行授权）、封面、字体引用、导出配置。
-        p.extras.review_pairs = self.processing.review_pairs.clone();
-        p.extras.pinyin_pairs = self.processing.pinyin_pairs.clone();
-        p.extras.cover = match &self.export.cover {
-            Cover::Image { bytes, mime } => Some(project::ProjectCover {
-                mime: mime.clone(),
-                bytes: bytes.clone(),
+        p.extras = self.build_extras(cx);
+        p.view_state = Some(self.view_state());
+        Some(p)
+    }
+    /// 完整工作现场：词对/拼音定义（不含执行授权）、封面、字体引用、导出配置。
+    /// 正式保存与自动恢复快照共用同一构造，避免两条路径漂移。
+    fn build_extras(&self, cx: &App) -> project::ProjectExtras {
+        let extras = project::ProjectExtras {
+            review_pairs: self.processing.review_pairs.clone(),
+            pinyin_pairs: self.processing.pinyin_pairs.clone(),
+            cover: match &self.export.cover {
+                Cover::Image { bytes, mime } => Some(project::ProjectCover {
+                    mime: mime.clone(),
+                    bytes: bytes.clone(),
+                }),
+                Cover::Text => None,
+            },
+            font_path: self.export.font_path.clone(),
+            resource_base: self
+                .export
+                .resource_base
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            audit_whitelist: self.audit.whitelist.clone(),
+            theme: Some(project::theme_label(self.export.theme).to_owned()),
+            epub_version: Some(match self.export.epub_version {
+                EpubVersion::V3 => 3,
+                _ => 2,
             }),
-            Cover::Text => None,
+            custom_style: (self.export.theme == Theme::Custom)
+                .then(|| self.custom_style_from_fields(cx)),
+            kindle_format: Some(
+                project::kindle_format_label(self.export.format.kinds()).to_owned(),
+            ),
+            history: self.project.history.clone(),
+            // 审阅词清单、字体内嵌开关与最近整理戳随项目持久化（P1-04 / NG-009）。
+            review_terms: self.processing.review_terms.clone(),
+            embed_font: Some(self.export.embed_font),
+            last_organize: self.last_organize.as_ref().map(|r| project::OrganizeStamp {
+                fingerprint: r.fingerprint.clone(),
+                at: r.at,
+                detail: r.detail.clone(),
+            }),
         };
-        p.extras.font_path = self.export.font_path.clone();
-        p.extras.resource_base = self
-            .export
-            .resource_base
-            .as_ref()
-            .map(|p| p.display().to_string());
-        p.extras.audit_whitelist = self.audit.whitelist.clone();
-        p.extras.theme = Some(project::theme_label(self.export.theme).to_owned());
-        p.extras.epub_version = Some(match self.export.epub_version {
-            EpubVersion::V3 => 3,
-            _ => 2,
-        });
-        p.extras.custom_style =
-            (self.export.theme == Theme::Custom).then(|| self.custom_style_from_fields(cx));
-        p.extras.kindle_format =
-            Some(project::kindle_format_label(self.export.format.kinds()).to_owned());
-        p.extras.history = self.project.history.clone();
-        // 审阅词清单、字体内嵌开关与最近整理戳随项目持久化（P1-04 / NG-009）。
-        p.extras.review_terms = self.processing.review_terms.clone();
-        p.extras.embed_font = Some(self.export.embed_font);
-        p.extras.last_organize = self.last_organize.as_ref().map(|r| project::OrganizeStamp {
-            fingerprint: r.fingerprint.clone(),
-            at: r.at,
-            detail: r.detail.clone(),
-        });
-        p.view_state = Some(serde_json::json!({
+        extras
+    }
+    fn view_state(&self) -> serde_json::Value {
+        serde_json::json!({
             "selected": self.selected,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
             "reading_page": self.reading_page,
             "scroll_y": f32::from(self.content_scroll.offset().y),
-        }));
-        Some(p)
+        })
+    }
+    /// 恢复快照输入（报告 §7.4）：非编辑态直接共享 Document 的 Arc 快照，
+    /// 零拷贝；编辑态只克隆一次书稿合并稳定草稿，后台保存不再克隆全书。
+    fn recovery_parts(
+        &self,
+        cx: &App,
+    ) -> Option<(std::sync::Arc<OwnedBook>, project::RecoveryParts)> {
+        let l = self.loaded.as_ref()?;
+        let book = if self.edit_mode {
+            let editor = self.editor.read(cx);
+            let stable = if editor.composing() {
+                &self.draft
+            } else {
+                editor.value()
+            };
+            let mut draft = Document::new(l.doc.book().clone());
+            draft
+                .replace_body(self.selected, &text::normalize_to_lf(stable))
+                .ok()?;
+            std::sync::Arc::new(draft.into_book())
+        } else {
+            l.doc.snapshot()
+        };
+        let parts = project::RecoveryParts {
+            source_path: l.source.as_ref().map(|p| p.display().to_string()),
+            encoding: project::encoding_label(l.meta).to_owned(),
+            newline: project::newline_label(l.newline).to_owned(),
+            rules: self.rules.clone(),
+            plan: self.plan.clone(),
+            view_state: Some(self.view_state()),
+            extras: self.build_extras(cx),
+        };
+        Some((book, parts))
     }
     /// 关闭/换书不能依赖下一帧或异步回调。用同一会话的更高序号同步提交，
     /// 即使先前的后台任务迟到，也不能把最终快照覆盖回去。
@@ -512,10 +556,11 @@ impl AppView {
         self.project.edit_timer = None;
         self.project.recovery_pending = true;
         self.project.save_sequence += 1;
-        let snapshot = self
-            .snapshot(cx)
+        let (book, parts) = self
+            .recovery_parts(cx)
             .ok_or_else(|| core::Error::Book("无法创建恢复快照".into()))?;
-        l.recovery.save(self.project.save_sequence, &snapshot)?;
+        l.recovery
+            .save_parts(self.project.save_sequence, &book, &parts)?;
         self.project.recovery_pending = false;
         Ok(())
     }
@@ -555,14 +600,14 @@ impl AppView {
         let session = l.recovery.clone();
         self.project.recovery_pending = true;
         self.project.save_sequence += 1;
-        let Some(p) = self.snapshot(cx) else {
+        let Some((book, parts)) = self.recovery_parts(cx) else {
             self.report("自动保存失败：无法创建恢复快照", cx);
             return;
         };
         let seq = self.project.save_sequence;
         let job = cx
             .background_executor()
-            .spawn(async move { session.save(seq, &p) });
+            .spawn(async move { session.save_parts(seq, &book, &parts) });
         cx.spawn(async move |this, cx| {
             let saved = job.await;
             let _ = this.update(cx, |v, cx| {

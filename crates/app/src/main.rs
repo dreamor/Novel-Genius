@@ -795,7 +795,7 @@ impl AppView {
         // 先取共享快照（已确认书稿为 O(1) Arc；预览书稿才克隆），
         // 结束对 self 的借用，再重置计数并后台计算。
         let snapshot: std::sync::Arc<OwnedBook> = match &self.preview {
-            Some(p) if !self.show_original => std::sync::Arc::new(p.next.clone()),
+            Some(p) if !self.show_original => p.next.clone(),
             _ => match &self.loaded {
                 Some(l) => l.doc.snapshot(),
                 None => return,
@@ -1546,7 +1546,7 @@ impl Render for DragGhost {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 排空平台「打开方式」投递的文件（Finder Open With），延迟到下一 tick 打开，
+        // 排空平台「打开方���」投递的文件（Finder Open With），延迟到下一 tick 打开，
         // 避免在渲染期间改动文档状态。
         let pending: Vec<String> = self.pending_open.lock().unwrap().drain(..).collect();
         if let Some(path) = pending.first().and_then(|u| url_to_path(u)) {

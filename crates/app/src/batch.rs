@@ -53,27 +53,9 @@ impl AppView {
         let Some(out_dir) = self.batch.out.clone() else {
             return;
         };
-        // 排除本次输出目录及其子目录，防止递归扫描把上一轮产物当作新输入。
-        let inputs = match core::batch::collect_inputs_with_output(
-            &self.batch.inputs,
-            self.batch.recursive,
-            &out_dir,
-        ) {
-            Ok(v) if !v.is_empty() => v,
-            Ok(_) => {
-                self.report("批处理未找到任何 TXT 输入", cx);
-                return;
-            }
-            Err(e) => {
-                self.report(e.to_string(), cx);
-                return;
-            }
-        };
-        let total = inputs.len();
-        // 会话持久化所需（报告 §10）：展开后的输入/输出/递归。
-        let session_inputs = inputs.clone();
-        let session_out = out_dir.clone();
-        let session_recursive = self.batch.recursive;
+        // 目录展开移入后台任务（报告 §7.4）：UI 线程不再同步扫描文件系统。
+        let raw_inputs = self.batch.inputs.clone();
+        let recursive = self.batch.recursive;
         // 续跑优先用会话保存的执行配置；新跑则快照当前界面配置（P1-05）。
         let resume_books = std::mem::take(&mut self.batch.resume_books);
         let config = match self.batch.resume_config.take() {
@@ -119,71 +101,22 @@ impl AppView {
         }
         // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
         let converter = config.converter.clone().or_else(|| self.converter_path(cx));
-        let job = core::batch::BatchJob {
-            inputs,
-            rules: config.rules.clone(),
-            out_dir,
-            formats: config.formats.clone(),
-            export_epub: true,
-        };
-        // 启动即落盘一次会话：中途被杀进程也能按配置与进度续跑。
-        let _ = core::batch::save_session(&core::batch::BatchSession {
-            inputs: session_inputs.clone(),
-            out_dir: session_out.clone(),
-            recursive: session_recursive,
-            reports: Vec::new(),
-            config: Some(config.clone()),
-            books: resume_books.clone(),
-            finished: false,
-        });
-        // 逐书持久化钩子：每本书状态变化即把进度写盘，而不是整批结束才写。
-        let books_slot = self.batch.books_slot.clone();
-        let persist = {
-            let inputs = session_inputs.clone();
-            let out = session_out.clone();
-            let config = config.clone();
-            std::sync::Arc::new(move |books: &[core::batch::BookProgress]| {
-                *books_slot.lock().unwrap() = books.to_vec();
-                let reports = books
-                    .iter()
-                    .filter_map(|b| {
-                        let ok = match b.stage {
-                            core::batch::BookStage::Done => true,
-                            core::batch::BookStage::Failed | core::batch::BookStage::Cancelled => {
-                                false
-                            }
-                            _ => return None,
-                        };
-                        Some(core::batch::BatchReport {
-                            file: b.file.clone(),
-                            ok,
-                            message: b.message.clone(),
-                            chapters: b.chapters,
-                        })
-                    })
-                    .collect();
-                let _ = core::batch::save_session(&core::batch::BatchSession {
-                    inputs: inputs.clone(),
-                    out_dir: out.clone(),
-                    recursive: session_recursive,
-                    reports,
-                    config: Some(config.clone()),
-                    books: books.to_vec(),
-                    finished: false,
-                });
-            })
-        };
-        let hooks = core::batch::BatchHooks {
-            resume: resume_books,
-            persist: Some(persist),
-        };
+        // 会话持久化所需（报告 §10）：展开后的输入在后台得到，输出/递归先快照。
+        let session_out = out_dir.clone();
+        let job_out = session_out.clone();
+        let session_recursive = recursive;
+        let hook_config = config.clone();
+        let rules = config.rules.clone();
+        let formats = config.formats.clone();
         // 每次启动重置取消标志，供「取消批处理」按钮置位。
         self.batch.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = self.batch.cancel.clone();
         let cancel_flag = cancel.clone();
         // 进度共享给后台回调；UI 定时刷新，运行中始终可见进度与取消入口。
+        // 总数在后台展开输入后填充；此前显示「正在准备…」。
         let progress_state = self.batch.progress.clone();
-        *progress_state.lock().unwrap() = (0, total, String::new());
+        *progress_state.lock().unwrap() = (0, 0, String::new());
+        let books_slot = self.batch.books_slot.clone();
         let control = core::batch::BatchControl {
             pinyin,
             cancel,
@@ -228,7 +161,72 @@ impl AppView {
             "正在批量处理…",
             cx,
             move || {
-                Ok(core::batch::run_controlled_with_hooks(
+                // 排除本次输出目录及其子目录，防止递归扫描把上一轮产物当作新输入。
+                let inputs =
+                    core::batch::collect_inputs_with_output(&raw_inputs, recursive, &out_dir)?;
+                if inputs.is_empty() {
+                    return Err(core::Error::Book("批处理未找到任何 TXT 输入".into()));
+                }
+                let total = inputs.len();
+                *progress_state.lock().unwrap() = (0, total, String::new());
+                let session_inputs = inputs.clone();
+                // 启动即落盘一次会话：中途被杀进程也能按配置与进度续跑。
+                let _ = core::batch::save_session(&core::batch::BatchSession {
+                    inputs: session_inputs.clone(),
+                    out_dir: job_out.clone(),
+                    recursive: session_recursive,
+                    reports: Vec::new(),
+                    config: Some(hook_config.clone()),
+                    books: resume_books.clone(),
+                    finished: false,
+                });
+                // 逐书持久化钩子：每本书状态变化即把进度写盘，而不是整批结束才写。
+                let persist = {
+                    let inputs = session_inputs.clone();
+                    let out = job_out.clone();
+                    let config = hook_config.clone();
+                    std::sync::Arc::new(move |books: &[core::batch::BookProgress]| {
+                        *books_slot.lock().unwrap() = books.to_vec();
+                        let reports = books
+                            .iter()
+                            .filter_map(|b| {
+                                let ok = match b.stage {
+                                    core::batch::BookStage::Done => true,
+                                    core::batch::BookStage::Failed
+                                    | core::batch::BookStage::Cancelled => false,
+                                    _ => return None,
+                                };
+                                Some(core::batch::BatchReport {
+                                    file: b.file.clone(),
+                                    ok,
+                                    message: b.message.clone(),
+                                    chapters: b.chapters,
+                                })
+                            })
+                            .collect();
+                        let _ = core::batch::save_session(&core::batch::BatchSession {
+                            inputs: inputs.clone(),
+                            out_dir: out.clone(),
+                            recursive: session_recursive,
+                            reports,
+                            config: Some(config.clone()),
+                            books: books.to_vec(),
+                            finished: false,
+                        });
+                    })
+                };
+                let hooks = core::batch::BatchHooks {
+                    resume: resume_books,
+                    persist: Some(persist),
+                };
+                let job = core::batch::BatchJob {
+                    inputs,
+                    rules,
+                    out_dir,
+                    formats,
+                    export_epub: true,
+                };
+                let reports = core::batch::run_controlled_with_hooks(
                     &job,
                     converter.as_deref(),
                     &plan,
@@ -239,9 +237,10 @@ impl AppView {
                     move |i, total, file| {
                         *progress_state.lock().unwrap() = (i, total, file.to_owned());
                     },
-                ))
+                );
+                Ok((reports, session_inputs))
             },
-            move |v, reports, cx| {
+            move |v, (reports, session_inputs), cx| {
                 let n = reports.iter().filter(|r| r.ok).count();
                 let total = reports.len();
                 let cancelled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
@@ -277,7 +276,7 @@ impl AppView {
             },
         );
         // 批处理标记交由统一任务状态派生（报告 §2.6）；定时器随后刷新进度。
-        self.task = TaskState::running("批处理", Some((1, total)), true);
+        self.task = TaskState::running("批处理", None, true);
     }
     /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
     pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {

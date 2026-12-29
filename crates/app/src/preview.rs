@@ -6,7 +6,7 @@ use super::*;
 
 pub(super) struct Preview {
     version: u64,
-    pub next: OwnedBook,
+    pub next: std::sync::Arc<OwnedBook>,
     pub changed: Vec<usize>,
     label: String,
     examples: Vec<String>,
@@ -100,7 +100,7 @@ impl Preview {
                 || current.book().author != next.author,
             structural: structural || old.len() != next.chapters.len(),
             structure_changed: old_ids != new_ids,
-            next,
+            next: std::sync::Arc::new(next),
             changed,
             label,
             examples,
@@ -131,15 +131,19 @@ impl Preview {
             return;
         }
         if let Some(edited) = self.skipped.remove(&i) {
-            self.next.chapters[i] = edited;
+            std::sync::Arc::make_mut(&mut self.next).chapters[i] = edited;
         } else {
-            let edited =
-                std::mem::replace(&mut self.next.chapters[i], doc.book().chapters[i].clone());
+            let edited = std::mem::replace(
+                &mut std::sync::Arc::make_mut(&mut self.next).chapters[i],
+                doc.book().chapters[i].clone(),
+            );
             self.skipped.insert(i, edited);
         }
     }
     fn apply(self, doc: &mut Document) -> core::Result<bool> {
-        doc.commit(self.version, self.next)
+        // 预览书稿为共享 Arc：无其他持有者时零拷贝提交，否则才复制。
+        let next = std::sync::Arc::try_unwrap(self.next).unwrap_or_else(|arc| (*arc).clone());
+        doc.commit(self.version, next)
     }
     /// 懒计算第 i 章的行级差异段（仅非结构预览）。
     fn ensure_diff(&mut self, i: usize, doc: &Document) {
@@ -181,7 +185,7 @@ impl Preview {
                 }
             }
         }
-        if let Some(c) = self.next.chapters.get_mut(i) {
+        if let Some(c) = std::sync::Arc::make_mut(&mut self.next).chapters.get_mut(i) {
             c.body = body;
         }
     }
@@ -600,7 +604,7 @@ mod tests {
         next.chapters.swap(0, 1);
         let mut p = Preview::new(&doc, next.clone(), String::new(), vec![], true, 0);
         p.toggle_skip(0, &doc);
-        assert_eq!(p.next, next);
+        assert_eq!(*p.next, next);
         assert!(p.skipped.is_empty());
     }
 
@@ -624,7 +628,7 @@ mod tests {
         assert_eq!(p.next_change(0), Some(1));
         assert_eq!(p.next.chapters[1].body, "次\n");
         p.toggle_skip(1, &doc);
-        let shown = p.next.clone();
+        let shown = (*p.next).clone();
         assert!(p.apply(&mut doc).unwrap());
         assert_eq!(doc.book(), &shown);
         assert_eq!(doc.book().chapters[1].body, "乙\n");
