@@ -1,7 +1,7 @@
 //! 用户导入的规则和字面清单先审阅再启用。文件模式与执行权限互相独立。
 use crate::{
     legacy_import,
-    preset::builtin_presets,
+    preset::all_presets,
     rules::{Dialect, LiteralRemover, Mode, Pipeline, Rule},
     Error, Result,
 };
@@ -73,8 +73,8 @@ impl RuleEntry {
 
 impl RuleLibrary {
     pub fn with_builtin() -> Self {
-        let rules = builtin_presets()
-            .iter()
+        let rules = all_presets()
+            .into_iter()
             .filter(|p| !p.is_template())
             .map(|p| RuleEntry::from(p.to_rule()))
             .collect();
@@ -208,6 +208,7 @@ pub fn delete_rule_profile(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::preset::builtin_presets;
     #[test]
     fn profile_name_rejects_empty_and_path_chars() {
         assert!(sanitize_profile_name("我的方案").is_ok());
@@ -241,7 +242,8 @@ mod tests {
     #[test]
     fn builtin_modes_survive_library_conversion() {
         let mut lib = RuleLibrary::with_builtin();
-        assert_eq!(lib.rules.len(), 26);
+        // 帮助文档 26 条固定预设 + 核实补全 18 条固定预设（模板不入默认库）。
+        assert_eq!(lib.rules.len(), 44);
         for (id, expected) in [(29, "甲\n乙\n"), (30, "甲\n\n乙\n")] {
             lib.disable_all();
             let preset = builtin_presets().iter().find(|p| p.id == id).unwrap();

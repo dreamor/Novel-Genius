@@ -1,12 +1,12 @@
 //! CLI 补齐项集成测试：--cover/--style/.ngproj 载入/--save-project/--pinyin/
-//! --easypub-config/--convert-phrases。仅自造文本，不调用 Calibre。
+//! --easypub-config/--easypub-migrate/--convert-phrases。仅自造文本，不调用 Calibre。
 use novel_genius_core::{
     automation::Plan,
     epub::{self, Cover, EpubVersion, ExportOptions},
     epub_style::StyleOptions,
     model::OwnedBook,
-    project::Project,
-    rulelib::RuleLibrary,
+    project::{ProcessingRecord, Project},
+    rulelib::{RuleEntry, RuleLibrary},
     text::{self, EncodingMeta},
 };
 use std::{
@@ -241,6 +241,86 @@ fn easypub_config_report_is_read_only() {
     assert_eq!(fs::read_to_string(&src).unwrap(), text);
 }
 
+/// --easypub-migrate 显式迁移：覆盖映射项并随存档持久化；分章正则不应用。
+#[test]
+fn easypub_migrate_applies_mapped_options_and_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let text = "第1章 甲\n正文甲\n\n正文甲二\n";
+    fs::write(&src, text).unwrap();
+    let cfg = tmp.path().join("config.xml");
+    fs::write(
+        &cfg,
+        "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<EasyPubConfig>
+<MyRegExp><FullReg><data>^正文</data></FullReg></MyRegExp>
+<RecentOptions>
+<removeblankline>1</removeblankline>
+<addspace>1</addspace>
+<addspacecount>2</addspacecount>
+<lineheight>125</lineheight>
+<fontsize>120</fontsize>
+<splitmode>0</splitmode>
+</RecentOptions>
+</EasyPubConfig>",
+    )
+    .unwrap();
+    let dir = tmp.path().join("导出");
+    let proj = tmp.path().join("书.ngproj");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--easypub-migrate"])
+        .arg(&cfg)
+        .arg("--save-project")
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let out = stdout(&result);
+    assert!(out.contains("EasyPub 显式映射"));
+    assert!(out.contains("lineheight → 行高 125%"));
+    assert!(out.contains("未自动应用"));
+    assert!(out.contains("splitmode"));
+    let p = Project::load(&proj).unwrap();
+    assert_eq!(p.plan.indent.as_deref(), Some("　　"));
+    assert_eq!(p.plan.paragraph_blank_lines, Some(0));
+    let style = p.extras.style_options();
+    assert_eq!(style.line_height_percent, 125);
+    assert_eq!(style.font_size_percent, 120);
+    // FullReg「^正文」未被应用：仍按默认标题分章，只有 1 章。
+    assert_eq!(p.book.chapters.len(), 1);
+    assert_eq!(fs::read_to_string(&src).unwrap(), text);
+}
+
+/// --easypub-migrate 与 --easypub-config 互斥；批处理不支持迁移。
+#[test]
+fn easypub_migrate_conflicts_and_batch_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    fs::write(&src, "第1章 甲\n正文\n").unwrap();
+    let cfg = tmp.path().join("config.xml");
+    fs::write(&cfg, "<EasyPubConfig/>").unwrap();
+    let bad = command(&src)
+        .args(["--check-only", "--easypub-config"])
+        .arg(&cfg)
+        .arg("--easypub-migrate")
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let out = tmp.path().join("out");
+    let bad = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .arg("--batch")
+        .arg(&out)
+        .arg(&src)
+        .arg("--easypub-migrate")
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!out.exists());
+}
+
 /// 批处理目录化：目录输入递归收集 + 自然排序 + 拼音词表还原。
 #[test]
 fn batch_directory_recursive_natural_sort_and_pinyin() {
@@ -312,4 +392,124 @@ fn cli_illustration_embeds_relative_image_from_source_dir() {
         chapter.contains(r#"<img src="images/img0.png" alt="插图"/>"#),
         "{chapter}"
     );
+}
+
+/// 构造带规则/方案/导出配置/工作现场的存档，供 NG-008 另存测试复用。
+fn rich_project(src: &Path) -> (OwnedBook, RuleLibrary, Plan) {
+    let text = "第1章 甲\n正文甲\n第2章 乙\n正文乙\n";
+    let book = OwnedBook::from_text(text, "书名", None, None).unwrap();
+    let rules = RuleLibrary {
+        rules: vec![RuleEntry {
+            name: "自定义".into(),
+            pattern: "甲".into(),
+            replacement: Some("乙".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        }],
+        literals: vec!["旧词".into()],
+        literals_enabled: true,
+    };
+    let plan = Plan {
+        indent: Some("　　".into()),
+        ..Default::default()
+    };
+    let mut proj = Project::from_book(
+        book.clone(),
+        rules.clone(),
+        plan.clone(),
+        meta(),
+        text::detect_newline(text),
+        Some(src),
+    );
+    proj.extras.epub_version = Some(3);
+    proj.extras.theme = Some("classic".into());
+    proj.extras.kindle_format = Some("epub".into());
+    proj.extras.review_terms = vec!["禁词".into()];
+    proj.extras.history.push(ProcessingRecord {
+        at: 1,
+        action: "自动整理".into(),
+        detail: "旧记录".into(),
+    });
+    proj.view_state = Some(serde_json::json!({"cursor": 7}));
+    proj.save(src).unwrap();
+    (book, rules, plan)
+}
+
+/// NG-008：--save-project 另存保留原存档规则/方案/工作现场，导出继承存档配置。
+#[test]
+fn save_project_preserves_rules_plan_extras_and_inherits_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let (book, rules, plan) = rich_project(&src);
+
+    let dir = tmp.path().join("导出");
+    let dst = tmp.path().join("另存.ngproj");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--save-project"])
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+
+    let loaded = Project::load(&dst).unwrap();
+    assert_eq!(loaded.rules, rules, "规则库须原样保留");
+    assert_eq!(loaded.plan, plan, "整理方案须原样保留");
+    assert_eq!(loaded.view_state, Some(serde_json::json!({"cursor": 7})));
+    assert_eq!(loaded.extras.review_terms, vec!["禁词".to_string()]);
+    assert_eq!(loaded.extras.epub_version, Some(3));
+    assert_eq!(loaded.extras.theme.as_deref(), Some("classic"));
+    assert_eq!(loaded.extras.kindle_format.as_deref(), Some("epub"));
+    // 处理历史：本次 CLI 成书在首，旧记录保留。
+    assert_eq!(loaded.extras.history.first().unwrap().action, "CLI 成书");
+    assert!(loaded.extras.history.iter().any(|r| r.detail == "旧记录"));
+
+    // 导出继承 EPUB3 + classic 样式：与显式配置逐字节一致。
+    let mut opts = ExportOptions::epub2_default();
+    opts.version = EpubVersion::V3;
+    opts.style = StyleOptions::classic();
+    let mut expected = Vec::new();
+    epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
+    assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
+}
+
+/// NG-008：显式 CLI 开关覆盖对应存档配置，其余部分仍保留。
+#[test]
+fn save_project_explicit_flags_override_inherited_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let (book, rules, plan) = rich_project(&src);
+
+    let dir = tmp.path().join("导出");
+    let dst = tmp.path().join("另存.ngproj");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--style", "webnovel", "--save-project"])
+        .arg(&dst)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+
+    let loaded = Project::load(&dst).unwrap();
+    assert_eq!(
+        loaded.extras.theme.as_deref(),
+        Some("webnovel"),
+        "显式样式覆盖"
+    );
+    assert_eq!(
+        loaded.extras.epub_version,
+        Some(3),
+        "未显式指定的版本仍继承"
+    );
+    assert_eq!(loaded.rules, rules);
+    assert_eq!(loaded.plan, plan);
+
+    // 导出用显式 webnovel 样式 + 继承的 EPUB3。
+    let mut opts = ExportOptions::epub2_default();
+    opts.version = EpubVersion::V3;
+    opts.style = StyleOptions::webnovel();
+    let mut expected = Vec::new();
+    epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
+    assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
 }

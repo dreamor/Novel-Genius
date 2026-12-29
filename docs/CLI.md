@@ -84,7 +84,7 @@ cargo run --locked --release --bin ng-book -- \
   --format epub --plan "方案.json" --recursive --retry 2
 ```
 
-`--plan` 与 `--auto` 互斥。批处理可叠加智能整理、错字词对和拼音词表，但不能使用以下单本专属选项：`--title`、`--author`、`--heading`、`--additional`、`--split-length`、`--encoding`、`--audit`、`--reorder`、`--renumber`、`--reset-volume`、`--delete-duplicates`、`--export-chapter-list`、`--save-project`、`--easypub-config`。
+`--plan` 与 `--auto` 互斥。批处理可叠加智能整理、错字词对和拼音词表，但不能使用以下单本专属选项：`--title`、`--author`、`--heading`、`--additional`、`--split-length`、`--split-mode`、`--encoding`、`--audit`、`--reorder`、`--renumber`、`--reset-volume`、`--delete-duplicates`、`--export-chapter-list`、`--save-project`、`--easypub-config`、`--easypub-migrate`。
 
 ## 选项
 
@@ -99,6 +99,7 @@ cargo run --locked --release --bin ng-book -- \
 | `--heading 正则` | 替代默认分章规则，逐行去首尾空白后从行首匹配 |
 | `--additional 正则` | 附加分章表达式，与主规则取并集 |
 | `--split-length 字数` | 按字数均分章节，单本替代标题分章 |
+| `--split-mode 模式` | 均分边界：`lines`（默认）、`paragraphs`、`sentences`、`strict`；`strict` 为严格字数上限，可能切断句子；须配合 `--split-length` |
 | `--encoding 编码` | `auto`（默认）、`utf8`、`gb18030`、`big5`、`utf16le`、`utf16be`；BIG5 需手工选择 |
 | `--rules JSON文件` | 导入原生规则库 JSON，按文件内启用标记执行 |
 | `--custreg 文件` | 导入并执行 txtFormat 自定义正则合集，显式传入即授权 |
@@ -106,6 +107,7 @@ cargo run --locked --release --bin ng-book -- \
 | `--review 词对文件` | 应用错字到正确字的替换对；支持制表符、等号、空格或两行一组 |
 | `--pinyin 词表文件` | 应用用户确认的拼音到汉字词表，仅整段命中 |
 | `--easypub-config 文件` | 只读解析并报告 EasyPub 配置，不自动套用其中的正则或选项 |
+| `--easypub-migrate 文件` | 显式迁移 EasyPub config.xml：仅覆盖已映射的排版/样式项（缩进、段间空行、行高、字号）并打印映射报告；分章正则不自动应用（.NET 方言须人工确认）；与 `--easypub-config` 互斥，批处理不可用；配合 `--save-project` 时映射样式以 Custom 主题持久化 |
 | `--auto` | 安全排版、规范化与按章号重排；不隐式启用删除或重编号，与 `--plan` 互斥 |
 | `--reorder` | 按章号稳定重排卷内章序 |
 | `--renumber 起始值` | 连续重编号，保留副标题 |

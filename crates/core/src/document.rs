@@ -156,6 +156,11 @@ impl Document {
         self.book.clone()
     }
 
+    /// 取出独占书稿（§7.4）：无其他快照持有者时零拷贝，避免恢复快照二次克隆。
+    pub fn into_book(self) -> OwnedBook {
+        std::sync::Arc::try_unwrap(self.book).unwrap_or_else(|arc| (*arc).clone())
+    }
+
     /// 写时复制的可变访问：有快照存活时此处才复制全书。
     fn book_mut(&mut self) -> &mut OwnedBook {
         std::sync::Arc::make_mut(&mut self.book)
@@ -167,13 +172,19 @@ impl Document {
     }
 
     /// 提交显式结构操作或已映射的全文编辑，不重新推断标题或分章。
-    pub fn commit(&mut self, expected: u64, next: OwnedBook) -> Result<bool> {
+    /// 统一兜底：非末章补齐边界换行（P1-02），重复稳定 ID 拒绝提交（P0-03）。
+    pub fn commit(&mut self, expected: u64, mut next: OwnedBook) -> Result<bool> {
         if expected != self.revision {
             return Err(Error::Edit("文档已变化，请重新预览".into()));
         }
         if next.chapters.is_empty() {
             return Err(Error::Book("至少保留一个章节".into()));
         }
+        let mut ids = std::collections::HashSet::new();
+        if next.chapters.iter().any(|c| c.id != 0 && !ids.insert(c.id)) {
+            return Err(Error::Book("章节稳定 ID 重复，请重新加载项目修复".into()));
+        }
+        next.protect_boundaries();
         let mut patches = Vec::new();
         if self.book.title != next.title || self.book.author != next.author {
             patches.push(Patch::BookInfo(next.title, next.author));

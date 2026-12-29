@@ -5,7 +5,7 @@ pub mod calibre;
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum KindleFormat {
     /// 旧版 MOBI 家族（首头版本 1–7，不一定是 7）。
     Mobi7,

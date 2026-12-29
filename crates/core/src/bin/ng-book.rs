@@ -11,7 +11,7 @@ use novel_genius_core::{
     kindle::{self, KindleFormat},
     legacy_import,
     model::{LengthSplitMode, OwnedBook},
-    project::Project,
+    project::{kindle_format_label, Project},
     publication, review,
     rulelib::RuleLibrary,
     service,
@@ -56,6 +56,8 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --review 词对文件        错→正 替换对（制表符/等号/空格/两行一组），授权应用到正文
   --pinyin 词表文件        用户确认的 拼音→汉字 词表，仅整段命中还原正文（显式传入即授权）
   --easypub-config 文件    只读解析 EasyPub config.xml 并报告（不应用任何正则/选项）
+  --easypub-migrate 文件   显式迁移 EasyPub config.xml：覆盖已映射的排版/样式项并打印警告；
+                           分章正则不自动应用（.NET 方言，须预览确认）；与 --easypub-config 互斥
   --save-project 文件      成书后另存项目存档 .ngproj（不覆盖已存在文件；--check-only 下不可用）
   --custreg 文件           导入 txtFormat 自定义正则合集并执行（显式传入即授权）
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
@@ -98,6 +100,7 @@ struct Options {
     review: Option<PathBuf>,
     pinyin: Option<PathBuf>,
     easypub_config: Option<PathBuf>,
+    easypub_migrate: Option<PathBuf>,
     save_project: Option<PathBuf>,
     custreg: Option<PathBuf>,
     remove: Option<PathBuf>,
@@ -112,6 +115,8 @@ struct Options {
     auto: bool,
     recursive: bool,
     retry: usize,
+    /// 显式传入的开关名（NG-008）：项目输入时，未显式指定的导出配置继承存档。
+    explicit: std::collections::BTreeSet<String>,
 }
 
 fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
@@ -140,6 +145,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         review: None,
         pinyin: None,
         easypub_config: None,
+        easypub_migrate: None,
         save_project: None,
         custreg: None,
         remove: None,
@@ -154,6 +160,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         auto: false,
         recursive: false,
         retry: 0,
+        explicit: std::collections::BTreeSet::new(),
     };
     let mut check_only = false;
     let mut positional: Vec<PathBuf> = Vec::new();
@@ -163,6 +170,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             positional.push(PathBuf::from(key));
             continue;
         }
+        options.explicit.insert(key.to_string_lossy().into_owned());
         if key == "--check-only" {
             check_only = true;
             continue;
@@ -232,6 +240,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
         if key == "--easypub-config" {
             options.easypub_config = Some(value.into());
+            continue;
+        }
+        if key == "--easypub-migrate" {
+            options.easypub_migrate = Some(value.into());
             continue;
         }
         if key == "--save-project" {
@@ -361,6 +373,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--reset-volume", options.reset_volume),
             ("--save-project", options.save_project.is_some()),
             ("--easypub-config", options.easypub_config.is_some()),
+            ("--easypub-migrate", options.easypub_migrate.is_some()),
         ] {
             if set {
                 return Err(Error::Book(format!("{flag} 仅单本可用，批处理请去掉")));
@@ -392,6 +405,11 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
     }
     if options.split_mode.is_some() && options.split_length.is_none() {
         return Err(Error::Book("--split-mode 须配合 --split-length".into()));
+    }
+    if options.easypub_config.is_some() && options.easypub_migrate.is_some() {
+        return Err(Error::Book(
+            "--easypub-config（只读报告）与 --easypub-migrate（显式迁移）互斥".into(),
+        ));
     }
     // .ngproj 已是确认边界，重分章/改编码会破坏手工切点，明确拒绝。
     let is_project = options
@@ -457,6 +475,17 @@ fn load_pairs(opts: &Options) -> Result<Vec<(String, String)>> {
     Ok(review::parse_pairs(&decode_strict(&raw)?.0))
 }
 
+/// 读取并显式映射 EasyPub 配置（--easypub-migrate）；未指定时 None。
+fn easypub_migration(opts: &Options) -> Result<Option<legacy_import::easypub_map::EasyPubMapping>> {
+    let Some(path) = &opts.easypub_migrate else {
+        return Ok(None);
+    };
+    let raw =
+        fs::read(path).map_err(|e| Error::Book(format!("读取 --easypub-migrate 失败：{e}")))?;
+    let cfg = legacy_import::easypub::parse_config(&decode_strict(&raw)?.0)?;
+    Ok(Some(legacy_import::easypub_map::map_config(&cfg)))
+}
+
 fn load_plan(opts: &Options) -> Result<Plan> {
     if opts.auto && opts.plan.is_some() {
         return Err(Error::Book(
@@ -483,6 +512,10 @@ fn load_plan(opts: &Options) -> Result<Plan> {
     if opts.convert_phrases {
         plan.convert_phrases = true;
     }
+    // 显式迁移：只覆盖映射到的排版项（--plan/--auto 的其余项保留）。
+    if let Some(m) = easypub_migration(opts)? {
+        m.apply_to_plan(&mut plan);
+    }
     Ok(plan)
 }
 
@@ -494,9 +527,20 @@ fn load_pinyin(opts: &Options) -> Result<Vec<(String, String)>> {
     Ok(review::parse_pairs(&decode_strict(&raw)?.0))
 }
 
-fn export_options(opts: &Options) -> Result<ExportOptions> {
+/// 导出配置（NG-008）：显式开关优先；项目输入且未显式指定时继承存档 extras，
+/// 与桌面「制作电子书」使用同一份工作现场配置。
+fn export_options(
+    opts: &Options,
+    extras: Option<&novel_genius_core::project::ProjectExtras>,
+) -> Result<ExportOptions> {
+    let has = |flag: &str| opts.explicit.contains(flag);
     let embed_font = if let Some(path) = opts.embed_font.as_ref() {
         Some(fs::read(path).map_err(|e| Error::Book(format!("读取字体失败：{e}")))?)
+    } else if !has("--embed-font") && extras.and_then(|e| e.embed_font) == Some(true) {
+        // 继承存档内嵌开关：按记录路径重载字体；缺失则不嵌入（明确提示由桌面负责）。
+        extras
+            .and_then(|e| e.font_path.as_ref())
+            .and_then(|p| fs::read(p).ok())
     } else {
         None
     };
@@ -518,21 +562,48 @@ fn export_options(opts: &Options) -> Result<ExportOptions> {
             bytes,
             mime: mime.into(),
         }
+    } else if !has("--cover") {
+        // 存档封面统一走核心解析（GUI/CLI 同一语义）。
+        extras.map(|e| e.cover()).unwrap_or_default()
     } else {
         Cover::Text
     };
-    let style = match opts.style.as_deref() {
-        Some("webnovel") => StyleOptions::webnovel(),
-        Some("classic") => StyleOptions::classic(),
-        Some("simple") => StyleOptions::simple(),
-        _ => StyleOptions::default(),
+    let mut style = if let Some(name) = opts.style.as_deref() {
+        match name {
+            "webnovel" => StyleOptions::webnovel(),
+            "classic" => StyleOptions::classic(),
+            _ => StyleOptions::simple(),
+        }
+    } else if let Some(e) = extras {
+        e.style_options()
+    } else {
+        StyleOptions::default()
     };
-    Ok(ExportOptions {
-        version: if opts.epub3 {
+    // 显式迁移的行高/字号覆盖样式预设/存档值（其余样式项保留）；
+    // 切到 Custom 使数值随 --save-project 写入 extras.custom_style（NG-008 一致性）。
+    if let Some(m) = easypub_migration(opts)? {
+        let (lh, fs) = m.style_overrides();
+        if let Some(v) = lh {
+            style.line_height_percent = v;
+        }
+        if let Some(v) = fs {
+            style.font_size_percent = v;
+        }
+        if lh.is_some() || fs.is_some() {
+            style.theme = novel_genius_core::epub_style::Theme::Custom;
+        }
+    }
+    let version = if has("--epub3") {
+        if opts.epub3 {
             EpubVersion::V3
         } else {
             EpubVersion::V2
-        },
+        }
+    } else {
+        extras.map(|e| e.version()).unwrap_or_default()
+    };
+    Ok(ExportOptions {
+        version,
         cover,
         style,
         embed_font,
@@ -583,7 +654,10 @@ fn run_batch(opts: Options) -> Result<()> {
     let out_dir = opts.batch_out.clone().unwrap();
     let library = build_library(&opts)?;
     let plan = load_plan(&opts)?;
-    let options = export_options(&opts)?;
+    if let Some(m) = easypub_migration(&opts)? {
+        print!("{}", legacy_import::easypub_map::mapping_report(&m));
+    }
+    let options = export_options(&opts, None)?;
     // 目录输入展开为 TXT 列表（--recursive 递归子目录），按文件名自然排序、去重；
     // 排除本次输出目录及其子目录，避免把上一轮生成的 book.txt 当作新输入。
     let inputs = batch::collect_inputs_with_output(&opts.batch_inputs, opts.recursive, &out_dir)?;
@@ -635,7 +709,7 @@ fn run_batch(opts: Options) -> Result<()> {
     Ok(())
 }
 
-fn run(opts: Options) -> Result<()> {
+fn run(mut opts: Options) -> Result<()> {
     if opts.batch_out.is_some() {
         return run_batch(opts);
     }
@@ -652,7 +726,7 @@ fn run(opts: Options) -> Result<()> {
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"));
-    let (book, meta, newline, resource_base, original_source) = if is_project {
+    let (book, meta, newline, resource_base, original_source, saved_project) = if is_project {
         // .ngproj：导出已确认的书。默认不重新分章、不执行存档内规则/方案，
         // 与桌面一致——显式 --plan/--auto/--rules/--custreg/--remove/--review/
         // --convert/--reorder/--renumber/--delete-duplicates 才授权再处理。
@@ -664,6 +738,15 @@ fn run(opts: Options) -> Result<()> {
         // 另存项目时继续保留原始源路径，资源解析不随存档位置漂移。
         let base = opened.resource_base;
         let original = project.source_path.clone().map(PathBuf::from);
+        // NG-008：另存项目保留原存档的规则/方案/工作现场；导出配置未显式指定时继承。
+        let saved = project.clone();
+        if !opts.explicit.contains("--format") {
+            // 存档格式标签统一走核心解析；未记录时 CLI 默认 MOBI 双格式。
+            opts.formats = project
+                .extras
+                .kindle_formats()
+                .unwrap_or(&[KindleFormat::Dual]);
+        }
         let mut book = project.book;
         if let Some(t) = &opts.title {
             book.title = t.clone();
@@ -671,7 +754,7 @@ fn run(opts: Options) -> Result<()> {
         if let Some(a) = &opts.author {
             book.author = Some(a.clone());
         }
-        (book, meta, newline, base, original)
+        (book, meta, newline, base, original, Some(saved))
     } else {
         let raw = fs::read(&source)?;
         let (decoded, meta) = match opts.encoding {
@@ -717,7 +800,7 @@ fn run(opts: Options) -> Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        (book, meta, newline, base, Some(source.clone()))
+        (book, meta, newline, base, Some(source.clone()), None)
     };
     let before = summary(&workflow::Analysis::new(&book));
     println!(
@@ -730,6 +813,9 @@ fn run(opts: Options) -> Result<()> {
 
     let mut plan = load_plan(&opts)?;
     plan.reorder |= opts.reorder;
+    if let Some(m) = easypub_migration(&opts)? {
+        print!("{}", legacy_import::easypub_map::mapping_report(&m));
+    }
     let library = build_library(&opts)?;
     // 统一服务层装配（报告 §2.3）：与桌面共用同一处理入口。
     let mut req = service::ProcessingRequest::new(
@@ -785,7 +871,7 @@ fn run(opts: Options) -> Result<()> {
         return Ok(());
     };
 
-    let mut options = export_options(&opts)?;
+    let mut options = export_options(&opts, saved_project.as_ref().map(|p| &p.extras))?;
     // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
     options.image_base = Some(resource_base);
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
@@ -824,7 +910,7 @@ fn run(opts: Options) -> Result<()> {
                 path.display()
             )));
         }
-        let project = Project::from_book(
+        let mut project = Project::from_book(
             outcome.book.clone(),
             library,
             plan,
@@ -832,6 +918,84 @@ fn run(opts: Options) -> Result<()> {
             newline,
             original_source.as_deref(),
         );
+        let has = |flag: &str| opts.explicit.contains(flag);
+        if let Some(saved) = &saved_project {
+            // NG-008：另存保留原存档的规则/方案/工作现场（extras/视图状态/历史），
+            // 只有显式 CLI 开关才覆盖对应部分。
+            if !has("--rules") && !has("--custreg") && !has("--remove") {
+                project.rules = saved.rules.clone();
+            }
+            if !has("--plan")
+                && !has("--auto")
+                && !has("--convert")
+                && !has("--convert-phrases")
+                && !has("--easypub-migrate")
+            {
+                project.plan = saved.plan.clone();
+            }
+            project.extras = saved.extras.clone();
+            project.view_state = saved.view_state.clone();
+        }
+        // 显式导出配置写回 extras，保证另存项目与本次成书配置一致。
+        if has("--epub3") || saved_project.is_none() {
+            project.extras.epub_version = Some(match options.version {
+                EpubVersion::V3 => 3,
+                _ => 2,
+            });
+        }
+        // Custom 主题仅可能来自 --easypub-migrate 的行高/字号映射（--style 无 custom 预设）。
+        if has("--style")
+            || saved_project.is_none()
+            || options.style.theme == novel_genius_core::epub_style::Theme::Custom
+        {
+            project.extras.theme = Some(
+                match options.style.theme {
+                    novel_genius_core::epub_style::Theme::Webnovel => "webnovel",
+                    novel_genius_core::epub_style::Theme::Classic => "classic",
+                    novel_genius_core::epub_style::Theme::Custom => "custom",
+                    _ => "simple",
+                }
+                .to_owned(),
+            );
+            if options.style.theme == novel_genius_core::epub_style::Theme::Custom {
+                project.extras.custom_style = Some(options.style.clone());
+            }
+        }
+        if has("--cover") || saved_project.is_none() {
+            project.extras.cover = match &options.cover {
+                Cover::Image { bytes, mime } => Some(novel_genius_core::project::ProjectCover {
+                    mime: mime.clone(),
+                    bytes: bytes.clone(),
+                }),
+                Cover::Text => None,
+            };
+        }
+        if has("--embed-font") || saved_project.is_none() {
+            project.extras.font_path = opts.embed_font.as_ref().map(|p| p.display().to_string());
+            project.extras.embed_font = Some(options.embed_font.is_some());
+        }
+        if has("--format") || saved_project.is_none() {
+            project.extras.kindle_format = Some(kindle_format_label(opts.formats).to_owned());
+        }
+        // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        project.extras.history.insert(
+            0,
+            novel_genius_core::project::ProcessingRecord {
+                at,
+                action: "CLI 成书".into(),
+                detail: format!(
+                    "{} · {} 章 · 输出 {}",
+                    if opts.epub3 { "EPUB3" } else { "EPUB2" },
+                    outcome.book.chapters.len(),
+                    dir.display()
+                ),
+            },
+        );
+        project.extras.history.truncate(50);
         project
             .save(path)
             .map_err(|e| Error::Book(format!("保存项目失败：{e}")))?;

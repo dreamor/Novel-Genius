@@ -64,12 +64,14 @@ pub fn push_history(history: &mut Vec<ProcessingRecord>, action: &str, detail: &
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectExtras {
-    /// 审阅词典（用户词表，仅提示不改正文）。
+    /// 审阅词典（用户词表，仅提示不改正文；P1-04：保存/恢复不丢失）。
     pub review_terms: Vec<String>,
     /// 错字/敏感词替换对定义（恢复后默认停用）。
     pub review_pairs: Vec<(String, String)>,
     /// 拼音→汉字确认词表定义（恢复后默认停用）。
     pub pinyin_pairs: Vec<(String, String)>,
+    /// 嵌入字体开关（P1-04：None=旧存档，按是否已选字体推断）。
+    pub embed_font: Option<bool>,
     /// 图片封面（打包进存档，跨目录不丢失）。
     pub cover: Option<ProjectCover>,
     /// 字体文件路径（轻量引用：打开时存在才加载，缺失明确提示）。
@@ -86,11 +88,109 @@ pub struct ProjectExtras {
     pub custom_style: Option<crate::epub_style::StyleOptions>,
     /// 处理记录（报告 §2.5 ProcessingHistory），新→旧。
     pub history: Vec<ProcessingRecord>,
+    /// 最近一次成功整理的有效配置指纹（P1-08：跨重启的重复执行防护）。
+    pub last_organize: Option<OrganizeStamp>,
+    /// 用户手动重新定位的资源基准目录（报告 Phase 2：项目迁移后插图仍可解析）。
+    /// 存在且为目录时优先于源 TXT 目录/项目目录；None=自动定位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_base: Option<String>,
+}
+
+/// 一次成功整理的配置指纹与时间。指纹只覆盖**实际执行**的配置
+/// （已启用规则/已授权词对），改动未启用规则不会使防护失效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrganizeStamp {
+    pub fingerprint: String,
+    /// Unix epoch 秒。
+    pub at: u64,
+    /// 结果摘要（供界面展示）。
+    pub detail: String,
 }
 
 impl ProjectExtras {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// 主题标签 → 枚举（缺失/未知回退 Simple）。GUI 与 CLI 共用，避免各自解析。
+    pub fn theme(&self) -> crate::epub_style::Theme {
+        match self.theme.as_deref() {
+            Some("webnovel") => crate::epub_style::Theme::Webnovel,
+            Some("classic") => crate::epub_style::Theme::Classic,
+            Some("custom") => crate::epub_style::Theme::Custom,
+            _ => crate::epub_style::Theme::Simple,
+        }
+    }
+
+    /// 电子书样式：预设主题用预设；custom 用 custom_style（缺失回退默认参数）。
+    pub fn style_options(&self) -> crate::epub_style::StyleOptions {
+        use crate::epub_style::{StyleOptions, Theme};
+        let mut style = match self.theme() {
+            Theme::Webnovel => StyleOptions::webnovel(),
+            Theme::Classic => StyleOptions::classic(),
+            Theme::Custom => self.custom_style.clone().unwrap_or_default(),
+            Theme::Simple => StyleOptions::simple(),
+        };
+        style.theme = self.theme();
+        style
+    }
+
+    /// EPUB 版本（缺失/非 3 一律 V2）。
+    pub fn version(&self) -> crate::epub::EpubVersion {
+        if self.epub_version == Some(3) {
+            crate::epub::EpubVersion::V3
+        } else {
+            crate::epub::EpubVersion::V2
+        }
+    }
+
+    /// 封面（缺失回退文字封面）。
+    pub fn cover(&self) -> crate::epub::Cover {
+        match &self.cover {
+            Some(c) => crate::epub::Cover::Image {
+                bytes: c.bytes.clone(),
+                mime: c.mime.clone(),
+            },
+            None => crate::epub::Cover::Text,
+        }
+    }
+
+    /// 输出格式列表。None=存档未记录（或标签未知），由入口自选默认
+    /// （桌面默认仅 EPUB，CLI 默认 MOBI 双格式）；其余按标签精确解析。
+    pub fn kindle_formats(&self) -> Option<&'static [crate::kindle::KindleFormat]> {
+        use crate::kindle::KindleFormat;
+        match self.kindle_format.as_deref() {
+            Some("epub") => Some(&[]),
+            Some("mobi") => Some(&[KindleFormat::Dual]),
+            Some("mobi7") => Some(&[KindleFormat::Mobi7]),
+            Some("azw3") => Some(&[KindleFormat::Kf8]),
+            Some("all") => Some(&[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8]),
+            _ => None,
+        }
+    }
+}
+
+/// 主题 → 存档标签（写入侧统一入口）。
+pub fn theme_label(theme: crate::epub_style::Theme) -> &'static str {
+    use crate::epub_style::Theme;
+    match theme {
+        Theme::Webnovel => "webnovel",
+        Theme::Classic => "classic",
+        Theme::Custom => "custom",
+        Theme::Simple => "simple",
+    }
+}
+
+/// 格式列表 → 存档标签（写入侧统一入口）。与 [`ProjectExtras::kindle_formats`]
+/// 互为往返：`mobi7` 单独成标签，不再被误存为 `all`。
+pub fn kindle_format_label(formats: &[crate::kindle::KindleFormat]) -> &'static str {
+    use crate::kindle::KindleFormat;
+    match formats {
+        [] => "epub",
+        [KindleFormat::Dual] => "mobi",
+        [KindleFormat::Mobi7] => "mobi7",
+        [KindleFormat::Kf8] => "azw3",
+        _ => "all",
     }
 }
 
@@ -125,6 +225,27 @@ pub struct Project {
     /// 附加工作现场（词对/拼音定义、封面、字体引用、导出配置）。
     #[serde(default, skip_serializing_if = "ProjectExtras::is_empty")]
     pub extras: ProjectExtras,
+}
+
+/// 词法规范化路径：去掉 `.`、就地消解 `..`（不触碰文件系统、不解符号链接），
+/// 使相对资源基准与项目目录拼接后得到稳定可比较的路径。
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// 编码 + BOM 状态对应的存档标签。
@@ -174,7 +295,7 @@ pub fn parse_encoding_label(label: &str) -> Result<EncodingMeta> {
     Ok(EncodingMeta { encoding, has_bom })
 }
 
-fn newline_label(nl: Newline) -> &'static str {
+pub fn newline_label(nl: Newline) -> &'static str {
     match nl {
         Newline::Lf => "lf",
         Newline::CrLf => "crlf",
@@ -229,40 +350,38 @@ impl Project {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.version > PROJECT_VERSION {
-            return Err(Error::Book(format!(
-                "项目版本 {} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius",
-                self.version
-            )));
-        }
-        if self.book.chapters.is_empty() {
-            return Err(Error::Book("项目至少须有一个章节".into()));
-        }
-        self.encoding_meta()?;
-        self.newline_kind()?;
         // 方案是可编辑的草稿；保存或恢复正文不执行它。步骤冲突由 Plan::apply
         // 的前置校验拒绝，保留原值才能让用户在恢复后继续调整。
-        Ok(())
+        validate_fields(
+            self.version,
+            self.book.chapters.len(),
+            &self.encoding,
+            &self.newline,
+        )
     }
 
     fn write_temp(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
-        let json = self.to_json()?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(json.as_bytes())?;
-        temp.flush()?;
-        temp.as_file().sync_all()?;
-        Ok(temp)
+        write_json_temp(&self.to_json()?, path)
+    }
+
+    /// 落盘前归一相对源路径（P0-05）；绝对路径不克隆。
+    fn write_temp_normalized(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        if let Some(n) = normalize_source_path(self.source_path.as_deref(), path) {
+            let mut p = self.clone();
+            p.source_path = Some(n);
+            return p.write_temp(path);
+        }
+        self.write_temp(path)
     }
 
     /// 原子保存：父目录自动创建；先写同目录临时文件再改名覆盖目标，
     /// 中途失败不损坏已有存档。允许覆盖项目文件本身。
+    /// 相对源路径在落盘前归一为基于项目目录的绝对路径（P0-05），
+    /// 避免换机器/换启动目录后资源解析漂移到进程 CWD。
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.write_temp(path)?.persist(path).map_err(|e| e.error)?;
+        self.write_temp_normalized(path)?
+            .persist(path)
+            .map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -288,24 +407,38 @@ impl Project {
 
     /// 插图等资源的基准目录：优先使用存档记录的源 TXT 所在目录（仍存在时），
     /// 否则退回项目文件所在目录。项目另存到其他目录后，资源解析不随存档漂移。
+    /// 相对源路径以项目文件所在目录解析，绝不依赖进程当前目录（P0-05）。
     /// 桌面、CLI 与批处理共用本方法，避免同一项目在不同入口得到不同插图结果。
     pub fn resource_base(&self, project_path: &Path) -> PathBuf {
-        if let Some(dir) = self
-            .source_path
-            .as_deref()
-            .map(Path::new)
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            if dir.is_dir() {
-                return dir.to_path_buf();
-            }
-        }
-        project_path
+        let project_dir = project_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from("."));
+        // 手动重新定位优先（报告 Phase 2）：目录仍存在才生效，失效回退自动定位。
+        if let Some(dir) = self.extras.resource_base.as_deref().map(Path::new) {
+            let dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                lexical_clean(&project_dir.join(dir))
+            };
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+        if let Some(src) = self.source_path.as_deref().map(Path::new) {
+            let src = if src.is_absolute() {
+                src.to_path_buf()
+            } else {
+                project_dir.join(src)
+            };
+            if let Some(dir) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if dir.is_dir() {
+                    return dir.to_path_buf();
+                }
+            }
+        }
+        project_dir
     }
 
     /// 拼接书籍文本并按存档记录的源换行还原（LF 规范文本 → 源风格）。
@@ -324,10 +457,141 @@ impl Project {
     pub fn from_json(s: &str) -> Result<Self> {
         let mut project: Self =
             serde_json::from_str(s).map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))?;
+        // 旧版本存档加载即迁移到当前版本（V1→V2：补齐章节 ID、默认 extras/plan），
+        // 保存时统一写当前版本，避免旧版本号在往返中滞留；高于当前支持的版本仍拒绝。
+        if project.version < PROJECT_VERSION {
+            project.version = PROJECT_VERSION;
+        }
         project.validate()?;
         // 旧存档无章节 ID：加载时补齐，折叠等跨修订引用才稳定。
         project.book.ensure_ids();
         Ok(project)
+    }
+}
+
+/// 项目字段校验（拥有与借用视图共用）：版本、章节非空、编码/换行标签合法。
+fn validate_fields(version: u32, chapters: usize, encoding: &str, newline: &str) -> Result<()> {
+    if version > PROJECT_VERSION {
+        return Err(Error::Book(format!(
+            "项目版本 {version} 高于当前支持的 {PROJECT_VERSION}，请升级 Novel-Genius"
+        )));
+    }
+    if chapters == 0 {
+        return Err(Error::Book("项目至少须有一个章节".into()));
+    }
+    parse_encoding_label(encoding)?;
+    match newline {
+        "lf" | "crlf" | "cr" => Ok(()),
+        other => Err(Error::Book(format!("未知的项目换行标签: {other}"))),
+    }
+}
+
+/// 原子写临时文件（拥有与借用视图共用）：同目录临时文件，落盘后由调用方改名。
+fn write_json_temp(json: &str, path: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(json.as_bytes())?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+/// 相对源路径归一为基于存档目录的绝对路径（P0-05）；绝对路径返回 None 不改写。
+fn normalize_source_path(source: Option<&str>, path: &Path) -> Option<String> {
+    let s = source.filter(|s| Path::new(s).is_relative())?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let joined = dir.join(s);
+    Some(
+        joined
+            .canonicalize()
+            .unwrap_or(joined)
+            .display()
+            .to_string(),
+    )
+}
+
+/// 恢复快照的小型随行数据（报告 §7.4）：书稿以共享快照单独传递，
+/// 自动保存只克隆配置，不再每次克隆整本书。
+#[derive(Clone, Debug)]
+pub struct RecoveryParts {
+    pub source_path: Option<String>,
+    pub encoding: String,
+    pub newline: String,
+    pub rules: RuleLibrary,
+    pub plan: Plan,
+    pub view_state: Option<serde_json::Value>,
+    pub extras: ProjectExtras,
+}
+
+/// 借用项目视图（报告 §7.4）：字段名与序列化行为与 [`Project`] 完全一致，
+/// 校验/原子写/源路径归一复用同一套规则，自动恢复存档不再克隆全书。
+#[derive(Clone, Serialize)]
+pub struct ProjectRef<'a> {
+    pub version: u32,
+    pub source_path: Option<String>,
+    pub encoding: String,
+    pub newline: String,
+    pub book: &'a OwnedBook,
+    pub rules: &'a RuleLibrary,
+    pub plan: &'a Plan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_state: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "ProjectExtras::is_empty")]
+    pub extras: &'a ProjectExtras,
+}
+
+impl<'a> ProjectRef<'a> {
+    pub fn new(book: &'a OwnedBook, parts: &'a RecoveryParts) -> Self {
+        Self {
+            version: PROJECT_VERSION,
+            source_path: parts.source_path.clone(),
+            encoding: parts.encoding.clone(),
+            newline: parts.newline.clone(),
+            book,
+            rules: &parts.rules,
+            plan: &parts.plan,
+            view_state: parts.view_state.as_ref(),
+            extras: &parts.extras,
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        validate_fields(
+            self.version,
+            self.book.chapters.len(),
+            &self.encoding,
+            &self.newline,
+        )?;
+        serde_json::to_string_pretty(self).map_err(|e| Error::Book(format!("项目序列化失败: {e}")))
+    }
+
+    fn write_temp(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        write_json_temp(&self.to_json()?, path)
+    }
+
+    /// 落盘前归一相对源路径（P0-05）；借用视图克隆只复制配置，不复制书稿。
+    fn write_temp_normalized(&self, path: &Path) -> Result<tempfile::NamedTempFile> {
+        let mut view = self.clone();
+        if let Some(n) = normalize_source_path(self.source_path.as_deref(), path) {
+            view.source_path = Some(n);
+        }
+        view.write_temp(path)
+    }
+
+    /// 原子保存，行为与 [`Project::save`] 一致（含 P0-05 源路径归一）。
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.write_temp_normalized(path)?
+            .persist(path)
+            .map_err(|e| e.error)?;
+        Ok(())
     }
 }
 
@@ -385,7 +649,8 @@ impl Recovery {
         Self::in_dir(config_dir())
     }
 
-    fn in_dir(dir: Option<PathBuf>) -> Self {
+    /// 指定配置目录创建恢复会话（测试与可移植模式用）；不触碰文件系统。
+    pub fn in_dir(dir: Option<PathBuf>) -> Self {
         Self {
             state: Arc::new(Mutex::new(RecoveryState {
                 path: dir.map(|d| d.join(recovery_name())),
@@ -398,6 +663,29 @@ impl Recovery {
     /// 序号按编辑顺序分配（可从 0 开始），而不是按后台任务的启动顺序。
     /// 失败允许同序号重试，但不接受更早的快照或重复提交。
     pub fn save(&self, sequence: u64, snapshot: &Project) -> Result<()> {
+        self.save_inner(
+            sequence,
+            |p| snapshot.write_temp_normalized(p),
+            |p| snapshot.save(p),
+        )
+    }
+
+    /// 借用视图保存（报告 §7.4）：自动恢复存档不再克隆全书。
+    pub fn save_parts(&self, sequence: u64, book: &OwnedBook, parts: &RecoveryParts) -> Result<()> {
+        let view = ProjectRef::new(book, parts);
+        self.save_inner(
+            sequence,
+            |p| view.write_temp_normalized(p),
+            |p| view.save(p),
+        )
+    }
+
+    fn save_inner(
+        &self,
+        sequence: u64,
+        write_temp: impl Fn(&Path) -> Result<tempfile::NamedTempFile>,
+        save: impl Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -413,7 +701,7 @@ impl Recovery {
             .ok_or_else(|| Error::Book("无法确定恢复存档配置目录".into()))?;
         if first {
             // PID 可能被系统复用。首次发布必须原子地拒绝覆盖，不能先 exists 再改名。
-            let mut temp = snapshot.write_temp(path)?;
+            let mut temp = write_temp(path)?;
             loop {
                 match temp.persist_noclobber(&*path) {
                     Ok(_) => break,
@@ -425,7 +713,7 @@ impl Recovery {
                 }
             }
         } else {
-            snapshot.save(path)?;
+            save(path)?;
         }
         state.committed = Some(sequence);
         Ok(())
@@ -442,7 +730,8 @@ pub fn recoveries() -> Vec<PathBuf> {
     recoveries_in(&dir)
 }
 
-fn recoveries_in(dir: &Path) -> Vec<PathBuf> {
+/// 枚举指定目录内的恢复存档（新→旧）；供测试与可移植模式使用。
+pub fn recoveries_in(dir: &Path) -> Vec<PathBuf> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -744,6 +1033,75 @@ mod tests {
         assert_eq!(Project::load(&paths[0]).unwrap().book.title, "8");
     }
 
+    /// §7.4：借用视图（save_parts）与整本克隆（save）必须产出逐字节一致的存档，
+    /// 且共用同一套序号防护与源路径归一。
+    #[test]
+    fn recovery_parts_round_trip_matches_owned_save_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = sample();
+        p.view_state = Some(serde_json::json!({"selected": 1, "reading_page": 2}));
+        p.extras.review_pairs.push(("错".into(), "对".into()));
+        p.extras.embed_font = Some(true);
+        let parts = RecoveryParts {
+            source_path: p.source_path.clone(),
+            encoding: p.encoding.clone(),
+            newline: p.newline.clone(),
+            rules: p.rules.clone(),
+            plan: p.plan.clone(),
+            view_state: p.view_state.clone(),
+            extras: p.extras.clone(),
+        };
+        let owned_path = dir.path().join("owned.ngproj");
+        p.save(&owned_path).unwrap();
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        recovery.save_parts(0, &p.book, &parts).unwrap();
+        let paths = recoveries_in(dir.path());
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&paths[0]).unwrap(),
+            fs::read_to_string(&owned_path).unwrap()
+        );
+        let back = Project::load(&paths[0]).unwrap();
+        assert_eq!(back.book, p.book);
+        assert_eq!(back.view_state, p.view_state);
+        assert_eq!(back.extras.review_pairs, p.extras.review_pairs);
+        // 序号防护对借用视图同样生效：重复提交与过期快照被拒绝。
+        assert!(recovery.save_parts(0, &p.book, &parts).is_err());
+        let mut older = p.clone();
+        older.book.title = "过期".into();
+        recovery.save_parts(1, &older.book, &parts).unwrap();
+        assert!(recovery.save_parts(0, &p.book, &parts).is_err());
+        assert_eq!(Project::load(&paths[0]).unwrap().book.title, "过期");
+    }
+
+    /// §7.4：借用视图保存同样执行 P0-05 相对源路径归一。
+    #[test]
+    fn recovery_parts_normalizes_relative_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = sample();
+        p.source_path = Some("稿件/样例.txt".into());
+        let parts = RecoveryParts {
+            source_path: p.source_path.clone(),
+            encoding: p.encoding.clone(),
+            newline: p.newline.clone(),
+            rules: p.rules.clone(),
+            plan: p.plan.clone(),
+            view_state: None,
+            extras: p.extras.clone(),
+        };
+        let recovery = Recovery::in_dir(Some(dir.path().to_owned()));
+        recovery.save_parts(0, &p.book, &parts).unwrap();
+        let paths = recoveries_in(dir.path());
+        let back = Project::load(&paths[0]).unwrap();
+        let expected = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("稿件")
+            .join("样例.txt");
+        assert_eq!(back.source_path.as_deref(), expected.to_str());
+    }
+
     #[test]
     fn invalid_project_or_io_failure_never_replaces_last_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -827,7 +1185,8 @@ mod tests {
         let path = dir.path().join("v1.ngproj");
         fs::write(&path, contents).unwrap();
         let loaded = Project::load(&path).unwrap();
-        assert_eq!(loaded.version, 1);
+        // V1 加载即迁移到当前版本（NG-012 #8），缺省 extras 为空。
+        assert_eq!(loaded.version, PROJECT_VERSION);
         assert_eq!(loaded.book.title, "旧书");
         assert!(loaded.extras.is_empty());
         // 旧存档读入后无章节 ID，加载时补齐。
@@ -902,6 +1261,91 @@ mod tests {
         // 未记录源路径时直接使用项目目录。
         p.source_path = None;
         assert_eq!(p.resource_base(&proj_file), projects);
+    }
+
+    #[test]
+    fn extras_export_mapping_round_trips_labels_for_gui_and_cli() {
+        use crate::epub_style::Theme;
+        use crate::kindle::KindleFormat;
+        let mut e = ProjectExtras::default();
+        // 缺省：Simple / V2 / 文字封面 / 格式未记录。
+        assert_eq!(e.theme(), Theme::Simple);
+        assert_eq!(e.version(), crate::epub::EpubVersion::V2);
+        assert_eq!(e.cover(), crate::epub::Cover::Text);
+        assert_eq!(e.kindle_formats(), None);
+        // 主题标签往返。
+        for theme in [
+            Theme::Simple,
+            Theme::Webnovel,
+            Theme::Classic,
+            Theme::Custom,
+        ] {
+            e.theme = Some(theme_label(theme).to_owned());
+            assert_eq!(e.theme(), theme);
+            assert_eq!(e.style_options().theme, theme);
+        }
+        // custom 样式参数随存档恢复；缺失回退默认但主题仍为 Custom。
+        e.custom_style = None;
+        assert_eq!(e.style_options().theme, Theme::Custom);
+        let cs = crate::epub_style::StyleOptions {
+            font_size_percent: 150,
+            ..Default::default()
+        };
+        e.custom_style = Some(cs.clone());
+        assert_eq!(e.style_options().font_size_percent, 150);
+        // 版本。
+        e.epub_version = Some(3);
+        assert_eq!(e.version(), crate::epub::EpubVersion::V3);
+        e.epub_version = Some(2);
+        assert_eq!(e.version(), crate::epub::EpubVersion::V2);
+        // 格式标签往返：mobi7 不再被误存为 all（历史 bug）。
+        for kinds in [
+            &[][..],
+            &[KindleFormat::Dual][..],
+            &[KindleFormat::Mobi7][..],
+            &[KindleFormat::Kf8][..],
+            &[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8][..],
+        ] {
+            let label = kindle_format_label(kinds);
+            e.kindle_format = Some(label.to_owned());
+            assert_eq!(e.kindle_formats(), Some(kinds), "{label}");
+        }
+        // 未知标签回退 None，由入口自选默认。
+        e.kindle_format = Some("未知".into());
+        assert_eq!(e.kindle_formats(), None);
+        e.theme = Some("未知".into());
+        assert_eq!(e.theme(), Theme::Simple);
+    }
+
+    #[test]
+    fn resource_base_manual_relocation_wins_and_falls_back_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let books = tmp.path().join("books");
+        let assets = tmp.path().join("assets");
+        let projects = tmp.path().join("projects");
+        for d in [&books, &assets, &projects] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let source = books.join("a.txt");
+        fs::write(&source, "第1章\n甲\n").unwrap();
+        let mut p = sample();
+        p.source_path = Some(source.display().to_string());
+        let proj_file = projects.join("a.ngproj");
+        // 手动重新定位优先于源 TXT 目录。
+        p.extras.resource_base = Some(assets.display().to_string());
+        assert_eq!(p.resource_base(&proj_file), assets);
+        // 相对路径按项目目录解析。
+        p.extras.resource_base = Some("../assets".into());
+        assert_eq!(p.resource_base(&proj_file), assets);
+        // 定位目录失效时回退自动定位（源目录仍在）。
+        p.extras.resource_base = Some("gone".into());
+        assert_eq!(p.resource_base(&proj_file), books);
+        // 旧存档无此字段：serde 默认 None，行为不变。
+        let json = serde_json::to_string(&p).unwrap();
+        let mut back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.extras.resource_base.as_deref(), Some("gone"));
+        back.extras.resource_base = None;
+        assert_eq!(back.resource_base(&proj_file), books);
     }
 
     #[test]
@@ -997,5 +1441,40 @@ mod tests {
         fs::write(&path, value.to_string()).unwrap();
         let err = Project::load(&path).unwrap_err();
         assert!(err.to_string().contains("项目版本"), "{err}");
+    }
+
+    /// NG-012 #8：V1 旧存档加载即迁移到当前版本（补齐章节 ID、默认 extras），
+    /// 保存后重开仍为当前版本，正文逐字不变；版本号不再在往返中滞留旧值。
+    #[test]
+    fn v1_archive_migrates_to_current_version_on_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.ngproj");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample().to_json().unwrap()).unwrap();
+        value["version"] = serde_json::json!(1);
+        let obj = value.as_object_mut().unwrap();
+        // 移除 V2 才有的字段，模拟旧存档。
+        obj.remove("extras");
+        obj.remove("view_state");
+        // 旧存档章节无稳定 ID。
+        if let Some(chapters) = value["book"]["chapters"].as_array_mut() {
+            for c in chapters {
+                c["id"] = serde_json::json!(0);
+            }
+        }
+        fs::write(&path, value.to_string()).unwrap();
+        let p = Project::load(&path).unwrap();
+        assert_eq!(p.version, PROJECT_VERSION, "加载即迁移到当前版本");
+        assert!(!p.book.chapters.is_empty());
+        assert!(
+            p.book.chapters.iter().all(|c| c.id != 0),
+            "旧存档章节 ID 必须补齐"
+        );
+        let out = dir.path().join("v2.ngproj");
+        p.save(&out).unwrap();
+        let back = Project::load(&out).unwrap();
+        assert_eq!(back.version, PROJECT_VERSION);
+        assert_eq!(back.book.to_text(), p.book.to_text(), "迁移不得改动正文");
+        assert!(back.book.chapters.iter().all(|c| c.id != 0));
     }
 }

@@ -119,11 +119,71 @@ pub fn run_controlled(
     options: &ExportOptions,
     pairs: Vec<(String, String)>,
     control: &BatchControl,
+    progress: impl FnMut(usize, usize, &str),
+) -> Vec<BatchReport> {
+    run_controlled_with_hooks(
+        job,
+        converter,
+        plan,
+        options,
+        pairs,
+        control,
+        &BatchHooks::default(),
+        progress,
+    )
+}
+
+/// 批处理会话钩子（P1-05）：`resume` 提供上次的逐书进度（已完成的书跳过，
+/// 失败/中断的书沿用同一输出目录与发布阶段续跑）；`persist` 在每本书
+/// 状态变化后回调，供界面把进度实时落盘，而不是整批结束才写会话。
+#[derive(Clone, Default)]
+pub struct BatchHooks {
+    pub resume: Vec<BookProgress>,
+    pub persist: Option<PersistHook>,
+}
+
+/// 逐书进度持久化回调（共享不可变，供界面实时落盘）。
+pub type PersistHook = std::sync::Arc<dyn Fn(&[BookProgress]) + Send + Sync>;
+
+/// 与 [`run_controlled`] 相同，另带会话续跑与逐书持久化钩子。
+// 参数与 run_controlled 一一对应再加 hooks；拆分会破坏两个入口的对称性。
+#[allow(clippy::too_many_arguments)]
+pub fn run_controlled_with_hooks(
+    job: &BatchJob,
+    converter: Option<&Path>,
+    plan: &Plan,
+    options: &ExportOptions,
+    pairs: Vec<(String, String)>,
+    control: &BatchControl,
+    hooks: &BatchHooks,
     mut progress: impl FnMut(usize, usize, &str),
 ) -> Vec<BatchReport> {
     let total = job.inputs.len();
     let mut reports = Vec::with_capacity(total);
-    // 统一服务层装配（报告 §2.3）：批处理与桌面/CLI 单本共用同一处理入口。
+    // 逐书进度：优先沿用上次会话状态（续跑），否则从 Pending 开始。
+    let mut books: Vec<BookProgress> = job
+        .inputs
+        .iter()
+        .map(|input| {
+            let file = input.display().to_string();
+            hooks
+                .resume
+                .iter()
+                .find(|b| b.file == file)
+                .cloned()
+                .unwrap_or(BookProgress {
+                    file,
+                    ..BookProgress::default()
+                })
+        })
+        .collect();
+    let persist = |books: &[BookProgress]| {
+        if let Some(p) = &hooks.persist {
+            p(books);
+        }
+    };
+    persist(&books);
+    // 统一服务层装配（报告 §7.2）：批处理与桌面/CLI 单本共用同一处理入口。
     let request = crate::service::ProcessingRequest::new(
         plan.clone(),
         job.rules.clone(),
@@ -142,7 +202,9 @@ pub fn run_controlled(
     });
     for (i, input) in job.inputs.iter().enumerate() {
         if control.cancel.load(AtomicOrdering::Relaxed) {
-            for remaining in &job.inputs[i..] {
+            for (remaining, book) in job.inputs[i..].iter().zip(&mut books[i..]) {
+                book.stage = BookStage::Cancelled;
+                book.message = "已取消".into();
                 reports.push(BatchReport {
                     file: remaining.display().to_string(),
                     ok: false,
@@ -150,20 +212,40 @@ pub fn run_controlled(
                     chapters: 0,
                 });
             }
+            persist(&books);
             break;
         }
         let file = input.display().to_string();
+        // 上次已完成的书直接沿用结果，不重复处理（真断点续跑）。
+        if books[i].stage == BookStage::Done {
+            reports.push(BatchReport {
+                file,
+                ok: true,
+                message: books[i].message.clone(),
+                chapters: books[i].chapters,
+            });
+            continue;
+        }
         progress(i, total, &file);
         if let Some(message) = &converter_missing {
+            books[i].stage = BookStage::Failed;
+            books[i].message = message.clone();
             reports.push(BatchReport {
                 file,
                 ok: false,
                 message: message.clone(),
                 chapters: 0,
             });
+            persist(&books);
             continue;
         }
-        let mut state = BookState::default();
+        let mut state = BookState {
+            outcome: None,
+            dir: books[i].dir.clone(),
+            publish: crate::workflow::PublishProgress::restore(books[i].publish.clone()),
+        };
+        books[i].stage = BookStage::Running;
+        persist(&books);
         let mut result = attempt_one(
             input,
             job,
@@ -190,24 +272,42 @@ pub fn run_controlled(
                 &control.cancel,
             );
         }
+        // 无论成败都记录已分配目录与发布阶段：续跑沿用同一目录续跑失败阶段。
+        books[i].dir = state.dir.clone();
+        books[i].publish = state.publish.snapshot();
         match result {
-            Ok((chapters, message)) => reports.push(BatchReport {
-                file,
-                ok: true,
-                message,
-                chapters,
-            }),
-            Err(e) => reports.push(BatchReport {
-                file,
-                ok: false,
-                message: if attempt > 0 {
+            Ok((chapters, message)) => {
+                books[i].stage = BookStage::Done;
+                books[i].chapters = chapters;
+                books[i].message = message.clone();
+                reports.push(BatchReport {
+                    file,
+                    ok: true,
+                    message,
+                    chapters,
+                })
+            }
+            Err(e) => {
+                let message = if attempt > 0 {
                     format!("{e}（重试 {attempt} 次仍失败）")
                 } else {
                     e.to_string()
-                },
-                chapters: 0,
-            }),
+                };
+                books[i].stage = if control.cancel.load(AtomicOrdering::Relaxed) {
+                    BookStage::Cancelled
+                } else {
+                    BookStage::Failed
+                };
+                books[i].message = message.clone();
+                reports.push(BatchReport {
+                    file,
+                    ok: false,
+                    message,
+                    chapters: 0,
+                })
+            }
         }
+        persist(&books);
     }
     reports
 }
@@ -332,6 +432,37 @@ pub fn collect_inputs(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf
     collect_inputs_inner(inputs, recursive, None)
 }
 
+/// 输出目录标记文件名（P1-06）：凡含此文件的目录都视为历史输出，
+/// 递归扫描时整目录跳过——即使本次选择了不同的输出目录，
+/// 也不会把上一轮产物当作新输入。
+pub const OUTPUT_MARKER: &str = ".novel-genius-output.json";
+
+/// 在输出目录写入标记（幂等）。单本发布与批处理共用。
+pub fn mark_output_dir(dir: &Path) -> Result<()> {
+    let marker = dir.join(OUTPUT_MARKER);
+    if marker.exists() {
+        return Ok(());
+    }
+    let json = serde_json::json!({
+        "tool": "novel-genius",
+        "kind": "output",
+        "at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    fs::write(
+        &marker,
+        serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?,
+    )?;
+    Ok(())
+}
+
+/// 路径自身或任一祖先目录带输出标记。
+fn is_marked_output(path: &Path) -> bool {
+    path.ancestors().any(|a| a.join(OUTPUT_MARKER).is_file())
+}
+
 /// 与 [`collect_inputs`] 相同，但排除当前输出目录及其全部子目录。
 ///
 /// 输入目录与输出目录相同、输入位于输出目录内，或目录通过符号链接指向输出目录时，
@@ -357,6 +488,7 @@ fn collect_inputs_inner(
         if out_dir
             .as_deref()
             .is_some_and(|out| normalized_path(input).starts_with(out))
+            || is_marked_output(input)
         {
             continue;
         } else if input.is_dir() {
@@ -378,6 +510,7 @@ fn collect_inputs_inner(
             && out_dir
                 .as_deref()
                 .is_none_or(|out| !normalized_path(p).starts_with(out))
+            && !is_marked_output(p)
     });
     files.sort_by(|a, b| {
         let an = a
@@ -404,6 +537,10 @@ fn collect_dir(
     // 以规范路径去重，防止符号链接环导致无限递归。
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if out_dir.is_some_and(|out| canon.starts_with(out)) {
+        return Ok(());
+    }
+    // 历史输出目录（带标记）整目录跳过，与本次输出目录是否相同无关（P1-06）。
+    if dir.join(OUTPUT_MARKER).is_file() {
         return Ok(());
     }
     if !visited.insert(canon) {
@@ -466,14 +603,68 @@ fn fresh_output_dir(out_dir: &Path, stem: &str) -> PathBuf {
     }
 }
 
-/// 批处理会话快照（报告 §10 任务列表持久化与续跑）：输入/输出/递归/结果。
-/// 关闭程序后仍可查看上次结果，并对失败文件续跑。
+/// 批处理执行配置快照（P1-05）：续跑使用**启动时保存**的配置，
+/// 而不是当前界面配置。字体字节不入存档，按 `font_path` 重新加载。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchConfig {
+    pub plan: Plan,
+    pub rules: RuleLibrary,
+    pub pairs: Vec<(String, String)>,
+    pub pinyin: Vec<(String, String)>,
+    pub formats: Vec<KindleFormat>,
+    pub export_epub: bool,
+    pub retries: usize,
+    /// 导出选项（embed_font 字节剥离，续跑时按 font_path 重载）。
+    pub options: ExportOptions,
+    #[serde(default)]
+    pub converter: Option<PathBuf>,
+    #[serde(default)]
+    pub font_path: Option<PathBuf>,
+}
+
+/// 单本书的批处理阶段（P1-05 逐书持久化）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookStage {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// 单本书的跨会话进度：输出目录与发布阶段都持久化，
+/// 中断后续跑沿用同一目录，只重跑未完成阶段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BookProgress {
+    pub file: String,
+    pub dir: Option<PathBuf>,
+    pub publish: crate::workflow::PublishSnapshot,
+    pub stage: BookStage,
+    pub chapters: usize,
+    pub message: String,
+}
+
+/// 批处理会话快照（报告 §10 任务列表持久化与续跑）：输入/输出/递归/结果，
+/// 以及执行配置与逐书阶段进度（P1-05）。旧版会话缺省新字段，仍可加载。
+/// 关闭程序后仍可查看上次结果，并按保存的配置对失败/中断文件续跑。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchSession {
     pub inputs: Vec<PathBuf>,
     pub out_dir: PathBuf,
     pub recursive: bool,
     pub reports: Vec<BatchReport>,
+    /// 启动时的执行配置（旧会话为 None，续跑回退当前配置并提示）。
+    #[serde(default)]
+    pub config: Option<BatchConfig>,
+    /// 逐书进度（含进行中状态），每本书结束后更新。
+    #[serde(default)]
+    pub books: Vec<BookProgress>,
+    /// 整批是否已正常结束（false=中断/取消，可续跑）。
+    #[serde(default)]
+    pub finished: bool,
 }
 
 /// 批处理会话存档路径（config_dir/batch-session.json）。
@@ -788,6 +979,100 @@ mod tests {
             .is_empty());
     }
 
+    /// P1-06 回归：换了输出目录后，带标记的历史输出仍被递归扫描排除。
+    #[test]
+    fn marked_history_output_is_excluded_with_different_out_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("books");
+        let source = root.join("原稿");
+        fs::create_dir_all(&source).unwrap();
+        let original = write_input(&source, "原稿.txt");
+        let old_out = root.join("旧输出");
+        fs::create_dir_all(old_out.join("书名")).unwrap();
+        write_input(&old_out.join("书名"), "book.txt");
+        mark_output_dir(&old_out).unwrap();
+        // 本次输出目录与历史输出不同：历史产物仍不得成为输入。
+        let new_out = root.join("新输出");
+        let files =
+            collect_inputs_with_output(std::slice::from_ref(&root), true, &new_out).unwrap();
+        assert_eq!(files, vec![original]);
+        // 直接传入历史输出目录/其中文件同样排除。
+        assert!(collect_inputs(std::slice::from_ref(&old_out), true)
+            .unwrap()
+            .is_empty());
+        assert!(
+            collect_inputs(&[old_out.join("书名").join("book.txt")], false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// P1-05 回归：续跑跳过已完成的书，失败的书修复后重跑；逐书进度实时持久化。
+    #[test]
+    fn resume_skips_done_books_and_persists_per_book_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = write_input(&in_dir, "a.txt");
+        let b = in_dir.join("b.txt");
+        // b 初始为非法编码（UTF-16LE BOM 后奇数字节，确定性解码错误，不重试）。
+        fs::write(&b, [0xFF, 0xFE, 0x41]).unwrap();
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone(), b.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |books: &[BookProgress]| {
+                *sink.lock().unwrap() = books.to_vec();
+            })),
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok);
+        assert!(!reports[1].ok);
+        let books = saved.lock().unwrap().clone();
+        assert_eq!(books[0].stage, BookStage::Done);
+        assert_eq!(books[1].stage, BookStage::Failed);
+        assert!(books[0].dir.is_some());
+        // 修复 b 后续跑：a 已完成不再处理（不产生 -2 目录），b 成功。
+        fs::write(&b, "第1章\n修复后的正文\n").unwrap();
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let mut seen = Vec::new();
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |i, _, file| seen.push((i, file.to_owned())),
+        );
+        assert_eq!(seen, vec![(1, b.display().to_string())]);
+        assert!(reports[0].ok && reports[1].ok, "{reports:?}");
+        assert!(!out_dir.join("a-2").exists());
+        assert!(out_dir.join("b").join("book.epub").exists());
+    }
+
     #[test]
     fn recursive_batches_with_output_do_not_grow_inputs_over_three_rounds() {
         let tmp = tempfile::tempdir().unwrap();
@@ -812,9 +1097,10 @@ mod tests {
             assert_eq!(reports.len(), 1);
             assert!(reports[0].ok, "{}", reports[0].message);
 
-            // 原稿始终只导出一份；旧产物不会被下一轮重新处理。
+            // 原稿始终只导出一份；旧产物目录带输出标记，即使不带输出目录
+            // 参数的普通递归扫描也不会把它们当作输入（P1-06）。
             let all_txt = collect_inputs(std::slice::from_ref(&root), true).unwrap();
-            assert_eq!(all_txt.len(), round + 1);
+            assert_eq!(all_txt, vec![original.clone()]);
             let stem = if round == 1 {
                 "原稿".into()
             } else {
@@ -981,6 +1267,9 @@ mod tests {
                     chapters: 0,
                 },
             ],
+            config: None,
+            books: Vec::new(),
+            finished: false,
         };
         save_session_in(&path, &session).unwrap();
         let back = load_session_in(&path).unwrap();

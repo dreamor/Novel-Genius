@@ -7,6 +7,48 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」（NG-012 #12）。
+/// 显式 Some(false) 绝不因重载时恰好有字体字节而被翻回开启。
+fn embed_font_on_load(saved: Option<bool>, has_font_bytes: bool) -> bool {
+    saved.unwrap_or(has_font_bytes)
+}
+
+/// 长期白名单文件：用户主目录下 .novel-genius/audit-whitelist.txt（跨项目共用）。
+fn global_whitelist_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".novel-genius")
+            .join("audit-whitelist.txt"),
+    )
+}
+
+/// 启动时加载长期白名单；文件不存在或不可读时静默返回空表。
+pub(super) fn load_global_whitelist() -> Vec<String> {
+    let Some(p) = global_whitelist_path() else {
+        return Vec::new();
+    };
+    fs::read_to_string(p)
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 保存长期白名单（每行一条命中行文本，与项目白名单同口径）。
+pub(super) fn save_global_whitelist(list: &[String]) -> std::io::Result<()> {
+    let p = global_whitelist_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法定位用户主目录"))?;
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(p, list.join("\n") + "\n")
+}
+
 /// 从自定义样式输入框文本解析 StyleOptions（Theme::Custom，报告 §8）。
 /// 非法/空数值回退默认并钳制到合理范围，避免导出失败。
 fn parse_custom_style(
@@ -116,7 +158,7 @@ fn decode_cover_thumb(cover: &Cover) -> Option<std::sync::Arc<gpui::RenderImage>
 }
 
 impl AppView {
-    fn choose(
+    pub(super) fn choose(
         &mut self,
         dialog: rfd::AsyncFileDialog,
         save: bool,
@@ -126,10 +168,7 @@ impl AppView {
         if !self.idle() {
             return;
         }
-        self.task = TaskState::Running {
-            label: "选择文件".into(),
-            progress: None,
-        };
+        self.task = TaskState::running("选择文件", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let file = if save {
@@ -250,12 +289,22 @@ impl AppView {
                     Cover::Text => "文字封面".into(),
                 };
                 v.export.font_path = p.extras.font_path.clone();
-                v.export.font_bytes = p
-                    .extras
-                    .font_path
-                    .as_ref()
-                    .and_then(|path| fs::read(path).ok());
-                v.export.embed_font = v.export.font_bytes.is_some();
+                v.export.resource_base = p.extras.resource_base.as_ref().map(PathBuf::from);
+                // 相对字体路径按项目文件目录解析（可移植项目素材随存档迁移）。
+                v.export.font_bytes = p.extras.font_path.as_ref().and_then(|fp| {
+                    let fp = Path::new(fp);
+                    let resolved = if fp.is_relative() {
+                        path.parent()
+                            .map(|d| d.join(fp))
+                            .unwrap_or_else(|| fp.to_path_buf())
+                    } else {
+                        fp.to_path_buf()
+                    };
+                    fs::read(resolved).ok()
+                });
+                // 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」。
+                v.export.embed_font =
+                    embed_font_on_load(p.extras.embed_font, v.export.font_bytes.is_some());
                 v.export.font_label = match (&v.export.font_bytes, &v.export.font_path) {
                     (Some(_), Some(path)) => Path::new(path)
                         .file_name()
@@ -265,12 +314,8 @@ impl AppView {
                     (None, Some(path)) => format!("字体缺失：{path}"),
                     _ => "未选择字体".into(),
                 };
-                v.export.theme = match p.extras.theme.as_deref() {
-                    Some("webnovel") => Theme::Webnovel,
-                    Some("classic") => Theme::Classic,
-                    Some("custom") => Theme::Custom,
-                    _ => Theme::Simple,
-                };
+                // 主题/版本/格式标签统一走核心解析（GUI/CLI/batch 同一语义）。
+                v.export.theme = p.extras.theme();
                 // 恢复自定义样式参数（报告 §8）。
                 if let Some(cs) = &p.extras.custom_style {
                     v.export.custom_size.update(cx, |f, cx| {
@@ -292,28 +337,39 @@ impl AppView {
                         f.set_value(cs.font_family.clone().unwrap_or_default(), cx)
                     });
                 }
-                v.export.epub_version = if p.extras.epub_version == Some(3) {
-                    EpubVersion::V3
-                } else {
-                    EpubVersion::V2
-                };
-                v.export.format = match p.extras.kindle_format.as_deref() {
-                    Some("mobi") => Format::Mobi,
-                    Some("azw3") => Format::Azw3,
-                    Some("all") => Format::All,
-                    _ => Format::Epub,
-                };
+                v.export.epub_version = p.extras.version();
+                // 未记录格式时桌面默认仅 EPUB（CLI 默认双格式，各自保留入口语义）。
+                v.export.format = Format::from_kinds(p.extras.kindle_formats().unwrap_or(&[]));
                 v.processing.review_pairs = p.extras.review_pairs.clone();
                 v.processing.pairs_enabled = false;
                 v.processing.pinyin_pairs = p.extras.pinyin_pairs.clone();
                 v.processing.pinyin_enabled = false;
                 v.audit_plan_before = None;
+                v.export.sample_chapter = None;
                 v.audit.clear_results();
+                v.audit_focus = None;
+                v.processing.term_hits.clear();
+                v.processing.term_hit_page = 0;
+                v.processing.term_edit = None;
+                v.processing.pair_edit = None;
+                v.processing.pinyin_edit = None;
                 v.audit.whitelist = p.extras.audit_whitelist.clone();
                 v.last_result = None;
-                v.last_organize = None;
+                // 恢复最近整理戳：绑定到加载后文档的初始修订（Document::new 从 0 起），
+                // 配置指纹一致时重复执行防护跨会话生效（NG-009）。
+                v.last_organize =
+                    p.extras
+                        .last_organize
+                        .as_ref()
+                        .map(|s| workflow::OrganizeRecord {
+                            revision: 0,
+                            fingerprint: s.fingerprint.clone(),
+                            at: s.at,
+                            detail: s.detail.clone(),
+                        });
                 v.rerun_prompt = None;
                 v.export.check = None;
+                v.pending_organize_export = None;
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
                 v.collapsed.clear();
@@ -413,7 +469,7 @@ impl AppView {
         // 输入框的已上屏编辑已进入 Document；导出和快照绝不混入 IME 组字或预览值。
         Some(self.loaded.as_ref()?.doc.book().clone())
     }
-    fn snapshot(&self, cx: &App) -> Option<Project> {
+    pub(super) fn snapshot(&self, cx: &App) -> Option<Project> {
         let l = self.loaded.as_ref()?;
         let mut book = self.current_book(cx)?;
         if self.edit_mode {
@@ -428,7 +484,7 @@ impl AppView {
             draft
                 .replace_body(self.selected, &text::normalize_to_lf(stable))
                 .ok()?;
-            book = draft.book().clone();
+            book = draft.into_book();
         }
         let mut p = Project::from_book(
             book,
@@ -438,51 +494,92 @@ impl AppView {
             l.newline,
             l.source.as_deref(),
         );
-        // 完整工作现场：词对/拼音/审阅词典定义（不含执行授权）、封面、字体引用、导出配置。
-        p.extras.review_terms = self.processing.review_terms.clone();
-        p.extras.review_pairs = self.processing.review_pairs.clone();
-        p.extras.pinyin_pairs = self.processing.pinyin_pairs.clone();
-        p.extras.cover = match &self.export.cover {
-            Cover::Image { bytes, mime } => Some(project::ProjectCover {
-                mime: mime.clone(),
-                bytes: bytes.clone(),
+        p.extras = self.build_extras(cx);
+        p.view_state = Some(self.view_state());
+        Some(p)
+    }
+    /// 完整工作现场：词对/拼音定义（不含执行授权）、封面、字体引用、导出配置。
+    /// 正式保存与自动恢复快照共用同一构造，避免两条路径漂移。
+    fn build_extras(&self, cx: &App) -> project::ProjectExtras {
+        let extras = project::ProjectExtras {
+            review_pairs: self.processing.review_pairs.clone(),
+            pinyin_pairs: self.processing.pinyin_pairs.clone(),
+            cover: match &self.export.cover {
+                Cover::Image { bytes, mime } => Some(project::ProjectCover {
+                    mime: mime.clone(),
+                    bytes: bytes.clone(),
+                }),
+                Cover::Text => None,
+            },
+            font_path: self.export.font_path.clone(),
+            resource_base: self
+                .export
+                .resource_base
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            audit_whitelist: self.audit.whitelist.clone(),
+            theme: Some(project::theme_label(self.export.theme).to_owned()),
+            epub_version: Some(match self.export.epub_version {
+                EpubVersion::V3 => 3,
+                _ => 2,
             }),
-            Cover::Text => None,
+            custom_style: (self.export.theme == Theme::Custom)
+                .then(|| self.custom_style_from_fields(cx)),
+            kindle_format: Some(
+                project::kindle_format_label(self.export.format.kinds()).to_owned(),
+            ),
+            history: self.project.history.clone(),
+            // 审阅词清单、字体内嵌开关与最近整理戳随项目持久化（P1-04 / NG-009）。
+            review_terms: self.processing.review_terms.clone(),
+            embed_font: Some(self.export.embed_font),
+            last_organize: self.last_organize.as_ref().map(|r| project::OrganizeStamp {
+                fingerprint: r.fingerprint.clone(),
+                at: r.at,
+                detail: r.detail.clone(),
+            }),
         };
-        p.extras.font_path = self.export.font_path.clone();
-        p.extras.audit_whitelist = self.audit.whitelist.clone();
-        p.extras.theme = Some(
-            match self.export.theme {
-                Theme::Webnovel => "webnovel",
-                Theme::Classic => "classic",
-                Theme::Custom => "custom",
-                _ => "simple",
-            }
-            .to_owned(),
-        );
-        p.extras.epub_version = Some(match self.export.epub_version {
-            EpubVersion::V3 => 3,
-            _ => 2,
-        });
-        p.extras.custom_style =
-            (self.export.theme == Theme::Custom).then(|| self.custom_style_from_fields(cx));
-        p.extras.kindle_format = Some(
-            match self.export.format {
-                Format::Mobi => "mobi",
-                Format::Azw3 => "azw3",
-                Format::All => "all",
-                _ => "epub",
-            }
-            .to_owned(),
-        );
-        p.extras.history = self.project.history.clone();
-        p.view_state = Some(serde_json::json!({
+        extras
+    }
+    fn view_state(&self) -> serde_json::Value {
+        serde_json::json!({
             "selected": self.selected,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
             "reading_page": self.reading_page,
             "scroll_y": f32::from(self.content_scroll.offset().y),
-        }));
-        Some(p)
+        })
+    }
+    /// 恢复快照输入（报告 §7.4）：非编辑态直接共享 Document 的 Arc 快照，
+    /// 零拷贝；编辑态只克隆一次书稿合并稳定草稿，后台保存不再克隆全书。
+    fn recovery_parts(
+        &self,
+        cx: &App,
+    ) -> Option<(std::sync::Arc<OwnedBook>, project::RecoveryParts)> {
+        let l = self.loaded.as_ref()?;
+        let book = if self.edit_mode {
+            let editor = self.editor.read(cx);
+            let stable = if editor.composing() {
+                &self.draft
+            } else {
+                editor.value()
+            };
+            let mut draft = Document::new(l.doc.book().clone());
+            draft
+                .replace_body(self.selected, &text::normalize_to_lf(stable))
+                .ok()?;
+            std::sync::Arc::new(draft.into_book())
+        } else {
+            l.doc.snapshot()
+        };
+        let parts = project::RecoveryParts {
+            source_path: l.source.as_ref().map(|p| p.display().to_string()),
+            encoding: project::encoding_label(l.meta).to_owned(),
+            newline: project::newline_label(l.newline).to_owned(),
+            rules: self.rules.clone(),
+            plan: self.plan.clone(),
+            view_state: Some(self.view_state()),
+            extras: self.build_extras(cx),
+        };
+        Some((book, parts))
     }
     /// 关闭/换书不能依赖下一帧或异步回调。用同一会话的更高序号同步提交，
     /// 即使先前的后台任务迟到，也不能把最终快照覆盖回去。
@@ -498,10 +595,11 @@ impl AppView {
         self.project.edit_timer = None;
         self.project.recovery_pending = true;
         self.project.save_sequence += 1;
-        let snapshot = self
-            .snapshot(cx)
+        let (book, parts) = self
+            .recovery_parts(cx)
             .ok_or_else(|| core::Error::Book("无法创建恢复快照".into()))?;
-        l.recovery.save(self.project.save_sequence, &snapshot)?;
+        l.recovery
+            .save_parts(self.project.save_sequence, &book, &parts)?;
         self.project.recovery_pending = false;
         Ok(())
     }
@@ -541,14 +639,14 @@ impl AppView {
         let session = l.recovery.clone();
         self.project.recovery_pending = true;
         self.project.save_sequence += 1;
-        let Some(p) = self.snapshot(cx) else {
+        let Some((book, parts)) = self.recovery_parts(cx) else {
             self.report("自动保存失败：无法创建恢复快照", cx);
             return;
         };
         let seq = self.project.save_sequence;
         let job = cx
             .background_executor()
-            .spawn(async move { session.save(seq, &p) });
+            .spawn(async move { session.save_parts(seq, &book, &parts) });
         cx.spawn(async move |this, cx| {
             let saved = job.await;
             let _ = this.update(cx, |v, cx| {
@@ -603,7 +701,7 @@ impl AppView {
             },
         );
     }
-    fn save_project_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn save_project_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some(p) = self.snapshot(cx) else {
             return;
         };
@@ -646,18 +744,21 @@ impl AppView {
         }
         cx.notify();
     }
-    /// 保留最近 N 份恢复存档（份数可配置），清理更旧的；同样需要二次确认。
+    /// 清理候选：全局模式保留最近 N 份；按书籍模式每本书各保留最近 N 份
+    /// （报告 Phase 2：多书交替编辑时旧书存档不被新书挤掉）。
+    pub(super) fn cleanup_candidates(&self) -> Vec<PathBuf> {
+        cleanup_paths(
+            &self.project.recoveries,
+            self.project.keep,
+            self.project.keep_per_book,
+        )
+    }
+    /// 保留最近 N 份恢复存档（份数可配置，可按书籍分组），清理更旧的；需二次确认。
     pub(super) fn request_recovery_cleanup(&mut self, cx: &mut Context<Self>) {
         if self.project.cleanup_confirm {
             self.project.cleanup_confirm = false;
             let keep = self.project.keep;
-            let old: Vec<PathBuf> = self
-                .project
-                .recoveries
-                .iter()
-                .skip(keep)
-                .map(|i| i.path.clone())
-                .collect();
+            let old = self.cleanup_candidates();
             let mut n = 0;
             for p in old {
                 if fs::remove_file(&p).is_ok() {
@@ -665,16 +766,20 @@ impl AppView {
                 }
             }
             self.project.recoveries = project::recovery_infos();
-            self.report(format!("已清理 {n} 份旧恢复存档（保留最近 {keep} 份）"), cx);
+            let scope = if self.project.keep_per_book {
+                format!("每本书各保留最近 {keep} 份")
+            } else {
+                format!("保留最近 {keep} 份")
+            };
+            self.report(format!("已清理 {n} 份旧恢复存档（{scope}）"), cx);
         } else {
             self.project.cleanup_confirm = true;
-            self.report(
-                format!(
-                    "再次点击确认：保留最近 {} 份恢复存档，删除其余",
-                    self.project.keep
-                ),
-                cx,
-            );
+            let scope = if self.project.keep_per_book {
+                format!("每本书各保留最近 {} 份", self.project.keep)
+            } else {
+                format!("保留最近 {} 份", self.project.keep)
+            };
+            self.report(format!("再次点击确认：{scope}恢复存档，删除其余"), cx);
         }
         cx.notify();
     }
@@ -768,6 +873,7 @@ impl AppView {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
+                        v.settings_changed(cx);
                         v.report("已载入图片封面", cx);
                     },
                 );
@@ -793,10 +899,7 @@ impl AppView {
         )))
     }
     pub(super) fn pick_output(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择输出位置".into(),
-            progress: None,
-        };
+        self.task = TaskState::running("选择输出位置", None, false);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let out = rfd::AsyncFileDialog::new().pick_folder().await;
@@ -810,17 +913,104 @@ impl AppView {
         })
         .detach();
     }
+    /// 手动重新定位插图资源目录（报告 Phase 2）：项目迁移后素材仍可解析。
+    pub(super) fn pick_resource_base(&mut self, cx: &mut Context<Self>) {
+        if self.loaded.is_none() || !self.idle() {
+            return;
+        }
+        self.task = TaskState::running("选择资源目录", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                if let Some(f) = out {
+                    v.export.resource_base = Some(f.path().to_owned());
+                    // 旧清单基于旧基准，立即作废，提示重新扫描。
+                    v.image_list.clear();
+                    v.settings_changed(cx);
+                    v.report(
+                        format!(
+                            "资源目录已定位：{}（请重新扫描插图清单）",
+                            f.path().display()
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// 取消手动定位，恢复自动语义（源 TXT 目录优先，项目目录兜底）。
+    pub(super) fn reset_resource_base(&mut self, cx: &mut Context<Self>) {
+        self.export.resource_base = None;
+        self.image_list.clear();
+        self.settings_changed(cx);
+        self.report("已恢复资源目录自动定位（请重新扫描插图清单）", cx);
+    }
+    /// 打包可移植项目（报告 Phase 2）：项目 + 全部可嵌入插图 + 字体复制到同一目录，
+    /// 绝对/越界引用改写为包内相对路径，整目录拷贝到任何机器都能打开并成书。
+    pub(super) fn package_portable(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(p) = self.snapshot(cx) else {
+            return;
+        };
+        let base = self.image_base();
+        let font_bytes = self.export.font_bytes.clone();
+        self.task = TaskState::running("选择打包目录", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                let Some(f) = out else {
+                    cx.notify();
+                    return;
+                };
+                let dest = f.path().to_owned();
+                v.work(
+                    "打包可移植项目…",
+                    cx,
+                    move || write_package(p, &dest, base.as_deref(), font_bytes.as_deref()),
+                    |v, summary, cx| {
+                        v.record_processing("打包可移植项目", &summary);
+                        v.report(summary, cx);
+                    },
+                );
+            });
+        })
+        .detach();
+    }
     /// 插图基准目录：与核心 [`Project::resource_base`] 同一语义——优先存档记录的
     /// 源 TXT 目录（仍存在时），否则退回项目文件所在目录；不因另存项目而漂移。
     pub(super) fn image_base(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
-        if let Some(dir) = l
-            .source
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-        {
-            return Some(dir.to_path_buf());
+        // 手动重新定位优先（报告 Phase 2）：与核心 Project::resource_base 同语义。
+        if let Some(dir) = &self.export.resource_base {
+            if dir.is_dir() {
+                return Some(dir.clone());
+            }
+        }
+        if let Some(source) = l.source.as_deref() {
+            // 相对源路径先按项目目录解析，避免进程工作目录漂移误判资源基准（NG-005）。
+            let resolved = if source.is_relative() && !self.project.label.is_empty() {
+                Path::new(&self.project.label)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|dir| dir.join(source))
+                    .unwrap_or_else(|| source.to_path_buf())
+            } else {
+                source.to_path_buf()
+            };
+            if let Some(dir) = resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            {
+                return Some(dir.to_path_buf());
+            }
         }
         if l.from_project && !self.project.label.is_empty() {
             return Some(
@@ -895,136 +1085,12 @@ impl AppView {
                         v.export.font_path = Some(path.display().to_string());
                         v.export.font_bytes = Some(bytes);
                         v.export.embed_font = true;
+                        v.settings_changed(cx);
                         v.report("已载入字体，导出时按用字子集化嵌入", cx);
                     },
                 );
             },
         );
-    }
-    pub(super) fn import_review_pairs(&mut self, cx: &mut Context<Self>) {
-        self.import(
-            "txt",
-            |v, s| {
-                v.processing.pairs_enabled = false;
-                v.processing.review_pairs = core::review::parse_pairs(s);
-                Ok(format!(
-                    "导入 {} 对错字/敏感词替换",
-                    v.processing.review_pairs.len()
-                ))
-            },
-            cx,
-        );
-    }
-    /// 导入用户确认的拼音→汉字词表（无内置词典）；默认停用，须预览确认。
-    pub(super) fn import_pinyin(&mut self, cx: &mut Context<Self>) {
-        self.import(
-            "txt",
-            |v, s| {
-                v.processing.pinyin_enabled = false;
-                v.processing.pinyin_pairs = core::review::parse_pairs(s);
-                Ok(format!(
-                    "导入 {} 对拼音还原词（仅用户确认）",
-                    v.processing.pinyin_pairs.len()
-                ))
-            },
-            cx,
-        );
-    }
-    /// 手工新增单个审阅词（报告 §4.4 用户词典管理）。
-    pub(super) fn add_review_term(&mut self, cx: &mut Context<Self>) {
-        let t = self
-            .processing
-            .term_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
-        if t.is_empty() {
-            self.report("请输入要新增的审阅词", cx);
-            return;
-        }
-        if !self.processing.review_terms.contains(&t) {
-            self.processing.review_terms.push(t.clone());
-            self.processing.review_count = None;
-            self.settings_changed(cx);
-        }
-        self.processing
-            .term_input
-            .update(cx, |f, cx| f.set_value(String::new(), cx));
-        self.report(format!("已添加审阅词「{t}」"), cx);
-    }
-    pub(super) fn delete_review_term(&mut self, i: usize, cx: &mut Context<Self>) {
-        if i < self.processing.review_terms.len() {
-            self.processing.review_terms.remove(i);
-            self.processing.review_count = None;
-            self.processing.term_page = self
-                .processing
-                .term_page
-                .min(self.processing.review_terms.len().saturating_sub(1) / 8);
-            self.settings_changed(cx);
-        }
-    }
-    /// 手工新增替换对（错=正），解析同导入格式。
-    pub(super) fn add_review_pair(&mut self, cx: &mut Context<Self>) {
-        let s = self.processing.pair_input.read(cx).value().to_owned();
-        let pairs = core::review::parse_pairs(&s);
-        if pairs.is_empty() {
-            self.report("请按「错=正」格式输入替换对", cx);
-            return;
-        }
-        let mut n = 0;
-        for (a, b) in pairs {
-            if !self.processing.review_pairs.iter().any(|(x, _)| *x == a) {
-                self.processing.review_pairs.push((a, b));
-                n += 1;
-            }
-        }
-        self.processing
-            .pair_input
-            .update(cx, |f, cx| f.set_value(String::new(), cx));
-        self.settings_changed(cx);
-        self.report(format!("已添加 {n} 对替换"), cx);
-    }
-    pub(super) fn delete_review_pair(&mut self, i: usize, cx: &mut Context<Self>) {
-        if i < self.processing.review_pairs.len() {
-            self.processing.review_pairs.remove(i);
-            self.processing.pair_page = self
-                .processing
-                .pair_page
-                .min(self.processing.review_pairs.len().saturating_sub(1) / 8);
-            self.settings_changed(cx);
-        }
-    }
-    /// 手工新增拼音词（拼音=汉字）。
-    pub(super) fn add_pinyin_pair(&mut self, cx: &mut Context<Self>) {
-        let s = self.processing.pinyin_input.read(cx).value().to_owned();
-        let pairs = core::review::parse_pairs(&s);
-        if pairs.is_empty() {
-            self.report("请按「dēng=灯」格式输入拼音词", cx);
-            return;
-        }
-        let mut n = 0;
-        for (a, b) in pairs {
-            if !self.processing.pinyin_pairs.iter().any(|(x, _)| *x == a) {
-                self.processing.pinyin_pairs.push((a, b));
-                n += 1;
-            }
-        }
-        self.processing
-            .pinyin_input
-            .update(cx, |f, cx| f.set_value(String::new(), cx));
-        self.settings_changed(cx);
-        self.report(format!("已添加 {n} 对拼音词"), cx);
-    }
-    pub(super) fn delete_pinyin_pair(&mut self, i: usize, cx: &mut Context<Self>) {
-        if i < self.processing.pinyin_pairs.len() {
-            self.processing.pinyin_pairs.remove(i);
-            self.processing.pinyin_page = self
-                .processing
-                .pinyin_page
-                .min(self.processing.pinyin_pairs.len().saturating_sub(1) / 8);
-            self.settings_changed(cx);
-        }
     }
     pub(super) fn export(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {
@@ -1034,6 +1100,7 @@ impl AppView {
             self.report("请先选择输出目录", cx);
             return;
         };
+        self.pending_organize_export = None;
         self.preflight_export(dir, cx);
     }
     /// 只发布当前已确认书稿到指定目录，不重复执行任何整理（导出页与
@@ -1065,15 +1132,51 @@ impl AppView {
                     converter.as_deref(),
                     &opts,
                 )?;
+                // 独立回读检查（报告 §6.4）：发布内部已校验，这里再对成品
+                // 逐项回读并把结果明确报给界面，失败即任务失败。
+                let epub = dir.join("book.epub");
+                core::verify::epub(&epub, &snapshot, &opts)?;
                 Ok(dir)
             },
             |v, dir, cx| {
-                v.record_processing("制作电子书", &format!("导出到 {}", dir.display()));
-                v.report(format!("完成：{}", dir.display()), cx);
+                v.export.last_epub = Some(dir.join("book.epub"));
+                let summary = format!(
+                    "完成：{}（EPUB 回读检查通过：元数据、目录、章节与段落）",
+                    dir.display()
+                );
+                // 统一制作结果展示（Phase 2）：导出也进入结果面板，
+                // 与整理结果共用输出目录/打开阅读器/回读说明入口。
+                let revision = v.loaded.as_ref().map_or(0, |l| l.doc.revision());
+                v.last_result = Some(workflow::OrganizeResult {
+                    lines: vec![summary.clone()],
+                    output: Some(dir),
+                    revision,
+                    committed: false,
+                });
+                v.record_processing("导出成书", &summary);
+                v.report(summary, cx);
             },
         );
     }
-    fn import(
+    /// 用系统默认阅读器打开 EPUB（报告 §6.4：导出后直接阅读成品）。
+    pub(super) fn open_epub(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "start", ""]);
+            c
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&path);
+        match cmd.spawn() {
+            Ok(_) => self.report(format!("已用系统阅读器打开：{}", path.display()), cx),
+            Err(e) => self.report(format!("打开阅读器失败：{e}"), cx),
+        }
+    }
+    pub(super) fn import(
         &mut self,
         ext: &'static str,
         apply: impl FnOnce(&mut Self, &str) -> core::Result<String> + 'static,
@@ -1139,6 +1242,9 @@ impl AppView {
             |v, s| {
                 v.processing.review_terms = core::legacy_import::parse_review_list(s);
                 v.processing.review_count = None;
+                v.processing.term_hits.clear();
+                v.processing.term_hit_page = 0;
+                v.processing.term_edit = None;
                 Ok(format!("导入 {} 个审阅词", v.processing.review_terms.len()))
             },
             cx,
@@ -1154,6 +1260,89 @@ impl AppView {
                 v.plan = plan;
                 Ok("排版方案已载入，未修改正文".into())
             },
+            cx,
+        );
+    }
+    /// 显式迁移 EasyPub config.xml（报告 §8.2）：只覆盖映射到的排版/样式项；
+    /// 分章正则不自动应用（.NET 方言，须人工确认后走分章面板）。
+    pub(super) fn import_easypub(&mut self, cx: &mut Context<Self>) {
+        self.choose(
+            rfd::AsyncFileDialog::new().add_filter("EasyPub config", &["xml"]),
+            false,
+            cx,
+            |v, path, cx| {
+                v.work(
+                    "解析 EasyPub 配置…",
+                    cx,
+                    move || Ok(text::decode_strict(&fs::read(path)?)?.0),
+                    |v, s, cx| match core::legacy_import::easypub::parse_config(&s) {
+                        Ok(cfg) => {
+                            let m = core::legacy_import::easypub_map::map_config(&cfg);
+                            v.apply_easypub_mapping(&m, cx);
+                        }
+                        Err(e) => v.report(e.to_string(), cx),
+                    },
+                );
+            },
+        );
+    }
+    /// 应用映射结果（与文件对话框解耦，供回归测试直接调用）。
+    pub(super) fn apply_easypub_mapping(
+        &mut self,
+        m: &core::legacy_import::easypub_map::EasyPubMapping,
+        cx: &mut Context<Self>,
+    ) {
+        m.apply_to_plan(&mut self.plan);
+        let (lh, fs) = m.style_overrides();
+        if lh.is_some() || fs.is_some() {
+            // 切到自定义样式：先以当前主题样式填充各自定义项，再覆盖映射值。
+            let cur = self.export_options(cx).style;
+            let set = |f: &Entity<Field>, val: String, cx: &mut Context<Self>| {
+                f.update(cx, |f, cx| f.set_value(val, cx));
+            };
+            set(
+                &self.export.custom_size,
+                cur.font_size_percent.to_string(),
+                cx,
+            );
+            set(
+                &self.export.custom_line,
+                cur.line_height_percent.to_string(),
+                cx,
+            );
+            set(
+                &self.export.custom_margin,
+                cur.margin_top_px.to_string(),
+                cx,
+            );
+            set(&self.export.custom_indent, cur.indent_em.to_string(), cx);
+            set(
+                &self.export.custom_spacing,
+                cur.paragraph_spacing_em.to_string(),
+                cx,
+            );
+            set(
+                &self.export.custom_font,
+                cur.font_family.clone().unwrap_or_default(),
+                cx,
+            );
+            self.export.theme = Theme::Custom;
+            if let Some(n) = fs {
+                set(&self.export.custom_size, n.to_string(), cx);
+            }
+            if let Some(n) = lh {
+                set(&self.export.custom_line, n.to_string(), cx);
+            }
+        }
+        self.settings_changed(cx);
+        self.report(
+            format!(
+                "EasyPub 迁移：应用 {} 项；分章正则 {} 条未应用（.NET 方言须人工确认），未映射 {} 项。{}",
+                m.mapped_keys.len(),
+                m.split_candidates.len(),
+                m.unmapped.len(),
+                m.warnings.join("；")
+            ),
             cx,
         );
     }
@@ -1190,205 +1379,6 @@ impl AppView {
         });
         self.write_json(json, "plan.json", cx);
     }
-    pub(super) fn batch_pick_inputs(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择输入文件".into(),
-            progress: None,
-        };
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let files = rfd::AsyncFileDialog::new()
-                .add_filter("TXT", &["txt"])
-                .pick_files()
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                v.task = TaskState::Idle;
-                if let Some(files) = files {
-                    v.batch.inputs = files.into_iter().map(|f| f.path().to_owned()).collect();
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    pub(super) fn batch_pick_out(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择输出目录".into(),
-            progress: None,
-        };
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let out = rfd::AsyncFileDialog::new().pick_folder().await;
-            let _ = this.update(cx, |v, cx| {
-                v.task = TaskState::Idle;
-                if let Some(f) = out {
-                    v.batch.out = Some(f.path().to_owned());
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    pub(super) fn batch_run(&mut self, cx: &mut Context<Self>) {
-        if !self.idle() {
-            return;
-        }
-        let Some(out_dir) = self.batch.out.clone() else {
-            return;
-        };
-        // 排除本次输出目录及其子目录，防止递归扫描把上一轮产物当作新输入。
-        let inputs = match core::batch::collect_inputs_with_output(
-            &self.batch.inputs,
-            self.batch.recursive,
-            &out_dir,
-        ) {
-            Ok(v) if !v.is_empty() => v,
-            Ok(_) => {
-                self.report("批处理未找到任何 TXT 输入", cx);
-                return;
-            }
-            Err(e) => {
-                self.report(e.to_string(), cx);
-                return;
-            }
-        };
-        let total = inputs.len();
-        // 会话持久化所需（报告 §10）：展开后的输入/输出/递归。
-        let session_inputs = inputs.clone();
-        let session_out = out_dir.clone();
-        let session_recursive = self.batch.recursive;
-        let job = core::batch::BatchJob {
-            inputs,
-            rules: self.rules.clone(),
-            out_dir,
-            formats: self.export.format.kinds().to_vec(),
-            export_epub: true,
-        };
-        let plan = self.plan.clone();
-        let options = self.export_options(cx);
-        let pairs = self.authorized_pairs();
-        let pinyin = self.authorized_pinyin();
-        let retry = self
-            .batch
-            .retry_field
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(0);
-        // 每次启动重置取消标志，供「取消批处理」按钮置位。
-        self.batch.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.batch.cancelling = false;
-        let cancel = self.batch.cancel.clone();
-        // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
-        let converter = self.converter_path(cx);
-        // 进度共享给后台回调；UI 定时刷新，运行中始终可见进度与取消入口。
-        let progress_state = self.batch.progress.clone();
-        *progress_state.lock().unwrap() = (0, total, String::new());
-        self.batch.running = true;
-        let control = core::batch::BatchControl {
-            pinyin,
-            cancel,
-            retries: retry,
-        };
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let Ok(keep) = this.update(cx, |v, cx| {
-                if v.batch.running {
-                    let (i, total, _) = v.batch.progress.lock().unwrap().clone();
-                    v.task = TaskState::Running {
-                        label: "批处理".into(),
-                        progress: Some((i + 1, total)),
-                    };
-                    cx.notify();
-                    true
-                } else {
-                    false
-                }
-            }) else {
-                break;
-            };
-            if !keep {
-                break;
-            }
-        })
-        .detach();
-        self.work(
-            "正在批量处理…",
-            cx,
-            move || {
-                Ok(core::batch::run_controlled(
-                    &job,
-                    converter.as_deref(),
-                    &plan,
-                    &options,
-                    pairs,
-                    &control,
-                    move |i, total, file| {
-                        *progress_state.lock().unwrap() = (i, total, file.to_owned());
-                    },
-                ))
-            },
-            move |v, reports, cx| {
-                let n = reports.iter().filter(|r| r.ok).count();
-                v.report(format!("批处理成功 {n}/{}", reports.len()), cx);
-                v.batch.reports = reports.clone();
-                // 持久化会话：关闭后可查看结果并续跑失败文件（报告 §10）。
-                let _ = core::batch::save_session(&core::batch::BatchSession {
-                    inputs: session_inputs,
-                    out_dir: session_out,
-                    recursive: session_recursive,
-                    reports,
-                });
-            },
-        );
-    }
-    /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
-    pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {
-        let failed: Vec<PathBuf> = self
-            .batch
-            .reports
-            .iter()
-            .filter(|r| !r.ok)
-            .map(|r| PathBuf::from(&r.file))
-            .collect();
-        if failed.is_empty() {
-            self.report("没有可续跑的失败文件", cx);
-            return;
-        }
-        self.batch.inputs = failed;
-        self.batch_run(cx);
-    }
-    /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
-    pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
-        self.task = TaskState::Running {
-            label: "选择目录".into(),
-            progress: None,
-        };
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let dir = rfd::AsyncFileDialog::new().pick_folder().await;
-            let _ = this.update(cx, |v, cx| {
-                v.task = TaskState::Idle;
-                if let Some(dir) = dir {
-                    v.batch.inputs.push(dir.path().to_owned());
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    /// 协作取消正在运行的批处理：当前文件处理完后不再开始新文件。
-    pub(super) fn batch_cancel(&mut self, cx: &mut Context<Self>) {
-        self.batch
-            .cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.batch.cancelling = true;
-        self.task = TaskState::Cancelling;
-        self.report("已请求取消批处理（当前文件完成后停止）", cx);
-    }
     /// 文件拖入窗口打开：仅接受 .txt / .ngproj，其余提示不支持。
     pub(super) fn drop_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ok = path
@@ -1415,9 +1405,181 @@ impl AppView {
     }
 }
 
+/// 恢复存档清理候选（纯逻辑）：入参须新→旧排序。
+/// 全局模式保留最近 keep 份；按书籍模式每本书各保留最近 keep 份，
+/// 无标题的存档按文件名（不含扩展名）归组。
+fn cleanup_paths(
+    recoveries: &[project::RecoveryInfo],
+    keep: usize,
+    per_book: bool,
+) -> Vec<PathBuf> {
+    if per_book {
+        let mut groups: std::collections::BTreeMap<String, Vec<&project::RecoveryInfo>> =
+            std::collections::BTreeMap::new();
+        for info in recoveries {
+            let title = info.title.clone().unwrap_or_else(|| {
+                info.path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            groups.entry(title).or_default().push(info);
+        }
+        // 全局新→旧，分组后组内仍保持新→旧。
+        groups
+            .values()
+            .flat_map(|g| g.iter().skip(keep).map(|i| i.path.clone()))
+            .collect()
+    } else {
+        recoveries
+            .iter()
+            .skip(keep)
+            .map(|i| i.path.clone())
+            .collect()
+    }
+}
+
+/// 可移植项目打包的纯逻辑（无 UI 依赖，可单测）：
+/// - 可嵌入插图按安全相对路径复制进包；绝对路径/含 `..` 的引用复制到 assets/
+///   并改写正文引用为包内相对路径（长引用优先替换，避免前缀误改写）；
+/// - 字体字节写入 fonts/，存档改为包内相对引用；缺失则清除引用并注明；
+/// - 清除 source_path 与手动资源基准，打开时自动定位到项目所在目录（自包含）；
+/// - 生成 打包清单.txt 记录复制/改写/缺失明细。
+fn write_package(
+    mut p: Project,
+    dest: &Path,
+    base: Option<&Path>,
+    font_bytes: Option<&[u8]>,
+) -> core::Result<String> {
+    use std::path::Component;
+    fs::create_dir_all(dest)?;
+    let inv = core::epub::image_inventory(&p.book.as_book(), base);
+    let mut copied = Vec::new();
+    let mut missing = Vec::new();
+    let mut rewrites: Vec<(String, String)> = Vec::new();
+    for (idx, (raw, ok)) in inv.iter().enumerate() {
+        if !ok {
+            missing.push(raw.clone());
+            continue;
+        }
+        let rp = Path::new(raw);
+        let src = if rp.is_absolute() {
+            rp.to_path_buf()
+        } else {
+            base.map(|b| b.join(rp)).unwrap_or_else(|| rp.to_path_buf())
+        };
+        let safe = rp.is_relative()
+            && rp
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        let rel: PathBuf = if safe {
+            rp.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .collect()
+        } else {
+            let fname = rp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".into());
+            Path::new("assets").join(format!("{idx}-{fname}"))
+        };
+        let target = dest.join(&rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &target)?;
+        let rel_str = rel.to_string_lossy().into_owned();
+        if rel_str != *raw {
+            rewrites.push((raw.clone(), rel_str.clone()));
+        }
+        copied.push(format!("{raw} → {rel_str}"));
+    }
+    rewrites.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    for ch in &mut p.book.chapters {
+        for (from, to) in &rewrites {
+            if ch.body.contains(from.as_str()) {
+                ch.body = ch.body.replace(from.as_str(), to);
+            }
+        }
+    }
+    let mut font_note = "无字体".to_owned();
+    if let Some(fp) = p.extras.font_path.clone() {
+        if let Some(bytes) = font_bytes {
+            let fname = Path::new(&fp)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "font.ttf".into());
+            let rel = format!("fonts/{fname}");
+            fs::create_dir_all(dest.join("fonts"))?;
+            fs::write(dest.join(&rel), bytes)?;
+            p.extras.font_path = Some(rel.clone());
+            font_note = format!("已打包 {rel}");
+        } else {
+            p.extras.font_path = None;
+            font_note = "字体文件缺失，未打包（嵌入已停用）".into();
+        }
+    }
+    p.source_path = None;
+    p.extras.resource_base = None;
+    let name: String = p
+        .book
+        .title
+        .chars()
+        .map(|c| {
+            if "\\/:*?\"<>|".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim();
+    let name = if name.is_empty() { "book" } else { name };
+    let proj = dest.join(format!("{name}.ngproj"));
+    p.save(&proj)?;
+    let mut manifest = format!(
+        "Novel-Genius 可移植项目打包清单\n项目：{}\n插图（{} 项）：\n",
+        proj.display(),
+        copied.len()
+    );
+    for line in &copied {
+        manifest.push_str(&format!("  {line}\n"));
+    }
+    manifest.push_str(&format!("字体：{font_note}\n"));
+    if !missing.is_empty() {
+        manifest.push_str(&format!(
+            "缺失/不可嵌入插图（{} 项，正文引用保留字面）：\n",
+            missing.len()
+        ));
+        for m in &missing {
+            manifest.push_str(&format!("  {m}\n"));
+        }
+    }
+    fs::write(dest.join("打包清单.txt"), manifest)?;
+    Ok(format!(
+        "已打包到 {}：插图复制 {} 项、缺失 {} 项；字体：{font_note}；详见 打包清单.txt",
+        dest.display(),
+        copied.len(),
+        missing.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NG-012 #12：显式关闭的内嵌开关在重载后保持关闭（四种组合全覆盖）。
+    #[test]
+    fn embed_font_on_load_respects_explicit_choice() {
+        assert!(!embed_font_on_load(Some(false), true));
+        assert!(!embed_font_on_load(Some(false), false));
+        assert!(embed_font_on_load(Some(true), false));
+        assert!(embed_font_on_load(Some(true), true));
+        // 旧存档无字段：有字体即内嵌，无字体不内嵌。
+        assert!(embed_font_on_load(None, true));
+        assert!(!embed_font_on_load(None, false));
+    }
 
     #[test]
     fn manual_txt_encoding_is_strict_and_preserves_source_metadata() {
@@ -1442,6 +1604,184 @@ mod tests {
         let bytes = b"\xEF\xBB\xBFtxt";
         assert!(parse_txt(path, bytes, Some(Encoding::Big5)).is_err());
         assert_eq!(parse_txt(path, bytes, None).unwrap().book.to_text(), "txt");
+    }
+
+    fn info(path: &str, title: Option<&str>) -> project::RecoveryInfo {
+        project::RecoveryInfo {
+            path: PathBuf::from(path),
+            title: title.map(str::to_owned),
+            modified: None,
+            bytes: 0,
+        }
+    }
+
+    #[test]
+    fn cleanup_paths_global_and_per_book_retention() {
+        // 新→旧：书A 3 份、书B 2 份、无标题 1 份。
+        let list = vec![
+            info("/r/a1.ngproj", Some("书A")),
+            info("/r/b1.ngproj", Some("书B")),
+            info("/r/a2.ngproj", Some("书A")),
+            info("/r/a3.ngproj", Some("书A")),
+            info("/r/b2.ngproj", Some("书B")),
+            info("/r/recovery-x.ngproj", None),
+        ];
+        // 全局保留 2 份：只留最新的 a1、b1。
+        let old = cleanup_paths(&list, 2, false);
+        assert_eq!(old.len(), 4);
+        assert!(!old.contains(&PathBuf::from("/r/a1.ngproj")));
+        assert!(!old.contains(&PathBuf::from("/r/b1.ngproj")));
+        // 按书籍各保留 2 份：书A 删 a3，书B 全留，无标题按文件名归组全留。
+        let old = cleanup_paths(&list, 2, true);
+        assert_eq!(old, vec![PathBuf::from("/r/a3.ngproj")]);
+        // 每书保留 5 份时无可清理；全局保留 6 份（全部）时无可清理。
+        assert!(cleanup_paths(&list, 5, true).is_empty());
+        assert!(cleanup_paths(&list, 6, false).is_empty());
+    }
+
+    #[test]
+    fn write_package_is_self_contained_and_rewrites_unsafe_refs() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        // 素材：安全相对路径 pic/a.png、越界 ../up.png、绝对路径 abs.png、缺失 gone.png。
+        // 基准目录取 src/base，使 ../up.png 恰好解析到 src/up.png。
+        let base = src.path().join("base");
+        fs::create_dir_all(base.join("pic")).unwrap();
+        fs::write(base.join("pic/a.png"), b"png-a").unwrap();
+        fs::write(src.path().join("up.png"), b"png-up").unwrap();
+        fs::write(src.path().join("abs.png"), b"png-abs").unwrap();
+        let abs = src.path().join("abs.png").display().to_string();
+        let text =
+            format!("第1章 起\n![A](pic/a.png)\n![U](../up.png)\n![X]({abs})\n![G](gone.png)\n");
+        let book = OwnedBook::from_text(&text, "书/名:*?", None, None).unwrap();
+        let mut p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            Some(Path::new("/源/书.txt")),
+        );
+        p.extras.font_path = Some("/旧机器/font.ttf".into());
+        p.extras.resource_base = Some("/旧机器/素材".into());
+        let summary = write_package(p, dest.path(), Some(&base), Some(b"font-bytes")).unwrap();
+        assert!(summary.contains("缺失 1 项"), "{summary}");
+        // 文件名净化：非法字符替换为下划线。
+        let proj = dest.path().join("书_名___.ngproj");
+        assert!(proj.is_file(), "{}", proj.display());
+        // 安全相对路径原样保留；越界/绝对引用进 assets/ 并改写正文。
+        assert_eq!(fs::read(dest.path().join("pic/a.png")).unwrap(), b"png-a");
+        let loaded = Project::load(&proj).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("![A](pic/a.png)"), "{body}");
+        assert!(!body.contains("../up.png"), "{body}");
+        assert!(!body.contains(&abs), "{body}");
+        assert!(body.contains("![G](gone.png)"), "缺失引用保留字面：{body}");
+        let assets: Vec<_> = fs::read_dir(dest.path().join("assets"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(assets.len(), 2, "{assets:?}");
+        for a in &assets {
+            assert!(body.contains(&a.file_name().unwrap().to_string_lossy().into_owned()));
+        }
+        // 字体进 fonts/ 并改为包内相对引用；自包含：无源路径、无手动基准。
+        assert_eq!(
+            fs::read(dest.path().join("fonts/font.ttf")).unwrap(),
+            b"font-bytes"
+        );
+        assert_eq!(loaded.extras.font_path.as_deref(), Some("fonts/font.ttf"));
+        assert!(loaded.source_path.is_none());
+        assert!(loaded.extras.resource_base.is_none());
+        // 打包后的项目以包目录为基准可解析全部插图（除缺失项）。
+        let missing = core::epub::missing_images(&loaded.book.as_book(), Some(dest.path()));
+        assert_eq!(missing, vec!["gone.png".to_owned()]);
+        let manifest = fs::read_to_string(dest.path().join("打包清单.txt")).unwrap();
+        assert!(manifest.contains("gone.png"));
+        assert!(manifest.contains("fonts/font.ttf"));
+    }
+
+    /// NG-012 #11：同名插图在不同目录互不覆盖——安全相对路径保留目录结构分别复制；
+    /// 越界引用的同名文件按出现序号前缀进 assets/，避免文件名碰撞。
+    #[test]
+    fn write_package_keeps_same_name_images_in_different_dirs() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let base = src.path().join("base");
+        fs::create_dir_all(base.join("a")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        fs::create_dir_all(src.path().join("x")).unwrap();
+        fs::create_dir_all(src.path().join("y")).unwrap();
+        fs::write(base.join("a/pic.png"), b"png-A").unwrap();
+        fs::write(base.join("b/pic.png"), b"png-B").unwrap();
+        fs::write(src.path().join("x/pic.png"), b"png-X").unwrap();
+        fs::write(src.path().join("y/pic.png"), b"png-Y").unwrap();
+        let text =
+            "第1章 起\n![A](a/pic.png)\n![B](b/pic.png)\n![X](../x/pic.png)\n![Y](../y/pic.png)\n";
+        let book = OwnedBook::from_text(text, "同名书", None, None).unwrap();
+        let p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            None,
+        );
+        write_package(p, dest.path(), Some(&base), None).unwrap();
+        // 安全相对路径：目录结构保留，同名片分别落位、字节互不串扰。
+        assert_eq!(fs::read(dest.path().join("a/pic.png")).unwrap(), b"png-A");
+        assert_eq!(fs::read(dest.path().join("b/pic.png")).unwrap(), b"png-B");
+        // 越界同名引用：按出现序号前缀进 assets/，不碰撞。
+        assert_eq!(
+            fs::read(dest.path().join("assets/2-pic.png")).unwrap(),
+            b"png-X"
+        );
+        assert_eq!(
+            fs::read(dest.path().join("assets/3-pic.png")).unwrap(),
+            b"png-Y"
+        );
+        let proj = dest.path().join("同名书.ngproj");
+        let loaded = Project::load(&proj).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("![A](a/pic.png)"), "{body}");
+        assert!(body.contains("![B](b/pic.png)"), "{body}");
+        assert!(body.contains("assets/2-pic.png"), "{body}");
+        assert!(body.contains("assets/3-pic.png"), "{body}");
+        assert!(
+            !body.contains("../x/pic.png") && !body.contains("../y/pic.png"),
+            "{body}"
+        );
+        // 打包后以包目录为基准可解析全部插图。
+        assert!(core::epub::missing_images(&loaded.book.as_book(), Some(dest.path())).is_empty());
+    }
+
+    #[test]
+    fn write_package_without_font_clears_missing_font_reference() {
+        let dest = tempfile::tempdir().unwrap();
+        let book = OwnedBook::from_text("第1章 起\n正文\n", "书", None, None).unwrap();
+        let mut p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            None,
+        );
+        p.extras.font_path = Some("/不存在/font.ttf".into());
+        let summary = write_package(p, dest.path(), None, None).unwrap();
+        assert!(summary.contains("字体文件缺失"), "{summary}");
+        let loaded = Project::load(&dest.path().join("书.ngproj")).unwrap();
+        assert!(loaded.extras.font_path.is_none());
+        assert!(!dest.path().join("fonts").exists());
     }
 
     #[test]

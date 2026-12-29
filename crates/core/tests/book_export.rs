@@ -177,7 +177,9 @@ fn bad_input_is_not_published_and_missing_converter_keeps_epub() {
     let warnings = String::from_utf8_lossy(&res.stderr);
     assert!(warnings.contains("U+200B"));
     assert!(warnings.contains("--author") && warnings.contains("Unknown"));
-    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    // P1-06：单本发布也写输出目录标记，防止后续批处理把产物当输入。
+    assert!(out.join(".novel-genius-output.json").is_file());
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 4);
     assert_eq!(fs::read_to_string(out.join("book.txt")).unwrap(), text);
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();

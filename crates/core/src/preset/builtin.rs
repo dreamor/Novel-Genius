@@ -135,6 +135,27 @@ pub fn builtin_presets() -> &'static [BuiltInPreset] {
     })
 }
 
+static NG_PRESETS: OnceLock<Vec<BuiltInPreset>> = OnceLock::new();
+
+/// Novel-Genius 逐项核实后补全的预设（编号 33 起，报告 §8.1/第四阶段）。
+/// 默认高亮（非破坏），草案正则按名称语义校准；与帮助文档预设分离，
+/// 不改变 `catalog` 的 help_doc 同名判定（后者仅标记原工具帮助文档同名项）。
+pub fn ng_presets() -> &'static [BuiltInPreset] {
+    NG_PRESETS.get_or_init(|| {
+        let raw = include_str!("data/ng_presets.json");
+        let file: PresetFile = serde_json::from_str(raw).expect("补全预设 JSON 解析失败");
+        file.presets
+    })
+}
+
+/// 帮助文档预设 + 核实补全预设（编号 2–51）。规则库默认载入此全集。
+pub fn all_presets() -> Vec<&'static BuiltInPreset> {
+    builtin_presets()
+        .iter()
+        .chain(ng_presets().iter())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +379,127 @@ mod tests {
     fn period_split_32() {
         transform(32, "甲说。乙说。", "甲说。\n乙说。\n");
         transform(32, "甲。”乙。’丙。’”丁！", "甲。”\n乙。’\n丙。’”\n丁！");
+    }
+
+    // ---- 核实补全预设（编号 33–51，报告 §8.1/第四阶段）----
+
+    fn ng(id: u32) -> &'static BuiltInPreset {
+        ng_presets().iter().find(|p| p.id == id).unwrap()
+    }
+
+    fn ng_hits(id: u32, args: &[&str], src: &str, expected: &[&str]) {
+        let p = ng(id);
+        let rule = if args.is_empty() {
+            p.try_to_rule().unwrap()
+        } else {
+            p.instantiate(args).unwrap()
+        };
+        assert_eq!(rule.mode, Mode::Highlight, "ng#{id}");
+        let cr = rule.compile().unwrap();
+        let ranges = cr.find_ranges(src).unwrap();
+        let found: Vec<_> = ranges.iter().map(|r| &src[r.start..r.end]).collect();
+        assert_eq!(found, expected, "ng#{id}");
+        // 高亮非破坏：apply 原样返回。
+        assert_eq!(cr.apply(src).unwrap(), src, "ng#{id}");
+    }
+
+    #[test]
+    fn ng_inventory_and_native_lf() {
+        let ps = ng_presets();
+        assert!(ps.iter().map(|p| p.id).eq(33..=51));
+        for p in ps {
+            assert_eq!(p.is_template(), p.id == 51, "ng#{}", p.id);
+            assert_eq!(p.mode, "highlight", "ng#{}", p.id);
+            assert!(!p.pattern.contains(r"\r") && !p.pattern.contains('\r'));
+        }
+        // 与帮助文档预设编号不重叠；全集为两者之并。
+        assert!(builtin_presets().iter().all(|p| p.id < 33));
+        assert_eq!(all_presets().len(), builtin_presets().len() + ps.len());
+    }
+
+    #[test]
+    fn ng_site_ads_and_separator() {
+        ng_hits(33, &[], "正文云轩阁广告\n云轩阁", &["云轩阁", "云轩阁"]);
+        ng_hits(34, &[], "UU书盟出品", &["UU书盟"]);
+        ng_hits(35, &[], "小说txt天堂", &["小说txt天堂"]);
+        ng_hits(
+            36,
+            &[],
+            "正文\n---\n　＝＝＝　\n- -\n*****",
+            &["---", "　＝＝＝　", "*****"],
+        );
+    }
+
+    #[test]
+    fn ng_long_paragraph_and_missing_punct() {
+        ng_hits(
+            37,
+            &[],
+            "l1\nl2\nl3\nl4\nl5\nl6\n\n短\n",
+            &["l1\nl2\nl3\nl4\nl5\nl6"],
+        );
+        let long = "中".repeat(40);
+        let short = "中".repeat(39);
+        ng_hits(38, &[], &format!("{long}，{short}"), &[&long]);
+        // PCRE2 \p{Han} 按 Script_Extensions 会含 。《》；严格汉字类须排除。
+        let broken = format!("{}。{}", "中".repeat(25), "中".repeat(25));
+        ng_hits(38, &[], &broken, &[]);
+    }
+
+    #[test]
+    fn ng_chapter_suffix_gaps() {
+        ng_hits(39, &[], "第一\n第一章\n第二\n第1节", &["第一", "第二"]);
+        ng_hits(40, &[], "一章\n第一章\n二节", &["一章", "二节"]);
+    }
+
+    #[test]
+    fn ng_reduplication_and_line_end() {
+        ng_hits(
+            41,
+            &[],
+            "研究研究\n打扫打扫\n天天\n。。。。",
+            &["研究研究", "打扫打扫"],
+        );
+        ng_hits(45, &[], "天天\n研究研究\n慢慢\n。。", &["天天", "慢慢"]);
+        ng_hits(42, &[], "甲你好。\n乙你好\nabc\n甲！", &["好", "c"]);
+        ng_hits(47, &[], "甲\n甲\n乙\n乙\n丙\n", &["甲\n甲", "乙\n乙"]);
+    }
+
+    #[test]
+    fn ng_locate_marks() {
+        ng_hits(43, &[], "我的书\n跑得快\n慢慢地", &["的", "得", "地"]);
+        ng_hits(
+            44,
+            &[],
+            "《书名》正文\n　《另一本》\n正文《中间》",
+            &["《书名》", "　《另一本》"],
+        );
+        ng_hits(46, &[], "ABC正文\n　ab\nA\n甲ab", &["ABC", "　ab"]);
+        ng_hits(
+            48,
+            &[],
+            "甲.乙\n丙．丁\n甲.1\n2.乙\n甲.。\n。甲.乙",
+            &[".", "．", "."],
+        );
+        ng_hits(49, &[], "中\u{3400}文\u{20000}", &["\u{3400}", "\u{20000}"]);
+        ng_hits(50, &[], "……\n......\n…\n正文……", &["……", "......"]);
+    }
+
+    #[test]
+    fn ng_template_contains_not_contains() {
+        let p = ng(51);
+        assert_eq!(
+            p.try_to_rule().unwrap_err(),
+            PresetError::NeedsArguments(51)
+        );
+        assert!(p.instantiate(&["甲"]).is_err());
+        ng_hits(
+            51,
+            &["甲", "乙"],
+            "甲行\n甲乙行\n乙行\n丙甲行",
+            &["甲行", "丙甲行"],
+        );
+        // 参数按原文 escape：正则元字符不作解释。
+        ng_hits(51, &["a.*", "b"], "xa.*y\nxa.*yb\nxb", &["xa.*y"]);
     }
 }
