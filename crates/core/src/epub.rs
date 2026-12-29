@@ -55,19 +55,25 @@ const ILLUSTRATION_CSS: &str = ".illustration { text-align: center; margin: 1em 
 .illustration img, p img { max-width: 100%; height: auto; }
 ";
 
-/// 正文插图引用：`![描述](路径)`。描述可空，路径不含空白与右括号。
+/// 正文插图引用：`![描述](路径)`。描述可空；路径可含空格（P0-05），
+/// 不含换行与右括号，首尾空白在使用处去除。
 static IMAGE_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").unwrap());
+    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)\n]+)\)").unwrap());
 
 /// 行内安全子集：插图引用、白名单成对强调标签（无属性、内层无 `<`）、`<br>`。
 /// 组 1/2=插图 alt/path；组 3/4/5=开标签/内层/闭标签；其余为 br。
 /// 白名单外标签、带属性标签、不配对标签一律 XML 转义为字面（保 EPUB well-formed）。
 static INLINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"!\[([^\]]*)\]\(([^)\s]+)\)|<(em|strong|b|i|sub|sup)>([^<]*)</(em|strong|b|i|sub|sup)>|<br\s*/?>",
+        r"!\[([^\]]*)\]\(([^)\n]+)\)|<(em|strong|b|i|sub|sup)>([^<]*)</(em|strong|b|i|sub|sup)>|<br\s*/?>",
     )
     .unwrap()
 });
+
+/// 插图路径统一去除首尾空白：收集、清单与行内渲染共用同一键（P0-05）。
+fn ref_path<'t>(cap: &regex::Captures<'t>) -> &'t str {
+    cap.get(2).unwrap().as_str().trim()
+}
 
 /// 白名单成对标签名（与 INLINE 组 3/5 一致）。
 const HTML_TAGS: [&str; 6] = ["em", "strong", "b", "i", "sub", "sup"];
@@ -109,7 +115,10 @@ pub(crate) fn collect_images(book: &Book<'_>, base: Option<&Path>) -> Images {
     for chapter in &book.chapters {
         let body: &str = chapter.body;
         for cap in IMAGE_REF.captures_iter(body) {
-            let raw = cap.get(2).unwrap().as_str();
+            let raw = ref_path(&cap);
+            if raw.is_empty() {
+                continue;
+            }
             if images.by_path.contains_key(raw) || images.missing.iter().any(|m| m == raw) {
                 continue;
             }
@@ -162,8 +171,8 @@ pub fn image_inventory(book: &Book<'_>, base: Option<&Path>) -> Vec<(String, boo
     let mut out = Vec::new();
     for chapter in &book.chapters {
         for cap in IMAGE_REF.captures_iter(chapter.body) {
-            let raw = cap.get(2).unwrap().as_str();
-            if !seen.insert(raw.to_owned()) {
+            let raw = ref_path(&cap);
+            if raw.is_empty() || !seen.insert(raw.to_owned()) {
                 continue;
             }
             let path = Path::new(raw);
@@ -202,7 +211,7 @@ pub(crate) fn line_segments(line: &str, images: &Images) -> Vec<Segment> {
             segs.push(Segment::Text(line[last..m.start()].to_owned()));
         }
         if let Some(path) = cap.get(2) {
-            let raw = path.as_str();
+            let raw = path.as_str().trim();
             let alt = cap.get(1).unwrap().as_str();
             if let Some(&idx) = images.by_path.get(raw) {
                 segs.push(Segment::Img {
@@ -284,7 +293,7 @@ pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<Expe
 }
 
 /// EPUB 包版本。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum EpubVersion {
     /// EPUB 2.0.1：OPF 2.0 + NCX + guide（旧版行为）。
     #[default]
@@ -294,7 +303,7 @@ pub enum EpubVersion {
 }
 
 /// 封面来源：文字封面（书名/作者排印）或整幅图片。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Cover {
     /// 文字封面，与旧版一致。
     #[default]
@@ -304,7 +313,8 @@ pub enum Cover {
 }
 
 /// 导出选项。默认即旧版 EPUB2 行为。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ExportOptions {
     /// 包版本。
     pub version: EpubVersion,
@@ -1529,6 +1539,37 @@ mod tests {
             missing_images(&book, None),
             vec!["有.png", "缺.png", "空.png", "图.webp"]
         );
+    }
+
+    /// P0-05 回归：路径含空格的插图引用可识别、可嵌入、可渲染。
+    #[test]
+    fn image_paths_with_spaces_are_recognized_and_embedded() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("图片 1.png"), b"png-bytes").unwrap();
+        let owned = crate::model::OwnedBook::from_text(
+            "第1章\n![插图](图片 1.png)\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let book = owned.as_book();
+        let images = collect_images(&book, Some(tmp.path()));
+        assert_eq!(images.items.len(), 1);
+        assert!(images.missing.is_empty());
+        assert!(images.by_path.contains_key("图片 1.png"));
+        let segs = line_segments("![插图](图片 1.png)", &images);
+        assert!(matches!(segs.as_slice(), [Segment::Img { alt, .. }] if alt == "插图"));
+        // 首尾空白不影响解析（同一键）。
+        let owned = crate::model::OwnedBook::from_text(
+            "第1章\n![插图]( 图片 1.png )\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let book = owned.as_book();
+        assert!(missing_images(&book, Some(tmp.path())).is_empty());
     }
 
     #[test]

@@ -167,13 +167,23 @@ impl Document {
     }
 
     /// 提交显式结构操作或已映射的全文编辑，不重新推断标题或分章。
-    pub fn commit(&mut self, expected: u64, next: OwnedBook) -> Result<bool> {
+    /// 统一兜底：非末章补齐边界换行（P1-02），重复稳定 ID 拒绝提交（P0-03）。
+    pub fn commit(&mut self, expected: u64, mut next: OwnedBook) -> Result<bool> {
         if expected != self.revision {
             return Err(Error::Edit("文档已变化，请重新预览".into()));
         }
         if next.chapters.is_empty() {
             return Err(Error::Book("至少保留一个章节".into()));
         }
+        let mut ids = std::collections::HashSet::new();
+        if next
+            .chapters
+            .iter()
+            .any(|c| c.id != 0 && !ids.insert(c.id))
+        {
+            return Err(Error::Book("章节稳定 ID 重复，请重新加载项目修复".into()));
+        }
+        next.protect_boundaries();
         let mut patches = Vec::new();
         if self.book.title != next.title || self.book.author != next.author {
             patches.push(Patch::BookInfo(next.title, next.author));

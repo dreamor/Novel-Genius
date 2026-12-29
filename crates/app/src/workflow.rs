@@ -1,7 +1,7 @@
 //! 全文替换、规则及章节操作都先生成独立快照，确认时只提交一次。
 use super::panels::{button, clickable, note, pager, row};
 use super::*;
-use novel_genius_core::rules::{Pipeline, Rule};
+use novel_genius_core::rules::Rule;
 
 pub(super) struct Preview {
     version: u64,
@@ -10,6 +10,9 @@ pub(super) struct Preview {
     label: String,
     examples: Vec<String>,
     structural: bool,
+    /// 章节序列本身发生变化（增删/重排，按稳定 ID 序列比较，P1-01）。
+    /// 纯删除/重排时 `changed` 可为空，但仍须允许确认应用。
+    structure_changed: bool,
     skipped: std::collections::BTreeMap<usize, core::model::OwnedChapter>,
     metadata_changed: bool,
     selected_before: usize,
@@ -88,11 +91,14 @@ impl Preview {
             })
             .map(|(i, _)| i)
             .collect();
+        let old_ids: Vec<u64> = old.iter().map(|c| c.id).collect();
+        let new_ids: Vec<u64> = next.chapters.iter().map(|c| c.id).collect();
         Self {
             version: current.revision(),
             metadata_changed: current.book().title != next.title
                 || current.book().author != next.author,
             structural: structural || old.len() != next.chapters.len(),
+            structure_changed: old_ids != new_ids,
             next,
             changed,
             label,
@@ -245,12 +251,15 @@ pub(crate) fn result_undo_available(result: &OrganizeResult, doc: &Document, idl
 
 /// 一次成功提交整理的配置快照。书稿仍处于该修订且配置完全相同时，
 /// 再次执行整理类操作先征求确认——用户自定义规则不一定幂等（甲→甲乙）。
+/// P1-08：只比较**实际执行**的配置指纹（已启用规则/已授权词对），
+/// 改动未启用的规则定义不会使防护失效；指纹随项目存档跨重启保留。
 pub(crate) struct OrganizeRecord {
     pub revision: u64,
-    pub plan: Plan,
-    pub rules: RuleLibrary,
-    pub pairs: Vec<(String, String)>,
-    pub pinyin: Vec<(String, String)>,
+    pub fingerprint: String,
+    /// 整理完成时间（Unix 秒），随项目 extras 持久化。
+    pub at: u64,
+    /// 整理摘要（章数/规则命中概况），随项目 extras 持久化。
+    pub detail: String,
 }
 
 impl OrganizeRecord {
@@ -263,10 +272,8 @@ impl OrganizeRecord {
         pinyin: &[(String, String)],
     ) -> bool {
         self.revision == doc.revision()
-            && &self.plan == plan
-            && &self.rules == rules
-            && self.pairs == pairs
-            && self.pinyin == pinyin
+            && self.fingerprint
+                == core::service::organize_fingerprint(plan, rules, pairs, pinyin)
     }
 }
 
@@ -315,15 +322,24 @@ impl AppView {
             return;
         };
         self.show_original = false;
+        let label = preview.label.clone();
         match preview.apply(&mut l.doc) {
             Ok(true) => {
                 if let Some(mut rec) = record {
                     rec.revision = l.doc.revision();
+                    rec.detail = label;
                     self.last_organize = Some(rec);
                 }
                 self.committed("已应用，可撤销", cx)
             }
-            Ok(false) => self.report("未修改正文", cx),
+            Ok(false) => {
+                // 无正文变化也记录本次整理：配置与文档均未变，重复执行仍受防护。
+                if let Some(mut rec) = record {
+                    rec.detail = label;
+                    self.last_organize = Some(rec);
+                }
+                self.report("未修改正文", cx)
+            }
             Err(e) => self.report(e.to_string(), cx),
         }
     }
@@ -437,11 +453,14 @@ impl AppView {
                     },
                 ))
             })
+            .when(p.structure_changed && p.changed.is_empty(), |d| {
+                d.child(note("章节结构已调整（增删/重排），正文内容未变，确认后生效。"))
+            })
             .child(format!("跳过 {} 章 · 结构变更须整体确认", p.skipped.len()))
             .child(action(
                 cx,
                 "确认应用",
-                p.metadata_changed || p.changed.len() > p.skipped.len(),
+                p.metadata_changed || p.structure_changed || p.changed.len() > p.skipped.len(),
                 Self::accept,
             ))
             .child(secondary_action(cx, "放弃 / 返回", true, Self::discard));
@@ -983,9 +1002,13 @@ impl AppView {
                 n += 1;
             }
         }
+        // P0-04：词表内容变化即收回整表授权，新词不得继承旧授权直接执行。
+        if n > 0 {
+            self.processing.pinyin_enabled = false;
+        }
         self.settings_changed(cx);
         self.report(
-            format!("已加入 {n} 对拼音词（默认停用；启用后预览确认才执行）"),
+            format!("已加入 {n} 对拼音词（授权已重置；启用后预览确认才执行）"),
             cx,
         );
     }
@@ -1178,10 +1201,17 @@ impl AppView {
             legacy: false,
             group: self.rule_editor.group.read(cx).value().trim().to_owned(),
         };
+        let mut revoked = false;
         match self.rule_editor.edit_index {
             Some(i) if i < self.rules.rules.len() => {
-                entry.enabled = self.rules.rules[i].enabled;
-                entry.legacy = self.rules.rules[i].legacy;
+                let old = &self.rules.rules[i];
+                // P0-04：仅改名/分组保留原授权；表达式或替换内容变化即收回，
+                // 防止编辑后的规则继承旧的执行授权。
+                let unchanged =
+                    old.pattern == entry.pattern && old.replacement == entry.replacement;
+                revoked = old.enabled && !unchanged;
+                entry.enabled = old.enabled && unchanged;
+                entry.legacy = old.legacy;
                 self.rules.rules[i] = entry;
             }
             _ => {
@@ -1191,7 +1221,14 @@ impl AppView {
         }
         self.rule_editor.open = false;
         self.settings_changed(cx);
-        self.report("规则已保存；启用后才会参与整理", cx);
+        self.report(
+            if revoked {
+                "规则内容已修改，原启用授权已收回，请复核后重新启用"
+            } else {
+                "规则已保存；启用后才会参与整理"
+            },
+            cx,
+        );
     }
     pub(super) fn delete_rule(&mut self, i: usize, cx: &mut Context<Self>) {
         if i >= self.rules.rules.len() {
@@ -1339,6 +1376,13 @@ impl AppView {
         self.find_inner(false, cx);
     }
     fn find_inner(&mut self, keep_index: bool, cx: &mut Context<Self>) {
+        // 查找前先落当前章草稿，保证命中基于最新正文（P0-02）；组字中拒绝。
+        if self.edit_mode {
+            self.select(self.selected, cx);
+            if self.edit_mode {
+                return;
+            }
+        }
         let old_index = self.search.index;
         self.invalidate_search();
         let r = search_rule(self.search_field.read(cx).value(), None, self.use_regex);
@@ -1346,20 +1390,23 @@ impl AppView {
             return;
         };
         let book = l.doc.snapshot();
-        let current_only = self.search.current_only;
-        let current = self.selected;
+        let revision = l.doc.revision();
+        // P0-01：范围在核心查找层生效，不再全书搜索后过滤。
+        let scope = if self.search.current_only {
+            core::search::SearchScope::Chapter(self.selected)
+        } else {
+            core::search::SearchScope::All
+        };
         self.work(
             "查找中…",
             cx,
             move || {
                 let rule = r?.compile()?;
-                let mut matches = core::search::find(&book, &rule)?;
-                if current_only {
-                    matches.retain(|m| m.chapter == current);
-                }
-                Ok(matches)
+                core::search::find_scoped(&book, &rule, &scope)
             },
             move |v, matches, cx| {
+                // P0-02：命中绑定查找时的文档修订，修订变化即视为过期。
+                v.search.revision = Some(revision);
                 v.search.match_count = Some(matches.len());
                 v.search.matches = matches;
                 if v.search.matches.is_empty() {
@@ -1376,10 +1423,25 @@ impl AppView {
         );
     }
     /// 跳到第 i 处命中：选中所在章、滚动到命中行附近并更新状态栏。
+    /// P0-02：坐标必须仍在当前文档修订内有效，否则作废并提示重新查找。
     fn jump_to_match(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(m) = self.search.matches.get(i) else {
             return;
         };
+        let valid = self.loaded.as_ref().is_some_and(|l| {
+            self.search.revision == Some(l.doc.revision())
+                && l.doc.book().chapters.get(m.chapter).is_some_and(|c| {
+                    m.range.start <= m.range.end
+                        && m.range.end <= c.body.len()
+                        && c.body.is_char_boundary(m.range.start)
+                        && c.body.is_char_boundary(m.range.end)
+                })
+        });
+        if !valid {
+            self.invalidate_search();
+            self.report("正文已修改，查找结果已过期，请重新查找", cx);
+            return;
+        }
         let (chapter, start) = (m.chapter, m.range.start);
         let total = self.search.matches.len();
         self.search.index = i;
@@ -1388,10 +1450,12 @@ impl AppView {
         // 阅读区按行渲染（行高约 28px）：按命中前行数近似滚动，留 120px 上文。
         if let Some(book) = self.active() {
             if let Some(c) = book.chapters.get(chapter) {
-                let line = c.body[..start].matches('\n').count();
-                self.reading_page = line / READING_PAGE_LINES;
-                let y = px(64. + 28. * line as f32 - 120.).max(px(0.));
-                self.content_scroll.set_offset(gpui::point(px(0.), y));
+                if start <= c.body.len() && c.body.is_char_boundary(start) {
+                    let line = c.body[..start].matches('\n').count();
+                    self.reading_page = line / READING_PAGE_LINES;
+                    let y = px(64. + 28. * line as f32 - 120.).max(px(0.));
+                    self.content_scroll.set_offset(gpui::point(px(0.), y));
+                }
             }
         }
         self.report(
@@ -1547,17 +1611,35 @@ impl AppView {
             Some(self.replace_field.read(cx).value()),
             self.use_regex,
         );
+        // P0-01：替换范围与查找一致（全书正文 / 仅当前章），只改正文不碰标题；
+        // 预览逐章列出影响章与替换处数。
+        let current_only = self.search.current_only;
+        let current = self.selected;
         self.preview_job(
             move |b| {
-                let pipe = Pipeline::new().push(r?.compile()?);
-                let input = b.to_text();
-                let preview = pipe.preview_with_limits(
-                    &input,
-                    None,
-                    Some(std::time::Duration::from_secs(30)),
-                )?;
-                let next = core::document::apply_stages(&b, &preview.stages())?;
-                Ok((next, preview.summary(), preview.examples(16)))
+                let rule = r?.compile()?;
+                let scope = if current_only {
+                    core::search::SearchScope::Chapter(current)
+                } else {
+                    core::search::SearchScope::All
+                };
+                let (next, stats) = core::search::replace_scoped(&b, &rule, &scope)?;
+                let total: usize = stats.iter().map(|s| s.count).sum();
+                let scope_label = if current_only {
+                    format!("仅第 {} 章", current + 1)
+                } else {
+                    "全书正文".into()
+                };
+                let summary = format!(
+                    "{scope_label}替换 {total} 处 · 影响 {} 章（标题不参与）",
+                    stats.len()
+                );
+                let examples = stats
+                    .iter()
+                    .take(16)
+                    .map(|s| format!("第 {} 章「{}」· {} 处", s.chapter + 1, s.title, s.count))
+                    .collect();
+                Ok((next, summary, examples))
             },
             cx,
         );
@@ -1961,10 +2043,12 @@ impl AppView {
         // 本次实际执行的配置：成功提交后记入 last_organize，供重复执行防护。
         let record = OrganizeRecord {
             revision,
-            plan: plan.clone(),
-            rules: rules.clone(),
-            pairs: pairs.clone(),
-            pinyin: pinyin.clone(),
+            fingerprint: core::service::organize_fingerprint(&plan, &rules, &pairs, &pinyin),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            detail: String::new(),
         };
         let converter = self.converter_path(cx);
         self.work(
@@ -2007,6 +2091,7 @@ impl AppView {
                     Ok(true) => {
                         let mut rec = record;
                         rec.revision = l.doc.revision();
+                        rec.detail = summary.clone();
                         v.last_organize = Some(rec);
                         v.last_result = Some(OrganizeResult {
                             lines,
@@ -2020,6 +2105,10 @@ impl AppView {
                     Ok(false) => {
                         // 正文无需修改也要展示本次结果（含新输出目录），
                         // 但没有提交事务，不提供「撤销整理」。
+                        // 文档与配置均未变：同样记入 last_organize，重复执行仍受防护（NG-009）。
+                        let mut rec = record;
+                        rec.detail = summary.clone();
+                        v.last_organize = Some(rec);
                         v.last_result = Some(OrganizeResult {
                             lines,
                             output,
@@ -2137,10 +2226,9 @@ mod tests {
         doc.commit(doc.revision(), next).unwrap();
         let rec = OrganizeRecord {
             revision: doc.revision(),
-            plan: plan.clone(),
-            rules: rules.clone(),
-            pairs: vec![],
-            pinyin: vec![],
+            fingerprint: core::service::organize_fingerprint(&plan, &rules, &[], &[]),
+            at: 0,
+            detail: String::new(),
         };
         assert!(rec.matches(&doc, &plan, &rules, &[], &[]));
         // 配置变化视为新方案，允许直接执行。
@@ -2151,7 +2239,18 @@ mod tests {
         assert!(!rec.matches(&doc, &other, &rules, &[], &[]));
         assert!(!rec.matches(&doc, &plan, &rules, &[("甲".into(), "甲乙".into())], &[]));
         assert!(!rec.matches(&doc, &plan, &rules, &[], &[("dēng".into(), "灯".into())]));
-        // 文档新修订（含手工编辑/撤销）不再视为「刚执行过相同方案」。
+        // 未启用规则的内容变化不影响指纹：仍视为「刚执行过相同方案」（NG-009）。
+        let mut tweaked = rules.clone();
+        tweaked.rules.push(core::rulelib::RuleEntry {
+            name: "停用规则".into(),
+            pattern: "甲".into(),
+            replacement: Some("乙".into()),
+            enabled: false,
+            legacy: false,
+            group: String::new(),
+        });
+        assert!(rec.matches(&doc, &plan, &tweaked, &[], &[]));
+        // 文档新修订（含手动编辑/撤销）不再视为「刚执行过相同方案」。
         doc.replace_body(0, "再改\n").unwrap();
         assert!(!rec.matches(&doc, &plan, &rules, &[], &[]));
     }

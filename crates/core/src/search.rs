@@ -33,12 +33,54 @@ fn excerpt(body: &str, range: &Range<usize>) -> String {
     format!("{}【{}】{}", clip(&before), clip(&matched), clip(&after))
 }
 
-/// 按章顺序返回全部命中。空查询由调用方拒绝；编译失败原样返回引擎错误。
-pub fn find(book: &OwnedBook, rule: &CompiledRule) -> Result<Vec<SearchMatch>> {
+/// 查找/替换作用范围（P0-01）：全书正文 / 单章正文 / 章内选区。
+/// 标题始终不参与查找替换；如需改标题请使用章节改名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchScope {
+    All,
+    Chapter(usize),
+    Selection { chapter: usize, range: Range<usize> },
+}
+
+impl SearchScope {
+    fn contains(&self, chapter: usize, range: &Range<usize>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Chapter(i) => *i == chapter,
+            Self::Selection { chapter: i, range: r } => {
+                *i == chapter && range.start >= r.start && range.end <= r.end
+            }
+        }
+    }
+
+    fn chapters(&self, book: &OwnedBook) -> Vec<usize> {
+        match self {
+            Self::All => (0..book.chapters.len()).collect(),
+            Self::Chapter(i) | Self::Selection { chapter: i, .. } => {
+                if *i < book.chapters.len() {
+                    vec![*i]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+/// 按章顺序返回指定范围内的全部命中。空查询由调用方拒绝；编译失败原样返回引擎错误。
+pub fn find_scoped(
+    book: &OwnedBook,
+    rule: &CompiledRule,
+    scope: &SearchScope,
+) -> Result<Vec<SearchMatch>> {
     let mut out = Vec::new();
-    for (chapter, c) in book.chapters.iter().enumerate() {
+    for chapter in scope.chapters(book) {
+        let c = &book.chapters[chapter];
         for r in rule.find_ranges(&c.body)? {
             let range = r.start..r.end;
+            if !scope.contains(chapter, &range) {
+                continue;
+            }
             out.push(SearchMatch {
                 chapter,
                 matched: c.body[range.clone()].to_owned(),
@@ -48,6 +90,58 @@ pub fn find(book: &OwnedBook, rule: &CompiledRule) -> Result<Vec<SearchMatch>> {
         }
     }
     Ok(out)
+}
+
+/// 按章顺序返回全部命中（全书范围）。
+pub fn find(book: &OwnedBook, rule: &CompiledRule) -> Result<Vec<SearchMatch>> {
+    find_scoped(book, rule, &SearchScope::All)
+}
+
+/// 每章替换统计：供预览展示「影响哪些章、各替换多少处」（P0-01）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterReplace {
+    pub chapter: usize,
+    pub title: String,
+    pub count: usize,
+}
+
+/// 在指定范围内全部替换，返回新书与逐章统计。捕获组/模板语义与单处替换一致。
+/// 非末章末尾的结构性换行不会被替换删除（P1-02）：统一补齐边界。
+pub fn replace_scoped(
+    book: &OwnedBook,
+    rule: &CompiledRule,
+    scope: &SearchScope,
+) -> Result<(OwnedBook, Vec<ChapterReplace>)> {
+    let mut next = book.clone();
+    let mut stats = Vec::new();
+    for chapter in scope.chapters(book) {
+        let body = next.chapters[chapter].body.clone();
+        let edits: Vec<_> = rule
+            .collect_edits(&body)?
+            .into_iter()
+            .filter(|e| scope.contains(chapter, &(e.start..e.end)))
+            .collect();
+        if edits.is_empty() {
+            continue;
+        }
+        let count = edits.len();
+        let mut out = String::with_capacity(body.len());
+        let mut pos = 0;
+        for e in &edits {
+            out.push_str(&body[pos..e.start]);
+            out.push_str(&e.new);
+            pos = e.end;
+        }
+        out.push_str(&body[pos..]);
+        next.chapters[chapter].body = out;
+        stats.push(ChapterReplace {
+            chapter,
+            title: next.chapters[chapter].title.clone(),
+            count,
+        });
+    }
+    next.protect_boundaries();
+    Ok((next, stats))
 }
 
 /// 只替换指定的一处命中，捕获组/模板语义与全部替换完全一致。
@@ -71,6 +165,8 @@ pub fn replace_match(
     next.chapters[chapter]
         .body
         .replace_range(edit.start..edit.end, &edit.new);
+    // 单处替换同样不得删除非末章的结构性换行（P1-02）。
+    next.protect_boundaries();
     Ok(next)
 }
 
@@ -138,5 +234,58 @@ mod tests {
         // [123] 中的 123 仍是数字命中；删除第二处（456）。
         let next = replace_match(&next, &del, 0, ms[1].range.clone()).unwrap();
         assert_eq!(next.chapters[0].body, "甲[123]乙丙\n");
+    }
+
+    /// P0-01 回归：仅当前章查找/替换不得波及其他章。
+    #[test]
+    fn scoped_find_and_replace_respect_current_chapter() {
+        let b = book();
+        let find_rule = Rule::highlight("查找", "张三丰").compile().unwrap();
+        let scope = SearchScope::Chapter(1);
+        let ms = find_scoped(&b, &find_rule, &scope).unwrap();
+        assert_eq!(ms.len(), 2);
+        assert!(ms.iter().all(|m| m.chapter == 1));
+        let rule = Rule::replace("替换", "张三丰", "张真人").compile().unwrap();
+        let (next, stats) = replace_scoped(&b, &rule, &scope).unwrap();
+        assert_eq!(next.chapters[0].body, b.chapters[0].body);
+        assert!(!next.chapters[1].body.contains("张三丰"));
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].chapter, 1);
+        assert_eq!(stats[0].count, 2);
+        // 全书范围与逐章统计。
+        let (next, stats) = replace_scoped(&b, &rule, &SearchScope::All).unwrap();
+        assert!(!next.to_text().contains("张三丰"));
+        assert_eq!(stats.iter().map(|s| s.count).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn selection_scope_limits_matches_to_range() {
+        let b = book();
+        let find_rule = Rule::highlight("查找", "张三丰").compile().unwrap();
+        let all = find(&b, &find_rule).unwrap();
+        let sel = SearchScope::Selection {
+            chapter: 1,
+            range: all[1].range.start..all[1].range.end,
+        };
+        let ms = find_scoped(&b, &find_rule, &sel).unwrap();
+        assert_eq!(ms.len(), 1);
+        let rule = Rule::replace("替换", "张三丰", "张真人").compile().unwrap();
+        let (next, stats) = replace_scoped(&b, &rule, &sel).unwrap();
+        assert_eq!(stats[0].count, 1);
+        assert!(next.chapters[1].body.contains("张三丰说"));
+    }
+
+    /// P1-02 回归：替换删除非末章末尾换行时，结构性换行被保留。
+    #[test]
+    fn replace_keeps_structural_trailing_newline() {
+        let b = OwnedBook::from_text("第1章\n甲乙\n第2章\n丙\n", "书", None, None).unwrap();
+        let del = Rule::delete("删除", r"\n").compile().unwrap();
+        let (next, _) = replace_scoped(&b, &del, &SearchScope::Chapter(0)).unwrap();
+        assert!(next.chapters[0].body.ends_with('\n'));
+        assert!(!next.to_text().contains("甲乙第2章"));
+        let ms = find(&b, &Rule::highlight("查找", r"\n").compile().unwrap()).unwrap();
+        let last_nl = ms.iter().find(|m| m.chapter == 0).unwrap();
+        let next = replace_match(&b, &del, 0, last_nl.range.clone()).unwrap();
+        assert!(next.chapters[0].body.ends_with('\n'));
     }
 }

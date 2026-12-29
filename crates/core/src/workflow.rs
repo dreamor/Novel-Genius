@@ -12,7 +12,7 @@ use crate::{
     rules::Pipeline,
     verify, Error, Result,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 
 pub struct Workflow {
@@ -409,6 +409,74 @@ pub struct PublishProgress {
     verified: BTreeMap<&'static str, &'static str>,
 }
 
+/// 可持久化的发布进度快照（P1-05 批处理断点续跑）：跨进程恢复阶段状态，
+/// 续跑沿用同一输出目录，已完成的 TXT/EPUB/格式不重写。
+/// `txt_roundtrip` 统计不持久化（恢复后报告中为 null，不影响产物）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublishSnapshot {
+    pub dir_created: bool,
+    pub txt_checked: bool,
+    pub epub_done: bool,
+    pub formats_done: Vec<KindleFormat>,
+    pub warnings: Vec<String>,
+    pub verified: Vec<(String, String)>,
+}
+
+impl PublishProgress {
+    /// 导出当前阶段进度供持久化。
+    pub fn snapshot(&self) -> PublishSnapshot {
+        PublishSnapshot {
+            dir_created: self.dir_created,
+            txt_checked: self.txt_checked,
+            epub_done: self.epub_done,
+            formats_done: self.formats_done.clone(),
+            warnings: self.warnings.clone(),
+            verified: self
+                .verified
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    /// 从持久化快照恢复阶段进度。verified 键为静态字符串，
+    /// 未知键丢弃（只影响报告展示，不影响阶段跳过）。
+    pub fn restore(s: PublishSnapshot) -> Self {
+        let mut verified = BTreeMap::new();
+        for (k, v) in s.verified {
+            let key: Option<&'static str> = match k.as_str() {
+                "book.txt" => Some("book.txt"),
+                "book.epub" => Some("book.epub"),
+                other => match other {
+                    "book.mobi" => Some("book.mobi"),
+                    "book-legacy.mobi" => Some("book-legacy.mobi"),
+                    "book.azw3" => Some("book.azw3"),
+                    _ => None,
+                },
+            };
+            let val: &'static str = match v.as_str() {
+                "UTF-8 逐字节回读" => "UTF-8 逐字节回读",
+                "元数据、目录、章节与段落回读" => "元数据、目录、章节与段落回读",
+                "仅检查容器结构与版本" => "仅检查容器结构与版本",
+                _ => continue,
+            };
+            if let Some(key) = key {
+                verified.insert(key, val);
+            }
+        }
+        Self {
+            dir_created: s.dir_created,
+            txt_checked: s.txt_checked,
+            epub_done: s.epub_done,
+            formats_done: s.formats_done,
+            txt_roundtrip: None,
+            warnings: s.warnings,
+            verified,
+        }
+    }
+}
+
 impl Outcome {
     /// 独占新目录。转换失败也保留已发布文件并记录失败，不能将部分结果报告为成功。
     pub fn publish(
@@ -441,12 +509,18 @@ impl Outcome {
         progress: &mut PublishProgress,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
+        // 续跑时输出目录可能已被用户删除：整体重置进度，重新发布。
+        if progress.dir_created && !dir.is_dir() {
+            *progress = PublishProgress::default();
+        }
         if !progress.dir_created {
             if let Some(parent) = dir.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::create_dir(dir)?;
             progress.dir_created = true;
+            // 输出标记：批处理递归扫描据此跳过历史产物目录（P1-06）。
+            let _ = crate::batch::mark_output_dir(dir);
         }
         let result = (|| -> Result<()> {
             if !progress.txt_checked {
@@ -520,9 +594,13 @@ impl Outcome {
         })();
         let images =
             crate::epub::collect_images(&self.book.as_book(), options.image_base.as_deref());
+        // NG-010：embedded 只统计真正写进 EPUB 的图片；EPUB 未生成/未通过
+        // 回读时为 0。readable 单独表示「资源可读」，不与嵌入结果混淆。
+        let readable = images.items.len();
         let image_report = serde_json::json!({
-            "expected": images.items.len() + images.missing.len(),
-            "embedded": images.items.len(),
+            "expected": readable + images.missing.len(),
+            "readable": readable,
+            "embedded": if progress.epub_done { readable } else { 0 },
             "missing": images.missing,
         });
         let json = serde_json::json!({
@@ -622,6 +700,40 @@ mod tests {
         );
     }
 
+    /// NG-010 回归：资源可读但 EPUB 未生成时，embedded 必须为 0。
+    #[test]
+    fn report_embedded_is_zero_when_epub_not_generated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("books");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("image.png"), b"png-bytes").unwrap();
+        let book = OwnedBook::from_text("第1章\n![插图](image.png)\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let opts = ExportOptions {
+            image_base: Some(src),
+            ..ExportOptions::default()
+        };
+        // 预先占用 book.epub 路径（目录），使 EPUB 写入必然失败。
+        let dir = tmp.path().join("out");
+        fs::create_dir_all(dir.join("book.epub")).unwrap();
+        let mut progress = PublishProgress {
+            dir_created: true,
+            ..PublishProgress::default()
+        };
+        let err = outcome
+            .publish_staged(&dir, &[], None, &opts, &mut progress, None)
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["images"]["readable"], 1);
+        assert_eq!(report["images"]["embedded"], 0);
+    }
+
     #[test]
     fn publish_staged_resumes_without_repeating_finished_stages() {
         let tmp = tempfile::tempdir().unwrap();
@@ -663,7 +775,7 @@ mod tests {
                 .unwrap(),
             txt_mtime
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3); // 仅 txt/epub/report，转换临时文件已清理
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4); // txt/epub/report/输出标记，转换临时文件已清理
         let report: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
         assert_eq!(report["ok"], false);

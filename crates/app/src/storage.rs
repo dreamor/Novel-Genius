@@ -205,7 +205,7 @@ impl AppView {
                 v.rule_editor
                     .search
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
-                v.processing.review_terms.clear();
+                v.processing.review_terms = p.extras.review_terms.clone();
                 v.sandbox_out.clear();
                 // 恢复工作现场：封面/字体/主题/导出配置与词对定义。
                 // 执行授权不随存档恢复：词对/拼音与规则一样默认停用。
@@ -227,7 +227,11 @@ impl AppView {
                     .font_path
                     .as_ref()
                     .and_then(|path| fs::read(path).ok());
-                v.export.embed_font = v.export.font_bytes.is_some();
+                // 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」。
+                v.export.embed_font = p
+                    .extras
+                    .embed_font
+                    .unwrap_or(v.export.font_bytes.is_some());
                 v.export.font_label = match (&v.export.font_bytes, &v.export.font_path) {
                     (Some(_), Some(path)) => Path::new(path)
                         .file_name()
@@ -283,7 +287,18 @@ impl AppView {
                 v.audit.clear_results();
                 v.audit.whitelist = p.extras.audit_whitelist.clone();
                 v.last_result = None;
-                v.last_organize = None;
+                // 恢复最近整理戳：绑定到加载后文档的初始修订（Document::new 从 0 起），
+                // 配置指纹一致时重复执行防护跨会话生效（NG-009）。
+                v.last_organize =
+                    p.extras
+                        .last_organize
+                        .as_ref()
+                        .map(|s| workflow::OrganizeRecord {
+                            revision: 0,
+                            fingerprint: s.fingerprint.clone(),
+                            at: s.at,
+                            detail: s.detail.clone(),
+                        });
                 v.rerun_prompt = None;
                 v.export.check = None;
                 v.chapter_additional
@@ -432,6 +447,14 @@ impl AppView {
             .to_owned(),
         );
         p.extras.history = self.project.history.clone();
+        // 审阅词清单、字体内嵌开关与最近整理戳随项目持久化（P1-04 / NG-009）。
+        p.extras.review_terms = self.processing.review_terms.clone();
+        p.extras.embed_font = Some(self.export.embed_font);
+        p.extras.last_organize = self.last_organize.as_ref().map(|r| project::OrganizeStamp {
+            fingerprint: r.fingerprint.clone(),
+            at: r.at,
+            detail: r.detail.clone(),
+        });
         p.view_state = Some(serde_json::json!({
             "selected": self.selected,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
@@ -946,15 +969,20 @@ impl AppView {
                 n += 1;
             }
         }
+        // P0-04：词表内容变化即收回整表授权。
+        if n > 0 {
+            self.processing.pairs_enabled = false;
+        }
         self.processing
             .pair_input
             .update(cx, |f, cx| f.set_value(String::new(), cx));
         self.settings_changed(cx);
-        self.report(format!("已添加 {n} 对替换"), cx);
+        self.report(format!("已添加 {n} 对替换（授权已重置，须重新启用）"), cx);
     }
     pub(super) fn delete_review_pair(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.processing.review_pairs.len() {
             self.processing.review_pairs.remove(i);
+            self.processing.pairs_enabled = false;
             self.processing.pair_page = self
                 .processing
                 .pair_page
@@ -977,15 +1005,20 @@ impl AppView {
                 n += 1;
             }
         }
+        // P0-04：词表内容变化即收回整表授权。
+        if n > 0 {
+            self.processing.pinyin_enabled = false;
+        }
         self.processing
             .pinyin_input
             .update(cx, |f, cx| f.set_value(String::new(), cx));
         self.settings_changed(cx);
-        self.report(format!("已添加 {n} 对拼音词"), cx);
+        self.report(format!("已添加 {n} 对拼音词（授权已重置，须重新启用）"), cx);
     }
     pub(super) fn delete_pinyin_pair(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.processing.pinyin_pairs.len() {
             self.processing.pinyin_pairs.remove(i);
+            self.processing.pinyin_enabled = false;
             self.processing.pinyin_page = self
                 .processing
                 .pinyin_page
@@ -1221,31 +1254,113 @@ impl AppView {
         let session_inputs = inputs.clone();
         let session_out = out_dir.clone();
         let session_recursive = self.batch.recursive;
+        // 续跑优先用会话保存的执行配置；新跑则快照当前界面配置（P1-05）。
+        let resume_books = std::mem::take(&mut self.batch.resume_books);
+        let config = match self.batch.resume_config.take() {
+            Some(cfg) => cfg,
+            None => {
+                let mut options = self.export_options(cx);
+                // 字体字节不随会话落盘：只留「启用内嵌」标记，续跑按 font_path 重载。
+                if options.embed_font.is_some() {
+                    options.embed_font = Some(Vec::new());
+                }
+                core::batch::BatchConfig {
+                    plan: self.plan.clone(),
+                    rules: self.rules.clone(),
+                    pairs: self.authorized_pairs(),
+                    pinyin: self.authorized_pinyin(),
+                    formats: self.export.format.kinds().to_vec(),
+                    export_epub: true,
+                    retries: self
+                        .batch
+                        .retry_field
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap_or(0),
+                    options,
+                    converter: self.converter_path(cx),
+                    font_path: self.export.font_path.as_ref().map(PathBuf::from),
+                }
+            }
+        };
+        let plan = config.plan.clone();
+        let pairs = config.pairs.clone();
+        let pinyin = config.pinyin.clone();
+        let retry = config.retries;
+        let mut options = config.options.clone();
+        if options
+            .embed_font
+            .as_ref()
+            .is_some_and(|bytes| bytes.is_empty())
+        {
+            options.embed_font = config.font_path.as_ref().and_then(|p| fs::read(p).ok());
+        }
+        // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
+        let converter = config.converter.clone().or_else(|| self.converter_path(cx));
         let job = core::batch::BatchJob {
             inputs,
-            rules: self.rules.clone(),
+            rules: config.rules.clone(),
             out_dir,
-            formats: self.export.format.kinds().to_vec(),
+            formats: config.formats.clone(),
             export_epub: true,
         };
-        let plan = self.plan.clone();
-        let options = self.export_options(cx);
-        let pairs = self.authorized_pairs();
-        let pinyin = self.authorized_pinyin();
-        let retry = self
-            .batch
-            .retry_field
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(0);
+        // 启动即落盘一次会话：中途被杀进程也能按配置与进度续跑。
+        let _ = core::batch::save_session(&core::batch::BatchSession {
+            inputs: session_inputs.clone(),
+            out_dir: session_out.clone(),
+            recursive: session_recursive,
+            reports: Vec::new(),
+            config: Some(config.clone()),
+            books: resume_books.clone(),
+            finished: false,
+        });
+        // 逐书持久化钩子：每本书状态变化即把进度写盘，而不是整批结束才写。
+        let books_slot = self.batch.books_slot.clone();
+        let persist = {
+            let inputs = session_inputs.clone();
+            let out = session_out.clone();
+            let config = config.clone();
+            std::sync::Arc::new(move |books: &[core::batch::BookProgress]| {
+                *books_slot.lock().unwrap() = books.to_vec();
+                let reports = books
+                    .iter()
+                    .filter_map(|b| {
+                        let ok = match b.stage {
+                            core::batch::BookStage::Done => true,
+                            core::batch::BookStage::Failed
+                            | core::batch::BookStage::Cancelled => false,
+                            _ => return None,
+                        };
+                        Some(core::batch::BatchReport {
+                            file: b.file.clone(),
+                            ok,
+                            message: b.message.clone(),
+                            chapters: b.chapters,
+                        })
+                    })
+                    .collect();
+                let _ = core::batch::save_session(&core::batch::BatchSession {
+                    inputs: inputs.clone(),
+                    out_dir: out.clone(),
+                    recursive: session_recursive,
+                    reports,
+                    config: Some(config.clone()),
+                    books: books.to_vec(),
+                    finished: false,
+                });
+            })
+        };
+        let hooks = core::batch::BatchHooks {
+            resume: resume_books,
+            persist: Some(persist),
+        };
         // 每次启动重置取消标志，供「取消批处理」按钮置位。
         self.batch.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.batch.cancelling = false;
         let cancel = self.batch.cancel.clone();
-        // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
-        let converter = self.converter_path(cx);
+        let cancel_flag = cancel.clone();
         // 进度共享给后台回调；UI 定时刷新，运行中始终可见进度与取消入口。
         let progress_state = self.batch.progress.clone();
         *progress_state.lock().unwrap() = (0, total, String::new());
@@ -1261,11 +1376,14 @@ impl AppView {
                 .await;
             let Ok(keep) = this.update(cx, |v, cx| {
                 if v.batch.running {
-                    let (i, total, _) = v.batch.progress.lock().unwrap().clone();
-                    v.task = TaskState::Running {
-                        label: "批处理".into(),
-                        progress: Some((i + 1, total)),
-                    };
+                    // 取消中保持 Cancelling 阶段，不被进度定时器覆盖（报告 §2.6）。
+                    if !v.batch.cancelling {
+                        let (i, total, _) = v.batch.progress.lock().unwrap().clone();
+                        v.task = TaskState::Running {
+                            label: "批处理".into(),
+                            progress: Some((i + 1, total)),
+                        };
+                    }
                     cx.notify();
                     true
                 } else {
@@ -1283,13 +1401,14 @@ impl AppView {
             "正在批量处理…",
             cx,
             move || {
-                Ok(core::batch::run_controlled(
+                Ok(core::batch::run_controlled_with_hooks(
                     &job,
                     converter.as_deref(),
                     &plan,
                     &options,
                     pairs,
                     &control,
+                    &hooks,
                     move |i, total, file| {
                         *progress_state.lock().unwrap() = (i, total, file.to_owned());
                     },
@@ -1297,32 +1416,69 @@ impl AppView {
             },
             move |v, reports, cx| {
                 let n = reports.iter().filter(|r| r.ok).count();
-                v.report(format!("批处理成功 {n}/{}", reports.len()), cx);
+                let cancelled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
+                v.report(
+                    if cancelled {
+                        format!("批处理已取消：成功 {n}/{}", reports.len())
+                    } else {
+                        format!("批处理成功 {n}/{}", reports.len())
+                    },
+                    cx,
+                );
                 v.batch.reports = reports.clone();
-                // 持久化会话：关闭后可查看结果并续跑失败文件（报告 §10）。
+                let books = v.batch.books_slot.lock().unwrap().clone();
+                v.batch.finished = !cancelled;
+                // 持久化会话：关闭后可查看结果并按保存的配置续跑（报告 §10 / P1-05）。
                 let _ = core::batch::save_session(&core::batch::BatchSession {
                     inputs: session_inputs,
                     out_dir: session_out,
                     recursive: session_recursive,
                     reports,
+                    config: Some(config),
+                    books,
+                    finished: !cancelled,
                 });
             },
         );
     }
     /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
     pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {
-        let failed: Vec<PathBuf> = self
-            .batch
-            .reports
-            .iter()
-            .filter(|r| !r.ok)
-            .map(|r| PathBuf::from(&r.file))
-            .collect();
-        if failed.is_empty() {
-            self.report("没有可续跑的失败文件", cx);
+        if !self.idle() {
             return;
         }
-        self.batch.inputs = failed;
+        let Some(session) = core::batch::load_session() else {
+            self.report("没有可续跑的批处理会话", cx);
+            return;
+        };
+        // 旧会话无逐书进度：退回只重跑失败文件；新会话全量输入，Done 由核心跳过。
+        let (inputs, books) = if session.books.is_empty() {
+            let failed: Vec<PathBuf> = session
+                .reports
+                .iter()
+                .filter(|r| !r.ok)
+                .map(|r| PathBuf::from(&r.file))
+                .collect();
+            (failed, Vec::new())
+        } else {
+            (session.inputs.clone(), session.books.clone())
+        };
+        let resumable = !books.is_empty()
+            && books
+                .iter()
+                .any(|b| !matches!(b.stage, core::batch::BookStage::Done))
+            || books.is_empty() && !inputs.is_empty();
+        if !resumable {
+            self.report("上次批处理已全部完成，没有可续跑的文件", cx);
+            return;
+        }
+        self.batch.inputs = inputs;
+        self.batch.out = Some(session.out_dir);
+        self.batch.recursive = session.recursive;
+        self.batch.resume_books = books;
+        self.batch.resume_config = session.config;
+        if self.batch.resume_config.is_none() {
+            self.report("旧会话未保存执行配置，按当前配置续跑", cx);
+        }
         self.batch_run(cx);
     }
     /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。

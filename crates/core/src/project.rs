@@ -48,6 +48,10 @@ pub struct ProjectExtras {
     pub review_pairs: Vec<(String, String)>,
     /// 拼音→汉字确认词表定义（恢复后默认停用）。
     pub pinyin_pairs: Vec<(String, String)>,
+    /// 审阅词典词条定义（P1-04：只读扫描用，保存/恢复不丢失）。
+    pub review_terms: Vec<String>,
+    /// 嵌入字体开关（P1-04：None=旧存档，按是否已选字体推断）。
+    pub embed_font: Option<bool>,
     /// 图片封面（打包进存档，跨目录不丢失）。
     pub cover: Option<ProjectCover>,
     /// 字体文件路径（轻量引用：打开时存在才加载，缺失明确提示）。
@@ -64,6 +68,19 @@ pub struct ProjectExtras {
     pub custom_style: Option<crate::epub_style::StyleOptions>,
     /// 处理记录（报告 §2.5 ProcessingHistory），新→旧。
     pub history: Vec<ProcessingRecord>,
+    /// 最近一次成功整理的有效配置指纹（P1-08：跨重启的重复执行防护）。
+    pub last_organize: Option<OrganizeStamp>,
+}
+
+/// 一次成功整理的配置指纹与时间。指纹只覆盖**实际执行**的配置
+/// （已启用规则/已授权词对），改动未启用规则不会使防护失效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrganizeStamp {
+    pub fingerprint: String,
+    /// Unix epoch 秒。
+    pub at: u64,
+    /// 结果摘要（供界面展示）。
+    pub detail: String,
 }
 
 impl ProjectExtras {
@@ -239,8 +256,35 @@ impl Project {
 
     /// 原子保存：父目录自动创建；先写同目录临时文件再改名覆盖目标，
     /// 中途失败不损坏已有存档。允许覆盖项目文件本身。
+    /// 相对源路径在落盘前归一为基于项目目录的绝对路径（P0-05），
+    /// 避免换机器/换启动目录后资源解析漂移到进程 CWD。
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.write_temp(path)?.persist(path).map_err(|e| e.error)?;
+        let normalized;
+        let project = if self
+            .source_path
+            .as_deref()
+            .is_some_and(|s| Path::new(s).is_relative())
+        {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            let mut p = self.clone();
+            p.source_path = self.source_path.as_deref().map(|s| {
+                let joined = dir.join(s);
+                joined
+                    .canonicalize()
+                    .unwrap_or(joined)
+                    .display()
+                    .to_string()
+            });
+            normalized = p;
+            &normalized
+        } else {
+            self
+        };
+        project.write_temp(path)?.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -266,24 +310,30 @@ impl Project {
 
     /// 插图等资源的基准目录：优先使用存档记录的源 TXT 所在目录（仍存在时），
     /// 否则退回项目文件所在目录。项目另存到其他目录后，资源解析不随存档漂移。
+    /// 相对源路径以项目文件所在目录解析，绝不依赖进程当前目录（P0-05）。
     /// 桌面、CLI 与批处理共用本方法，避免同一项目在不同入口得到不同插图结果。
     pub fn resource_base(&self, project_path: &Path) -> PathBuf {
-        if let Some(dir) = self
-            .source_path
-            .as_deref()
-            .map(Path::new)
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            if dir.is_dir() {
-                return dir.to_path_buf();
-            }
-        }
-        project_path
+        let project_dir = project_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(src) = self.source_path.as_deref().map(Path::new) {
+            let src = if src.is_absolute() {
+                src.to_path_buf()
+            } else {
+                project_dir.join(src)
+            };
+            if let Some(dir) = src
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if dir.is_dir() {
+                    return dir.to_path_buf();
+                }
+            }
+        }
+        project_dir
     }
 
     /// 拼接书籍文本并按存档记录的源换行还原（LF 规范文本 → 源风格）。

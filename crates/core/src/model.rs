@@ -32,6 +32,12 @@ pub fn fresh_chapter_id() -> u64 {
     NEXT_CHAPTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 把 ID 分配器抬到 `max` 之上：加载外部存档后，新分配的 ID
+/// 不会与存档中已有的最大 ID 冲突（P0-03）。
+fn reserve_ids_above(max: u64) {
+    NEXT_CHAPTER_ID.fetch_max(max.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedBook {
     pub title: String,
@@ -348,6 +354,68 @@ impl OwnedBook {
             self.chapters.insert(insert_at + k, c);
         }
         // 非末章必须以换行结尾（原末章可能止于 EOF 无换行）。
+        self.protect_boundaries();
+        Ok(())
+    }
+
+    /// 提交前结构校验：层级合法（0–2），节（2）之前必须存在章/卷（0/1），
+    /// 且已分配的稳定 ID 不得重复（P0-03）。只读检查，不修改书籍。
+    pub fn validate_structure(&self) -> Result<()> {
+        let mut min_prev = 3u8;
+        let mut ids = std::collections::HashSet::new();
+        for (i, c) in self.chapters.iter().enumerate() {
+            if c.id != 0 && !ids.insert(c.id) {
+                return Err(Error::Book(format!(
+                    "第 {} 项「{}」的稳定 ID {} 与其他章节重复，请重新加载修复",
+                    i + 1,
+                    c.title,
+                    c.id
+                )));
+            }
+            if c.level > 2 {
+                return Err(Error::Book(format!(
+                    "第 {} 项「{}」层级 {} 非法（须为 0/1/2）",
+                    i + 1,
+                    c.title,
+                    c.level
+                )));
+            }
+            if c.level == 2 && min_prev >= 2 {
+                return Err(Error::Book(format!(
+                    "第 {} 项「{}」为节，但其前没有章/卷，目录无法嵌套",
+                    i + 1,
+                    c.title
+                )));
+            }
+            min_prev = min_prev.min(c.level);
+        }
+        Ok(())
+    }
+
+    /// 加载外部数据时修复稳定 ID：补齐未分配（0）的 ID，并把重复 ID
+    /// 重新分配（保留每组首个），同时把分配器抬到已有最大 ID 之上，
+    /// 保证后续拆分/插入不会再造出冲突 ID（P0-03）。返回修复的章节数。
+    pub fn ensure_ids(&mut self) -> usize {
+        let max = self.chapters.iter().map(|c| c.id).max().unwrap_or(0);
+        reserve_ids_above(max);
+        let mut seen = std::collections::HashSet::new();
+        let mut fixed = 0;
+        for c in &mut self.chapters {
+            if c.id == 0 || !seen.insert(c.id) {
+                c.id = fresh_chapter_id();
+                seen.insert(c.id);
+                fixed += 1;
+            }
+        }
+        fixed
+    }
+
+    /// 非末章必须以换行结尾（正文为空时补在物理标题上），避免 `to_text`
+    /// 拼接或导出时章节粘连（P1-02）。结构操作提交前统一调用。
+    pub fn protect_boundaries(&mut self) {
+        if self.chapters.len() < 2 {
+            return;
+        }
         let last = self.chapters.len() - 1;
         for i in 0..last {
             let next_crlf = self.chapters[i + 1]
@@ -372,41 +440,6 @@ impl OwnedBook {
                 }
             } else if !c.body.ends_with('\n') {
                 c.body.push_str(eol);
-            }
-        }
-        Ok(())
-    }
-
-    /// 提交前结构校验：层级合法（0–2），节（2）之前必须存在章/卷（0/1）。
-    /// 只读检查，不修改书籍；供结构操作预览确认前调用。
-    pub fn validate_structure(&self) -> Result<()> {
-        let mut min_prev = 3u8;
-        for (i, c) in self.chapters.iter().enumerate() {
-            if c.level > 2 {
-                return Err(Error::Book(format!(
-                    "第 {} 项「{}」层级 {} 非法（须为 0/1/2）",
-                    i + 1,
-                    c.title,
-                    c.level
-                )));
-            }
-            if c.level == 2 && min_prev >= 2 {
-                return Err(Error::Book(format!(
-                    "第 {} 项「{}」为节，但其前没有章/卷，目录无法嵌套",
-                    i + 1,
-                    c.title
-                )));
-            }
-            min_prev = min_prev.min(c.level);
-        }
-        Ok(())
-    }
-
-    /// 为旧存档/外部数据中未分配 ID（0）的章节补齐稳定 ID。
-    pub fn ensure_ids(&mut self) {
-        for c in &mut self.chapters {
-            if c.id == 0 {
-                c.id = fresh_chapter_id();
             }
         }
     }
@@ -706,6 +739,47 @@ mod tests {
         let existing = b.chapters[0].id;
         b.ensure_ids();
         assert_eq!(b.chapters[0].id, existing);
+    }
+
+    /// P0-03 回归：存档带既有 ID 重新加载后，拆分/插入不得再分配冲突 ID。
+    #[test]
+    fn ensure_ids_repairs_duplicates_and_reserves_counter() {
+        let mut b = OwnedBook::from_text("第1章\n甲\n第2章\n乙\n第3章\n丙\n", "书", None, None)
+            .unwrap();
+        // 模拟旧版存档：进程重启后计数器归 1，与存档 ID 冲突。
+        b.chapters[0].id = 1;
+        b.chapters[1].id = 1;
+        b.chapters[2].id = 2;
+        let fixed = b.ensure_ids();
+        assert_eq!(fixed, 1); // 重复的第二个 1 被重新分配
+        assert_eq!(b.chapters[0].id, 1);
+        let ids: std::collections::HashSet<u64> = b.chapters.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 3);
+        b.split_at_cursor(0, "甲".len()).unwrap();
+        let ids: Vec<u64> = b.chapters.iter().map(|c| c.id).collect();
+        let set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), set.len(), "拆分后 ID 仍须唯一：{ids:?}");
+        b.validate_structure().unwrap();
+    }
+
+    /// P1-02 回归：行内光标拆分后统一补边界，再改名不会粘连到上一章正文。
+    #[test]
+    fn protect_boundaries_prevents_title_adhesion_after_cursor_split() {
+        let mut b = OwnedBook::from_text("第1章\n甲乙丙丁\n", "书", None, None).unwrap();
+        b.split_at_cursor(0, "甲乙".len()).unwrap();
+        assert_eq!(b.chapters[0].body, "甲乙"); // 模型层保持原文往返
+        b.protect_boundaries();
+        b.rename(1, "第2章 新名").unwrap();
+        assert_eq!(b.chapters[0].body, "甲乙\n");
+        assert!(b.to_text().contains("甲乙\n第2章 新名\n"));
+        assert!(!b.to_text().contains("甲乙第2章"));
+    }
+
+    #[test]
+    fn validate_structure_rejects_duplicate_ids() {
+        let mut b = OwnedBook::from_text("第1章\n甲\n第2章\n乙\n", "书", None, None).unwrap();
+        b.chapters[1].id = b.chapters[0].id;
+        assert!(b.validate_structure().is_err());
     }
 
     #[test]

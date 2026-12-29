@@ -148,6 +148,8 @@ pub(crate) struct SearchState {
     pub current_only: bool,
     /// 最近一次已生效的查找词（trim 后），查询变化时作废旧结果。
     pub last_text: String,
+    /// 命中结果所属的文档修订号；正文变动后禁止按旧偏移跳转/替换（NG-002）。
+    pub revision: Option<u64>,
 }
 
 impl SearchState {
@@ -159,6 +161,7 @@ impl SearchState {
             page: 0,
             current_only: false,
             last_text: String::new(),
+            revision: None,
         }
     }
     /// 查询/正则开关变化、文档修订后调用：旧命中立即失效。
@@ -167,6 +170,7 @@ impl SearchState {
         self.matches.clear();
         self.index = 0;
         self.page = 0;
+        self.revision = None;
     }
 }
 
@@ -339,6 +343,14 @@ pub(crate) struct BatchState {
     /// 进度（已完成索引, 总数, 当前文件）：后台写入，UI 定时刷新。
     pub progress: std::sync::Arc<std::sync::Mutex<(usize, usize, String)>>,
     pub retry_field: Entity<Field>,
+    /// 最近一批的逐书进度（P1-05）：后台钩子实时写入，面板展示与续跑用。
+    pub books_slot: std::sync::Arc<std::sync::Mutex<Vec<core::batch::BookProgress>>>,
+    /// 整批是否已正常结束（false=中断/取消，可续跑）。
+    pub finished: bool,
+    /// 续跑专用：会话保存的执行配置（优先于当前界面配置）。
+    pub resume_config: Option<core::batch::BatchConfig>,
+    /// 续跑专用：会话保存的逐书进度（Done 跳过，其余沿用同一输出目录续跑）。
+    pub resume_books: Vec<core::batch::BookProgress>,
 }
 
 impl BatchState {
@@ -588,6 +600,10 @@ impl AppView {
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 progress: std::sync::Arc::new(std::sync::Mutex::new((0, 0, String::new()))),
                 retry_field: cx.new(|cx| Field::new("0".to_owned(), "失败重试次数", cx)),
+                books_slot: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                finished: true,
+                resume_config: None,
+                resume_books: Vec::new(),
             },
             input_encoding: None,
             pending_open: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -602,6 +618,8 @@ impl AppView {
             view.batch.out = Some(s.out_dir);
             view.batch.recursive = s.recursive;
             view.batch.reports = s.reports;
+            *view.batch.books_slot.lock().unwrap() = s.books;
+            view.batch.finished = s.finished;
         }
         // 编辑器光标、选区和输入法组字都会通知。只对已上屏的内容变化安排恢复存档。
         cx.observe(&view.editor, |this, editor, cx| {
