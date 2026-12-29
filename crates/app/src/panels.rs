@@ -432,6 +432,9 @@ impl AppView {
                         "重做",
                         doc.is_some_and(|d| d.can_redo()),
                         Self::redo_edit,
+                    ))
+                    .child(note(
+                        "Cmd/Ctrl+Z：非编辑态撤销整理事务，编辑态仅撤销章内草稿，输入框内撤销输入。",
                     )),
             )
             .when(!self.simple_mode, |d| {

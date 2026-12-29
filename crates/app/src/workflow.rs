@@ -724,21 +724,24 @@ impl AppView {
     }
     /// 复制阅读区选取的行范围（报告 §4.3 跨行/跨段选取复制）。
     pub(super) fn copy_read_selection(&mut self, cx: &mut Context<Self>) {
-        let Some((a, b)) = self.read_sel else {
+        let Some((s, e)) = self.read_sel else {
             return;
         };
+        if s == e {
+            return;
+        }
         let Some(c) = self.active().and_then(|bk| bk.chapters.get(self.selected)) else {
             return;
         };
-        let text: String = c
-            .body
-            .split_inclusive('\n')
-            .skip(a)
-            .take(b.saturating_sub(a) + 1)
-            .collect();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.report(format!("已复制选区（{} 行）", b.saturating_sub(a) + 1), cx);
+        // (逻辑行, 行内字节偏移) → 全章字节偏移。
+        let line_start =
+            |n: usize| -> usize { c.body.split_inclusive('\n').take(n).map(str::len).sum() };
+        let a = line_start(s.0) + s.1;
+        let b = line_start(e.0) + e.1;
+        if a < b && b <= c.body.len() {
+            let text = &c.body[a..b];
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            self.report(format!("已复制选区（{} 字符）", text.chars().count()), cx);
         }
     }
     pub(super) fn undo_edit(&mut self, cx: &mut Context<Self>) {
@@ -979,9 +982,7 @@ impl AppView {
         };
         let (chapter, line, label) = (h.chapter, h.line, h.label);
         self.select(chapter, cx);
-        self.reading_page = line.saturating_sub(1) / READING_PAGE_LINES;
-        let y = px(64. + 28. * line.saturating_sub(1) as f32 - 120.).max(px(0.));
-        self.content_scroll.set_offset(gpui::point(px(0.), y));
+        self.scroll_reading_to_line(line.saturating_sub(1));
         self.report(format!("{label} · 第 {} 章 第 {line} 行", chapter + 1), cx);
     }
     /// 忽略本次审核问题（仅从当前清单移除，不改正文、不写白名单）。
@@ -1473,14 +1474,12 @@ impl AppView {
         self.search.index = i;
         self.search.page = i / 8;
         self.select(chapter, cx);
-        // 阅读区按行渲染（行高约 28px）：按命中前行数近似滚动，留 120px 上文。
+        // 按命中前行数定位；近似落地后由布局精确校正（§6.1）。
         if let Some(book) = self.active() {
             if let Some(c) = book.chapters.get(chapter) {
                 if start <= c.body.len() && c.body.is_char_boundary(start) {
                     let line = c.body[..start].matches('\n').count();
-                    self.reading_page = line / READING_PAGE_LINES;
-                    let y = px(64. + 28. * line as f32 - 120.).max(px(0.));
-                    self.content_scroll.set_offset(gpui::point(px(0.), y));
+                    self.scroll_reading_to_line(line);
                 }
             }
         }

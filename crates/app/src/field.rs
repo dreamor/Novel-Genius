@@ -60,6 +60,8 @@ actions!(
         Copy,
         Cut,
         Paste,
+        Undo,
+        Redo,
         Confirm,
         Cancel
     ]
@@ -89,6 +91,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
+        KeyBinding::new("cmd-z", Undo, ctx),
+        KeyBinding::new("cmd-shift-z", Redo, ctx),
         KeyBinding::new("cmd-left", Home, ctx),
         KeyBinding::new("cmd-right", End, ctx),
         KeyBinding::new("cmd-shift-left", SelectHome, ctx),
@@ -100,6 +104,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("ctrl-x", Cut, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
     ]);
 }
 
@@ -180,6 +186,10 @@ pub struct Field {
     is_selecting: bool,
     /// 长文横向滚动偏移（文本相对可视区左移的量），prepaint 时跟随光标更新。
     scroll_offset: Pixels,
+    /// 输入框本地撤销/重做栈（内容 + 选区快照，上限 100 步）。
+    /// 聚焦时 Cmd/Ctrl+Z 归输入框所有，与工作区/章内撤销明确区分（报告 §6.1）。
+    undo_stack: Vec<(String, Range<usize>)>,
+    redo_stack: Vec<(String, Range<usize>)>,
 }
 
 impl Field {
@@ -198,6 +208,8 @@ impl Field {
             last_content_bounds: None,
             is_selecting: false,
             scroll_offset: px(0.),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -237,6 +249,9 @@ impl Field {
         let len = self.content.len();
         self.selected_range = len..len;
         self.scroll_offset = px(0.);
+        // 程序化同步不属于用户编辑：清空本地撤销历史。
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         cx.notify();
     }
 
@@ -356,10 +371,12 @@ impl Field {
             return;
         }
         if self.selected_range.start != self.selected_range.end {
+            self.push_undo();
             let r = self.selection_bounds();
             self.content.replace_range(r.clone(), "");
             self.selected_range = r.start..r.start;
         } else if self.selected_range.end > 0 {
+            self.push_undo();
             let end = self.selected_range.end.min(self.content.len());
             let start = prev_char_start(&self.content, end);
             self.content.replace_range(start..end, "");
@@ -373,16 +390,59 @@ impl Field {
             return;
         }
         if self.selected_range.start != self.selected_range.end {
+            self.push_undo();
             let r = self.selection_bounds();
             self.content.replace_range(r.clone(), "");
             self.selected_range = r.start..r.start;
         } else {
             let start = self.selected_range.end.min(self.content.len());
             let end = next_char_start(&self.content, start);
-            self.content.replace_range(start..end, "");
-            self.selected_range = start..start;
+            if start != end {
+                self.push_undo();
+                self.content.replace_range(start..end, "");
+                self.selected_range = start..start;
+            }
         }
         self.notify_changed(window, cx);
+    }
+
+    /// 在确认修改前记录快照；新编辑清空重做栈。
+    fn push_undo(&mut self) {
+        self.undo_stack
+            .push((self.content.clone(), self.selected_range.clone()));
+        if self.undo_stack.len() > 100 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        // 组字中撤销交给输入法；其余情况输入框拥有该快捷键。
+        if self.marked_range.is_none() {
+            if let Some((content, sel)) = self.undo_stack.pop() {
+                self.redo_stack
+                    .push((self.content.clone(), self.selected_range.clone()));
+                self.content = content;
+                let len = self.content.len();
+                self.selected_range = sel.start.min(len)..sel.end.min(len);
+                self.notify_changed(window, cx);
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_none() {
+            if let Some((content, sel)) = self.redo_stack.pop() {
+                self.undo_stack
+                    .push((self.content.clone(), self.selected_range.clone()));
+                self.content = content;
+                let len = self.content.len();
+                self.selected_range = sel.start.min(len)..sel.end.min(len);
+                self.notify_changed(window, cx);
+            }
+        }
+        cx.stop_propagation();
     }
 
     fn move_caret(
@@ -467,6 +527,9 @@ impl Field {
         if !s.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(s));
         }
+        // 输入框聚焦时复制归输入框所有：阻断冒泡，避免 AppView 的阅读区
+        // 复制快捷键随后覆盖剪贴板（报告 §6.1 复制冲突）。
+        cx.stop_propagation();
     }
 
     fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -475,12 +538,14 @@ impl Field {
         }
         let s = self.selected_string();
         if !s.is_empty() {
+            self.push_undo();
             cx.write_to_clipboard(ClipboardItem::new_string(s));
             let r = self.selection_bounds();
             self.content.replace_range(r.clone(), "");
             self.selected_range = r.start..r.start;
             self.notify_changed(window, cx);
         }
+        cx.stop_propagation();
     }
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -489,6 +554,7 @@ impl Field {
             let text = first_line(&text);
             self.replace_text_in_range(None, text, window, cx);
         }
+        cx.stop_propagation();
     }
 
     fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,6 +673,16 @@ impl EntityInputHandler for Field {
         if text.is_empty() && range.is_empty() && self.marked_range.is_none() {
             return;
         }
+        // IME 上屏回到组字前的状态才算一步撤销；普通替换记录当前状态。
+        let snapshot = self
+            .before_mark
+            .clone()
+            .unwrap_or_else(|| (self.content.clone(), self.selected_range.clone()));
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > 100 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
         self.content.replace_range(range.clone(), text);
         let caret = range.start + text.len();
         self.selected_range = caret..caret;
@@ -987,6 +1063,8 @@ impl Render for Field {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_redo))
             .on_action(cx.listener(Self::on_confirm))
             .on_action(cx.listener(Self::on_cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

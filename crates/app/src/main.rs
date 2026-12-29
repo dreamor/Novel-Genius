@@ -10,9 +10,9 @@ mod workflow;
 use editor::MultiEditor;
 use field::Field;
 use gpui::{
-    div, prelude::*, px, rgb, uniform_list, App, Bounds, ClipboardItem, Context, Entity, Focusable,
-    FontWeight, Render, ScrollStrategy, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBounds, WindowOptions,
+    div, font, prelude::*, px, rgb, uniform_list, App, Bounds, ClipboardItem, Context, Entity,
+    Focusable, FontWeight, MouseButton, MouseMoveEvent, Render, ScrollStrategy, TextRun,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use novel_genius_core::{
@@ -370,6 +370,8 @@ struct AppView {
     status: String,
     chapter_scroll: UniformListScrollHandle,
     content_scroll: gpui::ScrollHandle,
+    /// 查找/审核跳转后待精确校正的阅读区子项下标（布局完成后按真实行边界定位，§6.1）。
+    pending_search_scroll: Option<usize>,
     edit_mode: bool,
     /// 放弃未保存草稿需二次确认，防止误点丢失长时间编辑。
     discard_draft_confirm: bool,
@@ -442,9 +444,12 @@ struct AppView {
     input_encoding: Option<text::Encoding>,
     /// 阅读区当前页（超大章分页渲染）；切章重置。
     reading_page: usize,
-    /// 阅读区鼠标选取（报告 §4.3）：锚点行与选区行范围（绝对行下标，含端点）。
-    read_anchor: Option<usize>,
-    read_sel: Option<(usize, usize)>,
+    /// 阅读区鼠标选取（报告 §4.3 / §6.1）：字符级锚点与选区，
+    /// 位置为 (绝对逻辑行下标, 行内字节偏移)；支持拖选跨行/跨段。
+    read_anchor: Option<(usize, usize)>,
+    read_sel: Option<((usize, usize), (usize, usize))>,
+    /// 左键拖选进行中（松开即止）。
+    read_selecting: bool,
     /// 插图资源清单（引用, 可嵌入）；按需扫描，缺失标红。
     image_list: Vec<(String, bool)>,
     /// 平台「打开方式」(Finder Open With) 投递的文件 URL 队列；render 时排空打开。
@@ -497,6 +502,7 @@ impl AppView {
             status: "打开 TXT 或加载项目开始整理".into(),
             chapter_scroll: UniformListScrollHandle::new(),
             content_scroll: gpui::ScrollHandle::new(),
+            pending_search_scroll: None,
             preview: None,
             show_original: false,
             plan: core::automation::auto_plan(),
@@ -600,6 +606,7 @@ impl AppView {
             reading_page: 0,
             read_anchor: None,
             read_sel: None,
+            read_selecting: false,
             image_list: Vec::new(),
         };
         // 恢复上次批处理会话（报告 §10 任务列表持久化）。
@@ -886,7 +893,13 @@ impl AppView {
             self.reading_page = 0;
             self.read_anchor = None;
             self.read_sel = None;
+            self.read_selecting = false;
             self.content_scroll = gpui::ScrollHandle::new();
+            self.pending_search_scroll = None;
+            // 「仅当前章」的命中绑定旧章：切章即作废，与查询范围同步（报告 §6.1）。
+            if self.search.current_only && !self.search.matches.is_empty() {
+                self.invalidate_search();
+            }
         }
         // 单选导航（含告警跳转）同步多选集合，避免「删除选中」仍指向旧章节。
         self.selected_set = std::iter::once(self.selected).collect();
@@ -914,6 +927,76 @@ impl AppView {
                 .scroll_to_item(pos, ScrollStrategy::Center);
         }
         cx.notify();
+    }
+    /// 阅读区跳到第 line 行（0 基逻辑行）：先按行高近似落地，渲染后再按真实
+    /// 行边界精确校正（软换行长段落不再估偏，报告 §6.1 查找精准滚动）。
+    pub(crate) fn scroll_reading_to_line(&mut self, line: usize) {
+        self.reading_page = line / READING_PAGE_LINES;
+        let in_page = line % READING_PAGE_LINES;
+        // 负 offset 表示向下滚动；留 120px 上文。
+        let y = px(64. + 28. * in_page as f32 - 120.).max(px(0.));
+        self.content_scroll.set_offset(gpui::point(px(0.), -y));
+        let total_lines = self
+            .active()
+            .and_then(|b| b.chapters.get(self.selected))
+            .map_or(0, |c| c.body.split_inclusive('\n').count());
+        let pages = total_lines.div_ceil(READING_PAGE_LINES);
+        // 直接子项：0=章标题栏，其后可能有分页器，再后是逐行元素。
+        self.pending_search_scroll = Some(1 + usize::from(pages > 1) + in_page);
+    }
+    /// 窗口坐标 → 阅读区 (绝对逻辑行, 行内字节偏移)；按真实行边界与软换行
+    ///  shaping 命中，支持任意字符选取（报告 §6.1）。越界时钳到首/末行。
+    fn read_position_at(
+        &self,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+    ) -> Option<(usize, usize)> {
+        let c = self.active()?.chapters.get(self.selected)?;
+        let total_lines = c.body.split_inclusive('\n').count();
+        let pages = total_lines.div_ceil(READING_PAGE_LINES);
+        let skip = self.reading_page.min(pages.saturating_sub(1)) * READING_PAGE_LINES;
+        let header = 1 + usize::from(pages > 1);
+        let offset = self.content_scroll.offset();
+        let lines: Vec<&str> = c
+            .body
+            .split_inclusive('\n')
+            .skip(skip)
+            .take(READING_PAGE_LINES)
+            .collect();
+        let mut found = None;
+        for (li, _) in lines.iter().enumerate() {
+            let b = self.content_scroll.bounds_for_item(header + li)?;
+            if pos.y < b.bottom() + offset.y || li == lines.len() - 1 {
+                found = Some((li, b));
+                break;
+            }
+        }
+        let (li, b) = found?;
+        let line = lines[li].trim_end_matches('\n');
+        if line.is_empty() {
+            return Some((skip + li, 0));
+        }
+        let local = gpui::point(
+            pos.x - b.left() - offset.x,
+            (pos.y - b.top() - offset.y).max(px(0.)),
+        );
+        let run = TextRun {
+            len: line.len(),
+            font: font(UI_FONT),
+            color: rgb(0x29332f).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_text(line.into(), px(15.), &[run], Some(b.size.width), None)
+            .ok()?;
+        let wl = shaped.first()?;
+        let byte = wl
+            .closest_index_for_position(local, px(28.))
+            .unwrap_or_else(|e| e);
+        Some((skip + li, byte.min(line.len())))
     }
     fn report(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.status = msg.into();
@@ -1312,7 +1395,9 @@ impl AppView {
                 true
             }
             // Cmd/Ctrl+C 复制阅读区选区（非编辑态且有选取时）。
-            ("c", false) if !self.edit_mode && self.read_sel.is_some() => {
+            ("c", false)
+                if !self.edit_mode && self.read_sel.is_some_and(|(s, e)| s != e) =>
+            {
                 self.copy_read_selection(cx);
                 true
             }
@@ -1333,6 +1418,16 @@ impl AppView {
                 if self.commit_draft(cx) {
                     self.save_project_as(cx);
                 }
+                true
+            }
+            // 工作区撤销/重做（非编辑态）：编辑态 Cmd+Z 归章内编辑器，
+            // 输入框聚焦时归 Field 本地撤销，三层互不冲突（报告 §6.1）。
+            ("z", false) if !self.edit_mode && self.idle() && self.loaded.is_some() => {
+                self.undo_edit(cx);
+                true
+            }
+            ("z", true) if !self.edit_mode && self.idle() && self.loaded.is_some() => {
+                self.redo_edit(cx);
                 true
             }
             ("f", false) if self.loaded.is_some() && self.idle() => {
@@ -1790,20 +1885,38 @@ impl Render for AppView {
                         },
                     ))
             });
+            // 行元素直接作为滚动容器子项：bounds_for_item 可按真实布局定位（§6.1）。
             center = center
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap_2()
                 .overflow_y_scroll()
                 .track_scroll(&self.content_scroll)
+                // 拖选跟随：按住左键划过任意行按字符扩展选区；松开结束。
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, cx| {
+                    if !v.read_selecting {
+                        return;
+                    }
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        if let Some(p) = v.read_position_at(e.position, window) {
+                            if let Some(a) = v.read_anchor {
+                                v.read_sel = Some((a.min(p), a.max(p)));
+                                cx.notify();
+                            }
+                        }
+                    } else {
+                        v.read_selecting = false;
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| {
+                    v.read_selecting = false;
+                }))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
+                        .items_center()
+                        .justify_between()
                                 .gap_2()
                                 .pb_3()
                                 .mb_2()
@@ -1820,7 +1933,7 @@ impl Render for AppView {
                                 .child(secondary_action(
                                     cx,
                                     "复制选区",
-                                    read_sel.is_some(),
+                                    read_sel.is_some_and(|(s, e)| s != e),
                                     Self::copy_read_selection,
                                 ))
                                 .child(secondary_action(cx, "复制本章", true, |v, cx| {
@@ -1846,9 +1959,25 @@ impl Render for AppView {
                                     let line = raw.trim_end_matches('\n');
                                     let line_start = offset;
                                     offset += raw.len();
-                                    let selected =
-                                        read_sel.is_some_and(|(a, b)| idx >= a && idx <= b);
+                                    // 字符级选区在本行的字节范围（报告 §6.1）。
+                                    let sel_range = read_sel.and_then(|(s, e)| {
+                                        if s == e || idx < s.0 || idx > e.0 {
+                                            return None;
+                                        }
+                                        let a = if idx == s.0 { s.1 } else { 0 };
+                                        let b = if idx == e.0 { e.1 } else { line.len() };
+                                        (a < b).then_some((a, b))
+                                    });
                                     let mut hs = Vec::new();
+                                    if let Some((a, b)) = sel_range {
+                                        hs.push((
+                                            a..b,
+                                            gpui::HighlightStyle {
+                                                background_color: Some(rgb(0xd6e9e3).into()),
+                                                ..Default::default()
+                                            },
+                                        ));
+                                    }
                                     for (range, current) in &highlights {
                                         let s = range.start.max(line_start);
                                         let e = range.end.min(line_start + line.len());
@@ -1876,9 +2005,37 @@ impl Render for AppView {
                                         .line_height(px(28.))
                                         .text_size(px(15.))
                                         .text_color(rgb(0x29332f))
-                                        .bg(rgb(if selected { 0xd6e9e3 } else { 0xffffff }))
-                                        // 鼠标选取：单击设锚点，Shift+单击扩展跨行/跨段选区，
-                                        // 双击复制本段（报告 §4.3）。
+                                        .bg(rgb(0xffffff))
+                                        // 鼠标拖选：按下设字符锚点，拖动按字符扩展（可跨行），
+                                        // Shift+单击扩展选区，双击复制本段（报告 §4.3 / §6.1）。
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |v,
+                                                      ev: &gpui::MouseDownEvent,
+                                                      window,
+                                                      cx| {
+                                                    if let Some(p) =
+                                                        v.read_position_at(ev.position, window)
+                                                    {
+                                                        if ev.modifiers.shift {
+                                                            if let Some(a) = v.read_anchor {
+                                                                v.read_sel =
+                                                                    Some((a.min(p), a.max(p)));
+                                                            } else {
+                                                                v.read_anchor = Some(p);
+                                                                v.read_sel = Some((p, p));
+                                                            }
+                                                        } else {
+                                                            v.read_anchor = Some(p);
+                                                            v.read_sel = Some((p, p));
+                                                        }
+                                                        v.read_selecting = true;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ),
+                                        )
                                         .on_click(cx.listener({
                                             let line = line.to_owned();
                                             move |v, ev: &gpui::ClickEvent, _, cx| {
@@ -1887,18 +2044,6 @@ impl Render for AppView {
                                                         ClipboardItem::new_string(line.clone()),
                                                     );
                                                     v.report("已复制本段（双击）", cx);
-                                                } else if ev.modifiers().shift {
-                                                    if let Some(a) = v.read_anchor {
-                                                        v.read_sel = Some((a.min(idx), a.max(idx)));
-                                                    } else {
-                                                        v.read_anchor = Some(idx);
-                                                        v.read_sel = Some((idx, idx));
-                                                    }
-                                                    cx.notify();
-                                                } else {
-                                                    v.read_anchor = Some(idx);
-                                                    v.read_sel = Some((idx, idx));
-                                                    cx.notify();
                                                 }
                                             }
                                         }));
@@ -1911,8 +2056,25 @@ impl Render for AppView {
                                         )
                                     }
                                 }),
-                        ),
                 );
+            // 本帧布局完成后，按命中行的真实边界精确校正滚动（软换行不再估偏）。
+            if let Some(ix) = self.pending_search_scroll.take() {
+                let handle = self.content_scroll.clone();
+                let entity = cx.entity();
+                let (sel, page) = (self.selected, self.reading_page);
+                window.on_next_frame(move |_, cx| {
+                    let v = entity.read(cx);
+                    // 切章/换页/进入编辑后旧校正作废。
+                    if v.selected != sel || v.reading_page != page || v.edit_mode {
+                        return;
+                    }
+                    if let Some(b) = handle.bounds_for_item(ix) {
+                        let y = (handle.bounds().top() - b.top() + px(120.)).min(px(0.));
+                        handle.set_offset(gpui::point(px(0.), y));
+                        cx.notify(entity.entity_id());
+                    }
+                });
+            }
         } else {
             center = center.child(
                 div()
