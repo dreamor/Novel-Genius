@@ -681,18 +681,45 @@ impl AppView {
     pub(super) fn start_wizard(&mut self, cx: &mut Context<Self>) {
         self.wizard_active = true;
         self.wizard_step = 0;
+        self.wizard_plan_chosen = false;
+        self.wizard_skip = false;
+        self.wizard_confirmed = false;
         cx.notify();
     }
-    /// 向导「下一步」前置条件（Phase 2）：缺配置时禁止跳步。
+    /// 向导第 4 步完成条件（报告 §6.3）：明确「不整理」，或存在与当前书稿
+    /// 修订和实际执行配置一致的整理提交，且没有悬而未决的预览。
+    /// 旧确认（改方案/改正文/放弃预览后）不得用于制作。
+    pub(super) fn wizard_organize_ok(&self) -> bool {
+        if self.preview.is_some() {
+            return false;
+        }
+        if self.wizard_skip {
+            return true;
+        }
+        let Some(l) = &self.loaded else {
+            return false;
+        };
+        self.last_organize.as_ref().is_some_and(|r| {
+            r.matches(
+                &l.doc,
+                &self.plan,
+                &self.rules,
+                &self.authorized_pairs(),
+                &self.authorized_pinyin(),
+            )
+        })
+    }
+    /// 向导「下一步」前置条件（Phase 2 / 报告 §6.3）：缺配置时禁止跳步。
     pub(super) fn wizard_can_next(&self) -> bool {
         match self.wizard_step {
             0 => self.loaded.is_some(),
+            1 => self.wizard_plan_chosen || self.wizard_skip,
             2 => self
                 .loaded
                 .as_ref()
                 .is_some_and(|l| !l.doc.book().title.trim().is_empty()),
             3 => self.output_dir().is_some(),
-            4 => self.preview.is_some() || self.last_result.is_some(),
+            4 => self.wizard_organize_ok(),
             _ => true,
         }
     }
@@ -704,9 +731,17 @@ impl AppView {
             self.report(
                 match self.wizard_step {
                     0 => "请先打开小说",
+                    1 => "请选择整理方案，或勾选「不整理，直接制作」",
                     2 => "请先填写书名",
                     3 => "请先选择输出位置",
-                    _ => "请先生成整理预览",
+                    4 => {
+                        if self.preview.is_some() {
+                            "有未确认的整理预览：请先确认或放弃"
+                        } else {
+                            "请先生成并确认整理预览，或选择「不整理，直接制作」"
+                        }
+                    }
+                    _ => "",
                 },
                 cx,
             );
@@ -715,8 +750,18 @@ impl AppView {
         self.wizard_step += 1;
         cx.notify();
     }
+    /// 返回上一步：后续相关确认自动失效（报告 §6.3）。
+    /// 回到方案步或更早：方案选择与整理预览作废；任何回退都撤销最终确认。
     pub(super) fn wizard_prev(&mut self, cx: &mut Context<Self>) {
-        self.wizard_step = self.wizard_step.saturating_sub(1);
+        let prev = self.wizard_step.saturating_sub(1);
+        self.wizard_step = prev;
+        self.wizard_confirmed = false;
+        if prev <= 1 {
+            self.wizard_plan_chosen = false;
+            if self.preview.is_some() {
+                self.discard(cx);
+            }
+        }
         cx.notify();
     }
     pub(super) fn close_wizard(&mut self, cx: &mut Context<Self>) {
@@ -1941,6 +1986,10 @@ impl AppView {
     pub(super) fn apply_preset(&mut self, name: &'static str, cx: &mut Context<Self>) {
         if let Some(plan) = core::automation::preset_plan(name) {
             self.plan = plan;
+            // 向导中视为已完成「选择整理方案」（报告 §6.3）。
+            if self.wizard_active {
+                self.wizard_plan_chosen = true;
+            }
             if let Some(theme) = core::automation::preset_theme(name) {
                 self.export.theme = theme;
             }
@@ -2310,6 +2359,10 @@ impl AppView {
                     return;
                 }
                 let lines = result.report.detail_lines();
+                // 整理并导出也生成了 EPUB：供「用系统阅读器打开」（报告 §6.4）。
+                if let Some(dir) = &output {
+                    v.export.last_epub = Some(dir.join("book.epub"));
+                }
                 v.panel = Panel::Proof;
                 match l.doc.commit(revision, result.book) {
                     Ok(true) => {

@@ -324,6 +324,14 @@ pub(crate) struct ExportState {
     pub custom_indent: Entity<Field>,
     pub custom_spacing: Entity<Field>,
     pub custom_font: Entity<Field>,
+    /// 样章预览（报告 §6.4）：None=跟随当前章；可独立切换预览章节。
+    pub sample_chapter: Option<usize>,
+    /// 阅读宽度模拟：0=手机 1=平板 2=Kindle 3=桌面。
+    pub sample_width: usize,
+    /// 目录折叠：只显示前 40 项，避免大书全量渲染。
+    pub toc_collapsed: bool,
+    /// 最近一次制作生成的 EPUB（供系统阅读器打开）。
+    pub last_epub: Option<PathBuf>,
 }
 
 /// 项目与恢复生命周期状态（ProjectState/RecoveryState）。
@@ -415,6 +423,11 @@ struct AppView {
     /// 一键制作向导（报告 §10 第四轮）：分步引导 打开→方案→检查→输出→预览→制作。
     wizard_active: bool,
     wizard_step: usize,
+    /// 向导分步确认（报告 §6.3）：已选方案 / 明确不整理 / 已确认最终导出内容。
+    /// 返回前一步修改时相关确认自动失效。
+    wizard_plan_chosen: bool,
+    wizard_skip: bool,
+    wizard_confirmed: bool,
     /// 导出配置（格式/样式/封面/字体/编码/制作前检查）。
     export: ExportState,
     /// 审核结果与白名单。
@@ -536,6 +549,9 @@ impl AppView {
             simple_mode: true,
             wizard_active: false,
             wizard_step: 0,
+            wizard_plan_chosen: false,
+            wizard_skip: false,
+            wizard_confirmed: false,
             export: ExportState {
                 base: None,
                 converter_field: cx
@@ -559,6 +575,10 @@ impl AppView {
                 custom_indent,
                 custom_spacing,
                 custom_font,
+                sample_chapter: None,
+                sample_width: 0,
+                toc_collapsed: false,
+                last_epub: None,
             },
             audit: AuditState::new(),
             sandbox_out: String::new(),
@@ -1041,7 +1061,7 @@ impl AppView {
             self.select(i, cx);
             self.selected_set = set;
         } else if multi_select_mod(mods) {
-            // 在既有多选集合上切换成员；select 的单选重置不影响其余成员。
+            // 在既有多���集合上切换成员；select 的单选重置不影响其余成员。
             let mut set = std::mem::take(&mut self.selected_set);
             self.select(i, cx);
             if !set.remove(&i) {

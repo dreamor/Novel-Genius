@@ -333,6 +333,7 @@ impl AppView {
                 v.processing.pinyin_pairs = p.extras.pinyin_pairs.clone();
                 v.processing.pinyin_enabled = false;
                 v.audit_plan_before = None;
+                v.export.sample_chapter = None;
                 v.audit.clear_results();
                 v.audit_focus = None;
                 v.processing.term_hits.clear();
@@ -1368,10 +1369,41 @@ impl AppView {
                     converter.as_deref(),
                     &opts,
                 )?;
+                // 独立回读检查（报告 §6.4）：发布内部已校验，这里再对成品
+                // 逐项回读并把结果明确报给界面，失败即任务失败。
+                let epub = dir.join("book.epub");
+                core::verify::epub(&epub, &snapshot, &opts)?;
                 Ok(dir)
             },
-            |v, dir, cx| v.report(format!("完成：{}", dir.display()), cx),
+            |v, dir, cx| {
+                v.export.last_epub = Some(dir.join("book.epub"));
+                v.report(
+                    format!(
+                        "完成：{}（EPUB 回读检查通过：元数据、目录、章节与段落）",
+                        dir.display()
+                    ),
+                    cx,
+                );
+            },
         );
+    }
+    /// 用系统默认阅读器打开 EPUB（报告 §6.4：导出后直接阅读成品）。
+    pub(super) fn open_epub(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "start", ""]);
+            c
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&path);
+        match cmd.spawn() {
+            Ok(_) => self.report(format!("已用系统阅读器打开：{}", path.display()), cx),
+            Err(e) => self.report(format!("打开阅读器失败：{e}"), cx),
+        }
     }
     fn import(
         &mut self,
