@@ -513,3 +513,186 @@ fn save_project_explicit_flags_override_inherited_config() {
     epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
     assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
 }
+
+/// NG-017：首次以相对路径输入 TXT 并另存项目到子目录，源路径须相对调用时
+/// CWD 解析为绝对路径，而非拼到目标项目目录下；跨目录重开仍嵌入正确插图。
+#[test]
+fn save_project_relative_source_resolves_against_cwd_not_archive_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let books = tmp.path().join("books");
+    fs::create_dir_all(&books).unwrap();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(books.join("插图 01.png"), png).unwrap();
+    fs::write(books.join("a.txt"), "第1章 起\n看图![插图](插图 01.png)\n").unwrap();
+
+    // 首次：CWD=tmp，相对输入 books/a.txt，另存到 projects/a.ngproj。
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(tmp.path())
+        .args([
+            "books/a.txt",
+            "export1",
+            "--format",
+            "epub",
+            "--epub3",
+            "--save-project",
+            "projects/a.ngproj",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+
+    let proj_path = tmp.path().join("projects/a.ngproj");
+    let loaded = Project::load(&proj_path).unwrap();
+    let src = loaded.source_path.as_deref().unwrap();
+    assert!(src.ends_with("books/a.txt"), "{src}");
+    assert!(!src.contains("projects"), "源路径被误拼到存档目录：{src}");
+    assert!(Path::new(src).is_absolute(), "{src}");
+
+    // 在错误位置放一张同名但内容不同的图片，验证不会被误嵌。
+    let wrong_dir = tmp.path().join("projects/books");
+    fs::create_dir_all(&wrong_dir).unwrap();
+    fs::write(wrong_dir.join("插图 01.png"), b"WRONG IMAGE BYTES").unwrap();
+
+    // 跨目录重开：CWD=projects，输入 a.ngproj，导出仍用 books/ 下的正确图片。
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(tmp.path().join("projects"))
+        .args(["a.ngproj", "export2", "--format", "epub", "--epub3"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let mut zip = zip::ZipArchive::new(
+        fs::File::open(tmp.path().join("projects/export2/book.epub")).unwrap(),
+    )
+    .unwrap();
+    let mut img = Vec::new();
+    zip.by_name("OEBPS/images/img0.png")
+        .unwrap()
+        .read_to_end(&mut img)
+        .unwrap();
+    assert_eq!(img, png, "跨目录重开嵌入了错误图片");
+}
+
+/// NG-026：显式 --convert 只覆盖转换方向，不清空原方案的缩进/重排等其余配置。
+#[test]
+fn save_project_partial_convert_keeps_rest_of_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    let (_book, _rules, plan) = rich_project(&src);
+    // 原档再启用安全重排，验证局部覆盖不丢失。
+    let mut p = Project::load(&src).unwrap();
+    p.plan.reorder = true;
+    p.save(&src).unwrap();
+
+    let out = tmp.path().join("out");
+    let copy = tmp.path().join("副本.ngproj");
+    let result = command(&src)
+        .arg(&out)
+        .args([
+            "--format",
+            "epub",
+            "--convert",
+            "s2t",
+            "--save-project",
+            copy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&copy).unwrap();
+    assert_eq!(loaded.plan.indent, plan.indent, "缩进不得被清空");
+    assert!(loaded.plan.reorder, "安全重排不得被清空");
+    assert_eq!(
+        loaded.plan.convert,
+        Some(novel_genius_core::convert::Variant::Traditional),
+        "显式转换方向须生效"
+    );
+}
+
+/// NG-027：实际生成 EPUB3 时，命令行输出与处理历史均反映 EPUB3（继承存档版本）。
+#[test]
+fn epub3_project_output_and_history_report_epub3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("原档.ngproj");
+    rich_project(&src); // extras.epub_version = 3
+    let out = tmp.path().join("out");
+    let copy = tmp.path().join("副本.ngproj");
+    let result = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", copy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    assert!(
+        stdout(&result).contains("EPUB3"),
+        "输出须反映实际版本：{}",
+        stdout(&result)
+    );
+    let loaded = Project::load(&copy).unwrap();
+    assert!(
+        loaded.extras.history[0].detail.contains("EPUB3"),
+        "{:?}",
+        loaded.extras.history[0]
+    );
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut opf = String::new();
+    zip.by_name("OEBPS/content.opf")
+        .unwrap()
+        .read_to_string(&mut opf)
+        .unwrap();
+    assert!(opf.contains("version=\"3.0\""), "{opf}");
+}
+
+/// NG-028：可移植项目相对字体路径以项目目录解析，跨 CWD 运行 CLI 仍嵌入。
+#[test]
+fn portable_relative_font_resolves_from_project_dir_not_cwd() {
+    let candidates = [
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ];
+    let Some(font) = candidates.iter().map(Path::new).find(|p| p.is_file()) else {
+        eprintln!("跳过：本机无可用系统 TTF（与 font.rs 门控同思路）");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    fs::copy(font, proj_dir.join("fonts/test.ttf")).unwrap();
+    let book = OwnedBook::from_text("第1章 起\n你好世界\n", "字体书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(true);
+    p.extras.font_path = Some("fonts/test.ttf".into());
+    let src = proj_dir.join("字体.ngproj");
+    p.save(&src).unwrap();
+
+    let other = tmp.path().join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let out = tmp.path().join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(&other)
+        .arg(&src)
+        .arg(&out)
+        .args(["--format", "epub"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let mut zip =
+        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    assert!(
+        zip.by_name("OEBPS/font.ttf").is_ok(),
+        "相对字体须从项目目录嵌入而非进程 CWD"
+    );
+}

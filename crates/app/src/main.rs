@@ -143,6 +143,8 @@ struct AppView {
     rerun_prompt: Option<workflow::Action>,
     /// 「整理并导出」先过制作前检查（P1-07）：检查通过后继续整理+出版的输出目录。
     pending_organize_export: Option<PathBuf>,
+    /// NG-029：整理并导出已算出的候选书稿（对候选检查，确认后发布同一份）。
+    export_candidate: Option<workflow::ExportCandidate>,
     /// 统计后台任务序号：每次 refresh 递增，过期任务回传时丢弃，避免阻塞 UI。
     stats_sequence: u64,
     issue_page: usize,
@@ -278,6 +280,7 @@ impl AppView {
             last_organize: None,
             rerun_prompt: None,
             pending_organize_export: None,
+            export_candidate: None,
             stats_sequence: 0,
             issue_page: 0,
             rule_page: 0,
@@ -1096,12 +1099,22 @@ impl AppView {
                 .focus_handle(cx)
                 .is_focused(window);
             let handled = match (key, modifiers.shift) {
-                ("f3", false) if !self.search.matches.is_empty() => {
-                    self.next_match(cx);
+                ("f3", false) if self.edit_mode || !self.search.matches.is_empty() => {
+                    // NG-032：编辑中按 F3 先提交草稿再重新查找定位（find 内部
+                    // 经 select 落草稿并按最新正文重查）；非编辑态循环下一处。
+                    if self.edit_mode {
+                        self.find(cx);
+                    } else {
+                        self.next_match(cx);
+                    }
                     true
                 }
-                ("f3", true) if !self.search.matches.is_empty() => {
-                    self.prev_match(cx);
+                ("f3", true) if self.edit_mode || !self.search.matches.is_empty() => {
+                    if self.edit_mode {
+                        self.find(cx);
+                    } else {
+                        self.prev_match(cx);
+                    }
                     true
                 }
                 ("escape", _) if self.rerun_prompt.is_some() => {

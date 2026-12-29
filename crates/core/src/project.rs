@@ -248,6 +248,33 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
+/// 首次创建项目时把相对源路径解析为基于调用时工作目录的绝对路径（NG-017）。
+/// 用户输入的相对 TXT 路径相对于进程 CWD，而非目标存档目录；解析为绝对后
+/// 落盘，resource_base() 再按绝对源路径定位插图，跨目录另存不漂移、不误嵌同名图。
+/// 绝对路径与带根路径原样保留；无法取得 CWD 时退回原值。
+fn absolute_source_path(p: &Path) -> PathBuf {
+    if p.is_absolute() || p.has_root() {
+        return p.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => lexical_clean(&cwd.join(p)),
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+/// 解析项目内记录的相对资源路径（字体等）：相对路径以项目目录为基准，
+/// 绝对路径原样返回（NG-028：CLI 与桌面同一语义，不依赖进程 CWD）。
+pub fn resolve_project_path(path: &str, project_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        project_dir
+            .map(|d| d.join(p))
+            .unwrap_or_else(|| p.to_path_buf())
+    }
+}
+
 /// 编码 + BOM 状态对应的存档标签。
 pub fn encoding_label(meta: EncodingMeta) -> &'static str {
     match meta.encoding {
@@ -338,7 +365,7 @@ impl Project {
     ) -> Self {
         Self {
             version: PROJECT_VERSION,
-            source_path: source_path.map(|p| p.display().to_string()),
+            source_path: source_path.map(|p| absolute_source_path(p).display().to_string()),
             encoding: encoding_label(meta).to_owned(),
             newline: newline_label(newline).to_owned(),
             book,
@@ -1102,6 +1129,48 @@ mod tests {
         let n = normalize_source_path(Some("稿件/样例.txt"), &archive).unwrap();
         assert!(Path::new(&n).is_absolute(), "{n}");
         assert!(n.ends_with("样例.txt"), "{n}");
+    }
+
+    #[test]
+    fn relative_source_path_resolves_against_cwd_not_archive_dir() {
+        // NG-017：首次输入的相对路径相对调用时 CWD，而非目标存档目录。
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let book = OwnedBook::from_text("第1章 起\n甲\n", "书", None, None).unwrap();
+        let p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+            Newline::Lf,
+            Some(Path::new("books/a.txt")),
+        );
+        let expected = lexical_clean(&cwd.join("books/a.txt"));
+        assert_eq!(p.source_path.as_deref(), expected.to_str());
+        // 另存到子目录 projects/ 后，源路径不被重新拼到存档目录下。
+        let archive = dir.path().join("projects").join("a.ngproj");
+        p.save(&archive).unwrap();
+        let back = Project::load(&archive).unwrap();
+        assert_eq!(back.source_path.as_deref(), expected.to_str());
+        assert!(!back.source_path.as_deref().unwrap().contains("projects"));
+    }
+
+    #[test]
+    fn resolve_project_path_uses_project_dir_not_cwd() {
+        // NG-028：相对字体路径以项目目录解析，绝对路径原样。
+        let base = Path::new("/proj");
+        assert_eq!(
+            resolve_project_path("fonts/x.ttf", Some(base)),
+            Path::new("/proj/fonts/x.ttf")
+        );
+        assert_eq!(
+            resolve_project_path("/abs/x.ttf", Some(base)),
+            Path::new("/abs/x.ttf")
+        );
+        assert_eq!(
+            resolve_project_path("fonts/x.ttf", None),
+            Path::new("fonts/x.ttf")
+        );
     }
 
     #[test]

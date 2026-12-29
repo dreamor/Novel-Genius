@@ -39,49 +39,48 @@ impl AppView {
             },
         );
     }
-    /// 把命中行内 span 换算为正文绝对字节范围（报告 §6.2 精确字符定位）。
-    /// 扫描口径为「标题+正文」拼接后 trim：首行含标题，命中文本无法完整
-    /// 落在正文首行内时返回 None（仍可行级跳转，只是不做字符高亮）。
-    /// 坐标始终相对已确认书稿（loaded），与审核/审阅扫描快照同口径。
-    fn locate_hit_range(
+    /// 直接消费核心给出的字段+绝对字节范围（NG-021）：仅正文命中可字符高亮/修复。
+    /// 不再用「含标题行号」换算正文行号、也不在正文里二次查找原文。
+    fn hit_body_range(
+        field: core::review::TextField,
+        range: Option<&std::ops::Range<usize>>,
+    ) -> Option<std::ops::Range<usize>> {
+        match (field, range) {
+            (core::review::TextField::Body, Some(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+    /// 命中对应的正文行号（0 起），供阅读区滚动；标题命中或无区间回到首行。
+    fn audit_body_line(
         &self,
         chapter: usize,
-        line: usize,
-        text: &str,
-        span: &std::ops::Range<usize>,
-    ) -> Option<(usize, std::ops::Range<usize>)> {
-        let snap = self.loaded.as_ref()?.doc.snapshot();
-        let c = snap.chapters.get(chapter)?;
-        let body_line = line.saturating_sub(1);
-        let mut start = 0usize;
-        let mut raw = "";
-        for (n, r) in c.body.split_inclusive('\n').enumerate() {
-            if n == body_line {
-                raw = r;
-                break;
-            }
-            start += r.len();
+        field: core::review::TextField,
+        range: Option<&std::ops::Range<usize>>,
+    ) -> usize {
+        if field != core::review::TextField::Body {
+            return 0;
         }
-        let line_text = raw.trim_end_matches('\n');
-        // text 是该行 trim 后的全文，find 即行首空白长度（首行含标题时通常找不到）。
-        let off = line_text.find(text)?;
-        let a = start + off + span.start;
-        let b = start + off + span.end;
-        (a < b && b <= start + line_text.len()).then_some((chapter, a..b))
+        let Some(r) = range else { return 0 };
+        let Some(snap) = self.loaded.as_ref().map(|l| l.doc.snapshot()) else {
+            return 0;
+        };
+        let Some(c) = snap.chapters.get(chapter) else {
+            return 0;
+        };
+        c.body[..r.start.min(c.body.len())].matches('\n').count()
     }
     /// 跳到审核问题所在章：行级滚动 + 命中字符范围高亮（报告 §6.2）。
     pub(super) fn jump_to_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(h) = self.audit.hits.get(i) else {
             return;
         };
-        let (chapter, line, label) = (h.chapter, h.line, h.label);
-        let focus = h
-            .span
-            .as_ref()
-            .and_then(|s| self.locate_hit_range(chapter, line, &h.text, s));
+        let (chapter, label, line) = (h.chapter, h.label, h.line);
+        let (field, range) = (h.field, h.range.clone());
+        let focus = Self::hit_body_range(field, range.as_ref()).map(|r| (chapter, r));
+        let body_line = self.audit_body_line(chapter, field, range.as_ref());
         self.select(chapter, cx);
         self.audit_focus = focus;
-        self.scroll_reading_to_line(line.saturating_sub(1));
+        self.scroll_reading_to_line(body_line);
         self.report(format!("{label} · 第 {} 章 第 {line} 行", chapter + 1), cx);
     }
     /// 跳到审阅词命中位置（报告 §6.2：词典扫描给出具体位置而不只是总数）。
@@ -90,10 +89,12 @@ impl AppView {
             return;
         };
         let (chapter, line, term) = (h.chapter, h.line, h.term.clone());
-        let focus = self.locate_hit_range(chapter, line, &h.text, &h.span);
+        let (field, range) = (h.field, h.range.clone());
+        let focus = Self::hit_body_range(field, Some(&range)).map(|r| (chapter, r));
+        let body_line = self.audit_body_line(chapter, field, Some(&range));
         self.select(chapter, cx);
         self.audit_focus = focus;
-        self.scroll_reading_to_line(line.saturating_sub(1));
+        self.scroll_reading_to_line(body_line);
         self.report(
             format!("「{term}」· 第 {} 章 第 {line} 行", chapter + 1),
             cx,
@@ -108,18 +109,26 @@ impl AppView {
         let Some(h) = self.audit.hits.get(i) else {
             return;
         };
-        let Some((span, replacement)) = core::review::single_fix(h.label, &h.text) else {
+        let Some(span) = h.span.clone() else {
             self.report("该项不支持单点修复，请用整类建议或人工处理", cx);
             return;
         };
-        let Some((chapter, range)) = self.locate_hit_range(h.chapter, h.line, &h.text, &span)
+        let Some(replacement) = core::review::replacement_for(h.label, &h.text[span.clone()])
         else {
-            self.report("无法精确定位原文（首行含标题），请重新审核或人工处理", cx);
+            self.report(
+                "该处需人工复核（如合法人名间隔符），不提供默认删除",
+                cx,
+            );
             return;
         };
+        let Some(range) = Self::hit_body_range(h.field, h.range.as_ref()) else {
+            self.report("命中在标题或无法精确定位，请人工处理", cx);
+            return;
+        };
+        let chapter = h.chapter;
         let label = h.label;
         let line = h.line;
-        let before = h.text[span.clone()].to_owned();
+        let before = h.text[span].to_owned();
         let after = replacement.clone();
         self.preview_job(
             move |mut book| {
@@ -147,9 +156,11 @@ impl AppView {
         let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
         let mut skipped = 0usize;
         for h in self.audit.hits.iter().filter(|h| h.label == label) {
-            let one = core::review::single_fix(h.label, &h.text).and_then(|(span, rep)| {
-                self.locate_hit_range(h.chapter, h.line, &h.text, &span)
-                    .map(|(ch, r)| (ch, r, rep))
+            let one = h.span.clone().and_then(|span| {
+                core::review::replacement_for(h.label, &h.text[span]).and_then(|rep| {
+                    Self::hit_body_range(h.field, h.range.as_ref())
+                        .map(|r| (h.chapter, r, rep))
+                })
             });
             match one {
                 Some(e) => edits.push(e),

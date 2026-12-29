@@ -497,6 +497,56 @@ fn batch_session_restored_on_startup(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-038：续跑使用保存的执行配置，运行前须再次确认，不直接执行。
+#[gpui::test]
+fn batch_resume_requires_confirmation_before_running(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    let cfg = core::project::config_dir().expect("临时 HOME 已设置");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let session = core::batch::BatchSession {
+        inputs: vec![PathBuf::from("/tmp/书.txt")],
+        out_dir: PathBuf::from("/tmp/out"),
+        recursive: false,
+        reports: vec![core::batch::BatchReport {
+            file: "/tmp/书.txt".into(),
+            ok: false,
+            message: "失败".into(),
+            chapters: 0,
+        }],
+        config: Some(core::batch::BatchConfig {
+            plan: novel_genius_core::automation::Plan::default(),
+            rules: novel_genius_core::rulelib::RuleLibrary::default(),
+            pairs: vec![],
+            pinyin: vec![],
+            formats: vec![],
+            export_epub: true,
+            retries: 0,
+            options: novel_genius_core::epub::ExportOptions::default(),
+            converter: None,
+            font_path: None,
+        }),
+        books: vec![core::batch::BookProgress {
+            file: "/tmp/书.txt".into(),
+            stage: core::batch::BookStage::Failed,
+            ..Default::default()
+        }],
+        finished: false,
+    };
+    std::fs::write(
+        cfg.join("batch-session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, cx| v.batch_resume(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.batch.confirm_run, "续跑须先确认");
+        assert!(v.idle(), "确认前不得直接运行");
+        assert!(v.batch.resume_config.is_some(), "保留保存的配置待确认");
+    });
+}
+
 /// #14 视图状态恢复：选中章/阅读分页/折叠/滚动偏移；越界选中钳制到末章。
 /// 滚动偏移按 gpui 负值约定存档；用足够长的章节保证首帧布局不会把偏移钳到 0。
 #[gpui::test]
@@ -721,5 +771,268 @@ fn easypub_migration_applies_mapped_items_only(cx: &mut TestAppContext) {
         assert!(v.status.contains("EasyPub 迁移"));
         assert!(v.status.contains("未应用"));
         assert!(v.status.contains(".NET 方言"));
+    });
+}
+
+/// NG-021/023：审核命中精确定位正文正确行；同类修复覆盖同一行全部命中。
+#[gpui::test]
+fn audit_fix_kind_covers_all_occurrences_and_locates_correct_line(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "审核.txt", "第1章\n甲,乙,丙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let i = v
+            .audit
+            .hits
+            .iter()
+            .position(|h| h.label == "半角标点符号")
+            .expect("半角命中");
+        v.jump_to_audit_hit(i, cx);
+        let (ch, r) = v.audit_focus.clone().expect("正文高亮");
+        assert_eq!(ch, 0);
+        let body = &v.loaded.as_ref().unwrap().doc.book().chapters[0].body;
+        assert_eq!(&body[r.clone()], ",");
+        assert!(r.end <= body.find('\n').unwrap(), "定位到了错误行");
+    });
+    view.update(cx, |v, cx| v.fix_audit_kind("半角标点符号", cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let body = &v.loaded.as_ref().unwrap().doc.book().chapters[0].body;
+        assert_eq!(body, "甲，乙，丙。\n", "同类修复须覆盖两处半角逗号");
+    });
+}
+
+/// NG-025：整理后手工修改书稿，失效的整理标记不得持久化，重开不误判已整理。
+#[gpui::test]
+fn stale_organize_stamp_not_persisted_after_manual_edit(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "整理.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "整理后\n".into();
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    // 整理后手工修改正文：修订前进，整理记录相对当前书稿失效。
+    view.update(cx, |v, _| {
+        let l = v.loaded.as_mut().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "手工修改\n".into();
+        let rev = l.doc.revision();
+        l.doc.commit(rev, next).unwrap();
+    });
+    let proj = home.path().join("整理.ngproj");
+    view.update(cx, |v, cx| v.save_project_to(proj.clone(), cx));
+    cx.run_until_parked();
+    let saved = Project::load(&proj).unwrap();
+    assert!(
+        saved.extras.last_organize.is_none(),
+        "失效整理标记不得持久化为有效"
+    );
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert!(!v.matches_last_organize(), "重开后不得误判为已整理");
+    });
+}
+
+/// NG-030：打开新书重置整个向导会话，不沿用上一本书的确认状态。
+#[gpui::test]
+fn opening_new_book_resets_wizard_session(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let a = write_book(home.path(), "A.txt", SAMPLE);
+    open_book(&view, cx, a);
+    view.update(cx, |v, cx| {
+        v.start_wizard(cx);
+        v.wizard_skip = true;
+        v.wizard_step = 5;
+        v.wizard_confirmed = true;
+        v.wizard_plan_chosen = true;
+    });
+    let b = write_book(home.path(), "B.txt", SAMPLE);
+    open_book(&view, cx, b);
+    view.update(cx, |v, _| {
+        assert!(!v.wizard_active);
+        assert_eq!(v.wizard_step, 0);
+        assert!(!v.wizard_skip);
+        assert!(!v.wizard_confirmed);
+        assert!(!v.wizard_plan_chosen);
+    });
+}
+
+/// NG-031：无变化的整理预览也是有效完成结果，可确认并用于向导继续制作。
+#[gpui::test]
+fn no_change_organize_preview_is_confirmable(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "规范.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let next = l.doc.book().clone(); // 无变化
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+        assert!(
+            v.preview.as_ref().unwrap().confirm_enabled(),
+            "无变化整理预览须可确认"
+        );
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.last_organize.is_some());
+        assert!(v.wizard_organize_ok(), "无变化整理后向导可继续");
+    });
+}
+
+/// NG-032：编辑中查找（F3 触发）先提交草稿再按最新正文重新定位。
+#[gpui::test]
+fn f3_during_edit_commits_draft_and_researches(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "编辑查找.txt", "第1章\n甲你好\n");
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "甲");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("甲乙甲\n".into(), cx));
+    // F3 在编辑态调用 find：提交草稿并按最新正文重查。
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(!v.edit_mode, "草稿须已提交");
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲乙甲\n");
+        assert_eq!(v.search.matches.len(), 2, "按最新正文重新定位");
+    });
+}
+
+/// NG-033：替换当前命中后停在合理的下一处，替换末处不回绕到首处。
+#[gpui::test]
+fn replace_current_lands_on_next_match(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "替换.txt", "第1章\n甲甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) = view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert_eq!(v.search.matches.len(), 3));
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "乙甲甲\n");
+        assert_eq!(v.search.matches.len(), 2);
+        assert_eq!(v.search.index, 0, "停在下一处（原第二处）");
+    });
+    // 跳到末处再替换：剩余 1 处，索引钳制到 0，不回绕。
+    view.update(cx, |v, _| v.search.index = 1);
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "乙甲乙\n");
+        assert_eq!(v.search.matches.len(), 1);
+        assert_eq!(v.search.index, 0);
+    });
+}
+
+/// NG-029：整理并导出对**整理后的候选**做制作前检查，确认后发布同一份候选。
+#[gpui::test]
+fn organize_export_checks_candidate_not_original(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "候选.txt", "第1章 起\n甲\n第2章 承\n乙\n");
+    open_book(&view, cx, path);
+    // 删除规则把第1章正文删空：原稿无空章，整理后才出现。
+    view.update(cx, |v, _| {
+        v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            name: "删甲".into(),
+            pattern: "甲".into(),
+            replacement: Some("".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+    });
+    view.update(cx, |v, cx| v.auto_export(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.export_candidate.is_some(), "应持有整理候选待检查");
+        let check = v.export.check.as_ref().expect("候选检查须发现新增空章");
+        assert!(
+            check.lines.iter().any(|(_, t)| t.contains("空章")),
+            "{:?}",
+            check.lines
+        );
+    });
+    view.update(cx, |v, cx| v.confirm_export_check(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.export_candidate.is_none(), "确认后候选已发布");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body.trim(),
+            "",
+            "发布的是整理后的同一份候选"
+        );
+        assert!(v.last_result.as_ref().unwrap().output.is_some());
+    });
+}
+
+/// §8.3：编辑态自动存档把草稿覆盖到共享快照（后台克隆），恢复内容含草稿正文。
+#[gpui::test]
+fn edit_state_recovery_captures_draft(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "草稿.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("草稿正文甲\n".into(), cx));
+    view.update(cx, |v, cx| v.save_recovery(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let rec = v.project.recoveries.first().expect("恢复存档已生成");
+        let loaded = Project::load(&rec.path).unwrap();
+        assert_eq!(
+            loaded.book.chapters[v.selected].body,
+            "草稿正文甲\n",
+            "编辑态恢复须含草稿正文"
+        );
     });
 }

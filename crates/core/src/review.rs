@@ -892,24 +892,46 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
     let mut out = Vec::new();
     let mut titles: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     for (ci, c) in book.chapters.iter().enumerate() {
-        let mut text = String::new();
-        if let Some(h) = &c.heading {
-            text.push_str(h);
-        }
-        text.push_str(&c.body);
+        let heading = c.heading.clone().unwrap_or_default();
+        let heading_len = heading.len();
+        let text = format!("{heading}{}", c.body);
+        let starts = line_byte_starts(&text);
+        let raws: Vec<&str> = text.split('\n').collect();
         let (tallies, heading_lines) = scan(&text);
         for (i, t) in tallies.iter().enumerate() {
             if LABELS[i] == "重复章节名" {
                 continue; // 跨章统一统计
             }
             for (ln, txt) in &t.hits {
-                out.push(AuditHit {
-                    label: LABELS[i],
-                    chapter: ci,
-                    line: *ln,
-                    span: locate(LABELS[i], txt),
-                    text: txt.clone(),
-                });
+                let raw = raws.get(ln - 1).copied().unwrap_or("");
+                let line_start = starts.get(ln - 1).copied().unwrap_or(0);
+                // NG-023：同一行多处同类命中全部展开，供同类修复全覆盖。
+                let spans = locate_all(LABELS[i], txt);
+                if spans.is_empty() {
+                    out.push(AuditHit {
+                        label: LABELS[i],
+                        chapter: ci,
+                        line: *ln,
+                        span: None,
+                        text: txt.clone(),
+                        field: TextField::Body,
+                        range: None,
+                    });
+                } else {
+                    for sp in spans {
+                        let (field, range) =
+                            field_range(heading_len, line_start, raw, sp.clone());
+                        out.push(AuditHit {
+                            label: LABELS[i],
+                            chapter: ci,
+                            line: *ln,
+                            span: Some(sp),
+                            text: txt.clone(),
+                            field,
+                            range: Some(range),
+                        });
+                    }
+                }
             }
         }
         for (ln, t) in heading_lines {
@@ -921,18 +943,41 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
     groups.sort_by_key(|(_, v)| v[0]);
     for (title, locs) in groups {
         for &(ci, ln) in &locs[1..] {
-            let span = Some(0..title.len());
+            let c = &book.chapters[ci];
+            let heading = c.heading.clone().unwrap_or_default();
+            let text = format!("{heading}{}", c.body);
+            let starts = line_byte_starts(&text);
+            let raw = text.split('\n').nth(ln - 1).unwrap_or("");
+            let line_start = starts.get(ln - 1).copied().unwrap_or(0);
+            let span = 0..title.len();
+            let (field, range) = field_range(heading.len(), line_start, raw, span.clone());
             out.push(AuditHit {
                 label: "重复章节名",
                 chapter: ci,
                 line: ln,
                 text: title.clone(),
-                span,
+                span: Some(span),
+                field,
+                range: Some(range),
             });
         }
     }
-    out.sort_by_key(|h| (h.chapter, h.line));
+    out.sort_by_key(|h| {
+        (
+            h.chapter,
+            h.line,
+            h.range.as_ref().map(|r| r.start).unwrap_or(0),
+        )
+    });
     out
+}
+
+/// 命中所在字段（NG-021）：标题或正文。界面据此直接取字节区间，
+/// 不再用「含标题行号」自行换算正文行号（消除一行偏移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextField {
+    Heading,
+    Body,
 }
 
 /// 一条全书审核问题：类别 + 章节下标 + 章内行号 + 行文本。
@@ -940,11 +985,16 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
 pub struct AuditHit {
     pub label: &'static str,
     pub chapter: usize,
+    /// 章内「标题+正文」拼接文本的 1 起物理行号，仅用于展示/滚动。
     pub line: usize,
     pub text: String,
     /// 问题在 `text`（trim 后行文本）内的字节范围；无法精确定位的类别为 None。
-    /// 供点击问题直接定位到准确字符（报告 §6.2）。
     pub span: Option<Range<usize>>,
+    /// 命中所在字段（NG-021）。
+    pub field: TextField,
+    /// 问题在该字段（标题串或正文串）内的绝对字节范围；无法精确定位为 None。
+    /// 界面/修复直接消费此区间，不再二次查找原文（NG-021/NG-023）。
+    pub range: Option<Range<usize>>,
 }
 
 /// 定位命中行内第一处问题的字节范围（相对 trim 后的行文本）。
@@ -1002,6 +1052,57 @@ pub fn locate(label: &str, text: &str) -> Option<Range<usize>> {
     }
 }
 
+/// 定位命中行内**全部**同类问题的字节范围（NG-023）：逐处推进，
+/// 使「全部同类修复」覆盖同一行的多处命中，而不只是第一处。
+pub fn locate_all(label: &str, text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let Some(r) = locate(label, &text[offset..]) else {
+            break;
+        };
+        if r.end == 0 {
+            break;
+        }
+        out.push((offset + r.start)..(offset + r.end));
+        offset += r.end;
+    }
+    out
+}
+
+/// 与 `scan` 的 `split('\n')` 行号一致的各行起始字节偏移（1 起行号 → 下标 0 起）。
+fn line_byte_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut pos = 0usize;
+    for seg in text.split('\n') {
+        starts.push(pos);
+        pos += seg.len() + 1;
+    }
+    starts
+}
+
+/// 把「trim 行文本内 span」换算为标题/正文字段内的绝对字节范围（NG-021）。
+/// `heading_len` 为标题串字节长度；`line_start` 为该物理行在拼接文本中的起始偏移；
+/// `raw` 为未 trim 的原始行。命中完全落在标题内归 Heading，落在正文内归 Body。
+fn field_range(
+    heading_len: usize,
+    line_start: usize,
+    raw: &str,
+    span: Range<usize>,
+) -> (TextField, Range<usize>) {
+    let lead = raw.len() - raw.trim_start().len();
+    let a = line_start + lead + span.start;
+    let b = line_start + lead + span.end;
+    if b <= heading_len {
+        (TextField::Heading, a..b)
+    } else {
+        (
+            TextField::Body,
+            a.saturating_sub(heading_len)..b.saturating_sub(heading_len),
+        )
+    }
+}
+
 /// 保守单点修复：返回 (行文本内字节范围, 替换文本)。
 /// 仅覆盖字符级无歧义的类别（半角标点→全角、中文间空格/间隔符/干扰符删除、
 /// 繁体单字→简体）；拼音走用户词表确认，其余类别仅人工复核（报告 §6.2）。
@@ -1017,7 +1118,13 @@ pub fn single_fixable(label: &str) -> bool {
 
 pub fn single_fix(label: &str, text: &str) -> Option<(Range<usize>, String)> {
     let span = locate(label, text)?;
-    let piece = &text[span.clone()];
+    let replacement = replacement_for(label, &text[span.clone()])?;
+    Some((span, replacement))
+}
+
+/// 给定命中片段，计算最小替换文本（NG-023：供逐处修复复用同一判据）。
+/// 与 [`single_fix`] 同一规则；不可靠自动修复的片段返回 None。
+pub fn replacement_for(label: &str, piece: &str) -> Option<String> {
     let replacement = match label {
         "半角标点符号" => {
             let c = piece.chars().next()?;
@@ -1032,11 +1139,19 @@ pub fn single_fix(label: &str, text: &str) -> Option<(Range<usize>, String)> {
             }
             .to_owned()
         }
-        "中文间空格" | "防和谐间隔符" | "干扰符" => String::new(),
+        "中文间空格" | "干扰符" => String::new(),
+        // NG-022：·/• 可能是合法人名间隔符（如 安·娜），只提示不默认删除；
+        // 仅高置信度的 */|/^ 等屏蔽变体才提供单点删除。
+        "防和谐间隔符" => {
+            if matches!(piece.chars().next(), Some('·' | '•')) {
+                return None;
+            }
+            String::new()
+        }
         "繁体字" => convert::to_simplified(piece),
         _ => return None,
     };
-    Some((span, replacement))
+    Some(replacement)
 }
 
 /// 一条审阅词命中：词 + 章节下标 + 章内行号（1 起，含标题行）+ 行文本与字节范围。
@@ -1048,6 +1163,10 @@ pub struct TermHit {
     pub line: usize,
     pub text: String,
     pub span: Range<usize>,
+    /// 命中所在字段（NG-021）。
+    pub field: TextField,
+    /// 命中在该字段内的绝对字节范围（NG-021），界面直接消费。
+    pub range: Range<usize>,
 }
 
 /// 全书审阅词命中位置。与 [`audit_hits`] 同一口径（标题+正文、trim 行文本）；
@@ -1074,23 +1193,27 @@ pub fn term_hits(book: &crate::model::OwnedBook, terms: &[String]) -> crate::Res
     })?;
     let mut out = Vec::new();
     for (ci, c) in book.chapters.iter().enumerate() {
-        let mut text = String::new();
-        if let Some(h) = &c.heading {
-            text.push_str(h);
-        }
-        text.push_str(&c.body);
+        let heading = c.heading.clone().unwrap_or_default();
+        let heading_len = heading.len();
+        let text = format!("{heading}{}", c.body);
+        let starts = line_byte_starts(&text);
         for (ln0, raw) in text.split('\n').enumerate() {
             let line = raw.trim();
             if line.is_empty() {
                 continue;
             }
+            let line_start = starts.get(ln0).copied().unwrap_or(0);
             for m in re.find_iter(line) {
+                let span = m.start()..m.end();
+                let (field, range) = field_range(heading_len, line_start, raw, span.clone());
                 out.push(TermHit {
                     term: m.as_str().to_owned(),
                     chapter: ci,
                     line: ln0 + 1,
                     text: line.to_owned(),
-                    span: m.start()..m.end(),
+                    span,
+                    field,
+                    range,
                 });
             }
         }
@@ -1280,5 +1403,87 @@ mod tests {
         assert_eq!(last.chapter, 1);
         // 空词典不报错、无命中。
         assert!(term_hits(&book, &[]).unwrap().is_empty());
+    }
+
+    /// NG-021：命中绝对字节范围直接落在正文正确行，消除「含标题行号-1」偏移。
+    #[test]
+    fn audit_hit_range_points_to_correct_body_line() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章\n甲,乙。\n丙丁。\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let hits = audit_hits(&book);
+        let h = hits
+            .iter()
+            .find(|h| h.label == "半角标点符号")
+            .expect("半角命中");
+        assert_eq!(h.chapter, 0);
+        assert_eq!(h.line, 2); // 展示行号含标题
+        assert_eq!(h.field, TextField::Body);
+        let r = h.range.clone().expect("精确区间");
+        let body = &book.chapters[0].body;
+        assert_eq!(&body[r.clone()], ",");
+        // 区间落在正文第一行（首个换行之前），而非第二行「丙丁。」。
+        let first_nl = body.find('\n').unwrap();
+        assert!(r.end <= first_nl, "range={r:?} first_nl={first_nl}");
+    }
+
+    /// NG-023：同一行多处同类命中全部展开，供同类修复全覆盖。
+    #[test]
+    fn audit_hits_expand_all_occurrences_in_one_line() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章\n甲,乙,丙。\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let hits: Vec<_> = audit_hits(&book)
+            .into_iter()
+            .filter(|h| h.label == "半角标点符号")
+            .collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let body = &book.chapters[0].body;
+        for h in &hits {
+            let r = h.range.clone().unwrap();
+            assert_eq!(&body[r], ",");
+        }
+        assert_ne!(hits[0].range, hits[1].range);
+        // 与快速审核计数一致（按出现次数）。
+        let findings = quick_audit(&book.to_text());
+        let half = findings.iter().find(|f| f.label == "半角标点符号").unwrap();
+        assert_eq!(half.count, 2);
+    }
+
+    /// NG-022：合法人名间隔符 ·/• 不提供默认删除；高置信屏蔽变体仍可修。
+    #[test]
+    fn name_separator_is_not_auto_deleted() {
+        assert!(single_fix("防和谐间隔符", "安·娜。").is_none());
+        assert!(replacement_for("防和谐间隔符", "·").is_none());
+        assert!(replacement_for("防和谐间隔符", "•").is_none());
+        // 高置信度的 * 仍可单点删除。
+        let (span, rep) = single_fix("防和谐间隔符", "防*和谐").unwrap();
+        assert_eq!(rep, "");
+        assert_eq!(&"防*和谐"[span], "*");
+    }
+
+    /// NG-021：审阅词命中同样给出正文字段绝对区间。
+    #[test]
+    fn term_hit_range_points_to_correct_body_line() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章\n第一行正常。\n这里有敏感词。\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let hits = term_hits(&book, &["敏感词".to_string()]).unwrap();
+        assert_eq!(hits.len(), 1);
+        let h = &hits[0];
+        assert_eq!(h.field, TextField::Body);
+        assert_eq!(&book.chapters[0].body[h.range.clone()], "敏感词");
     }
 }

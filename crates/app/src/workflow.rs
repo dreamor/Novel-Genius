@@ -109,6 +109,19 @@ impl OrganizeRecord {
     }
 }
 
+/// NG-029：整理并导出的待发布候选。先整理出候选书稿，对**候选**做制作前检查，
+/// 用户确认后发布同一份候选并提交，避免「检查原稿、发布整理稿」的口径错位。
+pub(crate) struct ExportCandidate {
+    pub outcome: core::workflow::Outcome,
+    pub dir: PathBuf,
+    pub formats: Vec<core::kindle::KindleFormat>,
+    pub options: core::epub::ExportOptions,
+    pub converter: Option<PathBuf>,
+    pub record: OrganizeRecord,
+    pub revision: u64,
+    pub summary: String,
+}
+
 impl AppView {
     pub(super) fn disable_all_processing(&mut self, plan: Plan, cx: &mut Context<Self>) {
         self.plan = plan;
@@ -1204,12 +1217,8 @@ impl AppView {
             self.report("书稿刚执行过相同整理方案，请选择是否重新整理", cx);
             return;
         }
-        // 「整理并导出」同样先过统一制作前检查（P1-07），通过后再整理+出版。
-        if let Action::Export(dir) = action {
-            self.pending_organize_export = Some(dir.clone());
-            self.preflight_export(dir, cx);
-            return;
-        }
+        // NG-029：「整理并导出」先整理出候选书稿，再对**候选**做制作前检查，
+        // 确认后发布同一份候选（避免检查原稿却发布整理稿）。
         self.organize_inner(action, cx);
     }
     /// 当前文档修订与配置是否与最近一次成功提交的整理完全一致。
@@ -1230,18 +1239,14 @@ impl AppView {
     /// 确认重新整理：绕过重复执行防护，按当前方案再执行一次。
     pub(super) fn confirm_rerun(&mut self, cx: &mut Context<Self>) {
         if let Some(action) = self.rerun_prompt.take() {
-            if let Action::Export(dir) = action {
-                self.pending_organize_export = Some(dir.clone());
-                self.preflight_export(dir, cx);
-            } else {
-                self.organize_inner(action, cx);
-            }
+            self.organize_inner(action, cx);
         }
     }
     /// 不再整理，只把当前已确认书稿制作成电子书（导出页同一语义）。
     pub(super) fn export_without_reorganize(&mut self, cx: &mut Context<Self>) {
         if let Some(Action::Export(dir)) = self.rerun_prompt.take() {
             self.pending_organize_export = None;
+            self.export_candidate = None;
             self.preflight_export(dir, cx);
         }
     }
@@ -1275,17 +1280,12 @@ impl AppView {
         );
     }
     /// 制作前统一检查：阻断错误拒绝继续，风险项需用户确认，普通提醒直接放行。
+    /// NG-029：存在整理候选时对**候选书稿**检查（整理可能新增空章/重号/插图变化），
+    /// 否则对当前已确认书稿检查。
     pub(super) fn preflight_export(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if !self.idle() {
             return;
         }
-        let Some(l) = &self.loaded else {
-            return;
-        };
-        let snapshot = l.doc.snapshot();
-        let base = self.image_base();
-        let formats = self.export.format.kinds().to_vec();
-        let converter = self.converter_path(cx);
         let risky_rules = self
             .rules
             .rules
@@ -1293,9 +1293,29 @@ impl AppView {
             .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
             .count()
             + usize::from(self.rules.literals_enabled && !self.rules.literals.is_empty());
-        let epub_version = self.export.epub_version;
         let font_missing = self.export.embed_font && self.export.font_bytes.is_none();
-        let check_dir = dir.clone();
+        let (snapshot, formats, converter, epub_version, check_dir) =
+            if let Some(c) = &self.export_candidate {
+                (
+                    std::sync::Arc::new(c.outcome.book.clone()),
+                    c.formats.clone(),
+                    c.converter.clone(),
+                    c.options.version,
+                    c.dir.clone(),
+                )
+            } else {
+                let Some(l) = &self.loaded else {
+                    return;
+                };
+                (
+                    l.doc.snapshot(),
+                    self.export.format.kinds().to_vec(),
+                    self.converter_path(cx),
+                    self.export.epub_version,
+                    dir.clone(),
+                )
+            };
+        let base = self.image_base();
         self.work(
             "制作前检查…",
             cx,
@@ -1328,12 +1348,96 @@ impl AppView {
             },
         );
     }
-    /// 制作前检查放行后：若来自「整理并导出」则继续整理+出版流程，否则直接出版。
+    /// 制作前检查放行后：有整理候选则发布同一份候选，否则直接出版当前书稿。
     fn finish_preflight(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        if let Some(dir) = self.pending_organize_export.take() {
-            self.organize_inner(Action::Export(dir), cx);
+        if self.export_candidate.is_some() {
+            self.finalize_export(cx);
         } else {
             self.export_to(dir, cx);
+        }
+    }
+    /// NG-029：发布已检查的整理候选并提交（与整理提交同一事务语义）。
+    fn finalize_export(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.export_candidate.take() else {
+            return;
+        };
+        self.work(
+            "制作电子书…",
+            cx,
+            move || {
+                c.outcome
+                    .publish(&c.dir, &c.formats, c.converter.as_deref(), &c.options)?;
+                Ok(c)
+            },
+            move |v, c, cx| {
+                let summary = format!("已导出：{}\n{}", c.dir.display(), c.summary);
+                let output = Some(c.dir.clone());
+                v.commit_organized(
+                    c.outcome,
+                    c.record,
+                    summary,
+                    output,
+                    c.revision,
+                    "整理并导出",
+                    cx,
+                );
+            },
+        );
+    }
+    /// 整理结果提交（自动整理 / 整理并导出共用）：绑定修订、记录历史与最近整理戳。
+    #[allow(clippy::too_many_arguments)]
+    fn commit_organized(
+        &mut self,
+        result: core::workflow::Outcome,
+        record: OrganizeRecord,
+        summary: String,
+        output: Option<PathBuf>,
+        revision: u64,
+        action_label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(l) = &mut self.loaded else {
+            return;
+        };
+        if l.doc.revision() != revision {
+            self.report("文档已变化，未提交旧快照", cx);
+            return;
+        }
+        let lines = result.report.detail_lines();
+        if let Some(dir) = &output {
+            self.export.last_epub = Some(dir.join("book.epub"));
+        }
+        self.panel = Panel::Proof;
+        match l.doc.commit(revision, result.book) {
+            Ok(true) => {
+                let mut rec = record;
+                rec.revision = l.doc.revision();
+                rec.detail = summary.clone();
+                self.last_organize = Some(rec);
+                self.last_result = Some(OrganizeResult {
+                    lines,
+                    output,
+                    revision: l.doc.revision(),
+                    committed: true,
+                });
+                self.record_processing(action_label, &summary);
+                self.committed(&summary, cx);
+            }
+            Ok(false) => {
+                // 正文无需修改也展示本次结果；文档与配置均未变，同样记入
+                // last_organize，重复执行仍受防护（NG-009）。
+                let mut rec = record;
+                rec.detail = summary.clone();
+                self.last_organize = Some(rec);
+                self.last_result = Some(OrganizeResult {
+                    lines,
+                    output,
+                    revision: l.doc.revision(),
+                    committed: false,
+                });
+                self.report(summary, cx);
+            }
+            Err(e) => self.report(e.to_string(), cx),
         }
     }
     pub(super) fn confirm_export_check(&mut self, cx: &mut Context<Self>) {
@@ -1345,6 +1449,7 @@ impl AppView {
     }
     pub(super) fn cancel_export_check(&mut self, cx: &mut Context<Self>) {
         self.pending_organize_export = None;
+        self.export_candidate = None;
         if self.export.check.take().is_some() {
             self.report("已返回，可修改后重新制作", cx);
         }
@@ -1492,15 +1597,14 @@ impl AppView {
                 if !result.report.rules.is_empty() {
                     summary.push_str(&format!("；{}", result.report.rules));
                 }
-                let output = export.as_ref().map(|(p, _, _)| p.clone());
-                if let Some((path, formats, options)) = export {
-                    result.publish(&path, formats, converter.as_deref(), &options)?;
-                    summary = format!("已导出：{}\n{summary}", path.display());
-                }
-                Ok((result, summary, output))
+                // NG-029：整理并导出先只算候选，不立即发布；待对候选检查后再发布。
+                let export_params = export.map(|(path, formats, options)| {
+                    (path, formats.to_vec(), options, converter.clone())
+                });
+                Ok((result, summary, export_params))
             },
-            move |v, (result, summary, output), cx| {
-                let Some(l) = &mut v.loaded else { return };
+            move |v, (result, summary, export_params), cx| {
+                let Some(l) = &v.loaded else { return };
                 if l.doc.revision() != revision {
                     v.report("文档已变化，未提交旧快照", cx);
                     return;
@@ -1513,44 +1617,22 @@ impl AppView {
                     }
                     return;
                 }
-                let lines = result.report.detail_lines();
-                // 整理并导出也生成了 EPUB：供「用系统阅读器打开」（报告 §6.4）。
-                if let Some(dir) = &output {
-                    v.export.last_epub = Some(dir.join("book.epub"));
+                if let Some((dir, formats, options, converter)) = export_params {
+                    // 持有候选，对候选做制作前检查；确认后发布同一份（NG-029）。
+                    v.export_candidate = Some(ExportCandidate {
+                        outcome: result,
+                        dir: dir.clone(),
+                        formats,
+                        options,
+                        converter,
+                        record,
+                        revision,
+                        summary,
+                    });
+                    v.preflight_export(dir, cx);
+                    return;
                 }
-                v.panel = Panel::Proof;
-                match l.doc.commit(revision, result.book) {
-                    Ok(true) => {
-                        let mut rec = record;
-                        rec.revision = l.doc.revision();
-                        rec.detail = summary.clone();
-                        v.last_organize = Some(rec);
-                        v.last_result = Some(OrganizeResult {
-                            lines,
-                            output,
-                            revision: l.doc.revision(),
-                            committed: true,
-                        });
-                        v.record_processing(action_label, &summary);
-                        v.committed(&summary, cx);
-                    }
-                    Ok(false) => {
-                        // 正文无需修改也要展示本次结果（含新输出目录），
-                        // 但没有提交事务，不提供「撤销整理」。
-                        // 文档与配置均未变：同样记入 last_organize，重复执行仍受防护（NG-009）。
-                        let mut rec = record;
-                        rec.detail = summary.clone();
-                        v.last_organize = Some(rec);
-                        v.last_result = Some(OrganizeResult {
-                            lines,
-                            output,
-                            revision: l.doc.revision(),
-                            committed: false,
-                        });
-                        v.report(summary, cx);
-                    }
-                    Err(e) => v.report(e.to_string(), cx),
-                }
+                v.commit_organized(result, record, summary, None, revision, action_label, cx);
             },
         );
     }

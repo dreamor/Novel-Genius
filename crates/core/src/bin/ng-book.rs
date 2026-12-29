@@ -532,15 +532,20 @@ fn load_pinyin(opts: &Options) -> Result<Vec<(String, String)>> {
 fn export_options(
     opts: &Options,
     extras: Option<&novel_genius_core::project::ProjectExtras>,
+    project_dir: Option<&Path>,
 ) -> Result<ExportOptions> {
     let has = |flag: &str| opts.explicit.contains(flag);
     let embed_font = if let Some(path) = opts.embed_font.as_ref() {
         Some(fs::read(path).map_err(|e| Error::Book(format!("读取字体失败：{e}")))?)
     } else if !has("--embed-font") && extras.and_then(|e| e.embed_font) == Some(true) {
-        // 继承存档内嵌开关：按记录路径重载字体；缺失则不嵌入（明确提示由桌面负责）。
+        // 继承存档内嵌开关：按记录路径重载字体。NG-028：相对字体路径以项目
+        // 目录解析（与桌面一致），而非进程 CWD；缺失则不嵌入。
         extras
             .and_then(|e| e.font_path.as_ref())
-            .and_then(|p| fs::read(p).ok())
+            .and_then(|p| {
+                let resolved = novel_genius_core::project::resolve_project_path(p, project_dir);
+                fs::read(&resolved).ok()
+            })
     } else {
         None
     };
@@ -657,7 +662,7 @@ fn run_batch(opts: Options) -> Result<()> {
     if let Some(m) = easypub_migration(&opts)? {
         print!("{}", legacy_import::easypub_map::mapping_report(&m));
     }
-    let options = export_options(&opts, None)?;
+    let options = export_options(&opts, None, None)?;
     // 目录输入展开为 TXT 列表（--recursive 递归子目录），按文件名自然排序、去重；
     // 排除本次输出目录及其子目录，避免把上一轮生成的 book.txt 当作新输入。
     let inputs = batch::collect_inputs_with_output(&opts.batch_inputs, opts.recursive, &out_dir)?;
@@ -818,11 +823,13 @@ fn run(mut opts: Options) -> Result<()> {
     }
     let library = build_library(&opts)?;
     // 统一服务层装配（报告 §2.3）：与桌面共用同一处理入口。
+    let pairs = load_pairs(&opts)?;
+    let pinyin = load_pinyin(&opts)?;
     let mut req = service::ProcessingRequest::new(
         plan.clone(),
         library.clone(),
-        load_pairs(&opts)?,
-        load_pinyin(&opts)?,
+        pairs.clone(),
+        pinyin.clone(),
     );
     req.delete_duplicates = opts.delete_duplicates;
     req.renumber = opts.renumber.map(|n| (n, opts.reset_volume));
@@ -871,7 +878,11 @@ fn run(mut opts: Options) -> Result<()> {
         return Ok(());
     };
 
-    let mut options = export_options(&opts, saved_project.as_ref().map(|p| &p.extras))?;
+    let mut options = export_options(
+        &opts,
+        saved_project.as_ref().map(|p| &p.extras),
+        if is_project { source.parent() } else { None },
+    )?;
     // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
     options.image_base = Some(resource_base);
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
@@ -884,7 +895,10 @@ fn run(mut opts: Options) -> Result<()> {
     }
     println!(
         "{}：{}",
-        if opts.epub3 { "EPUB3" } else { "EPUB2" },
+        match options.version {
+            EpubVersion::V3 => "EPUB3",
+            _ => "EPUB2",
+        },
         dir.join("book.epub").display()
     );
     for &format in opts.formats {
@@ -912,8 +926,8 @@ fn run(mut opts: Options) -> Result<()> {
         }
         let mut project = Project::from_book(
             outcome.book.clone(),
-            library,
-            plan,
+            library.clone(),
+            plan.clone(),
             meta,
             newline,
             original_source.as_deref(),
@@ -925,16 +939,35 @@ fn run(mut opts: Options) -> Result<()> {
             if !has("--rules") && !has("--custreg") && !has("--remove") {
                 project.rules = saved.rules.clone();
             }
-            if !has("--plan")
-                && !has("--auto")
-                && !has("--convert")
-                && !has("--convert-phrases")
-                && !has("--easypub-migrate")
-            {
-                project.plan = saved.plan.clone();
+            // NG-008/NG-026：另存保留原方案。显式整套方案（--plan/--auto）整体
+            // 替换；局部开关（--convert/--convert-phrases/--easypub-migrate）只
+            // 覆盖对应字段，不清空原方案的缩进/重排等其余配置。
+            if has("--plan") || has("--auto") {
+                project.plan = plan.clone();
+            } else {
+                let mut sp = saved.plan.clone();
+                if has("--convert") {
+                    sp.convert = opts.convert;
+                }
+                if has("--convert-phrases") {
+                    sp.convert_phrases = true;
+                }
+                if has("--easypub-migrate") {
+                    if let Some(m) = easypub_migration(&opts)? {
+                        m.apply_to_plan(&mut sp);
+                    }
+                }
+                project.plan = sp;
             }
             project.extras = saved.extras.clone();
             project.view_state = saved.view_state.clone();
+        }
+        // NG-026：显式导入的错字词对/拼音词表写入项目词典，另存不丢失。
+        if has("--review") {
+            project.extras.review_pairs = pairs.clone();
+        }
+        if has("--pinyin") {
+            project.extras.pinyin_pairs = pinyin.clone();
         }
         // 显式导出配置写回 extras，保证另存项目与本次成书配置一致。
         if has("--epub3") || saved_project.is_none() {
@@ -989,7 +1022,10 @@ fn run(mut opts: Options) -> Result<()> {
                 action: "CLI 成书".into(),
                 detail: format!(
                     "{} · {} 章 · 输出 {}",
-                    if opts.epub3 { "EPUB3" } else { "EPUB2" },
+                    match options.version {
+                        EpubVersion::V3 => "EPUB3",
+                        _ => "EPUB2",
+                    },
                     outcome.book.chapters.len(),
                     dir.display()
                 ),

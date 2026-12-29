@@ -171,7 +171,7 @@ impl AppView {
                 *progress_state.lock().unwrap() = (0, total, String::new());
                 let session_inputs = inputs.clone();
                 // 启动即落盘一次会话：中途被杀进程也能按配置与进度续跑。
-                let _ = core::batch::save_session(&core::batch::BatchSession {
+                if let Err(e) = core::batch::save_session(&core::batch::BatchSession {
                     inputs: session_inputs.clone(),
                     out_dir: job_out.clone(),
                     recursive: session_recursive,
@@ -179,7 +179,9 @@ impl AppView {
                     config: Some(hook_config.clone()),
                     books: resume_books.clone(),
                     finished: false,
-                });
+                }) {
+                    eprintln!("批处理会话启动保存失败：{e}");
+                }
                 // 逐书持久化钩子：每本书状态变化即把进度写盘，而不是整批结束才写。
                 let persist = {
                     let inputs = session_inputs.clone();
@@ -204,7 +206,7 @@ impl AppView {
                                 })
                             })
                             .collect();
-                        let _ = core::batch::save_session(&core::batch::BatchSession {
+                        if let Err(e) = core::batch::save_session(&core::batch::BatchSession {
                             inputs: inputs.clone(),
                             out_dir: out.clone(),
                             recursive: session_recursive,
@@ -212,7 +214,9 @@ impl AppView {
                             config: Some(config.clone()),
                             books: books.to_vec(),
                             finished: false,
-                        });
+                        }) {
+                            eprintln!("批处理进度保存失败：{e}");
+                        }
                     })
                 };
                 let hooks = core::batch::BatchHooks {
@@ -259,12 +263,12 @@ impl AppView {
                     TaskState::PartialSuccess(format!("{n}/{total} 本成功，其余可续跑重试"))
                 };
                 v.record_processing("批处理", &summary);
-                v.report(summary, cx);
                 v.batch.reports = reports.clone();
                 let books = v.batch.books_slot.lock().unwrap().clone();
                 v.batch.finished = !cancelled;
                 // 持久化会话：关闭后可查看结果并按保存的配置续跑（报告 §10 / P1-05）。
-                let _ = core::batch::save_session(&core::batch::BatchSession {
+                // NG-036：保存失败明确提示，不再静默吞错。
+                let save_result = core::batch::save_session(&core::batch::BatchSession {
                     inputs: session_inputs,
                     out_dir: session_out,
                     recursive: session_recursive,
@@ -273,6 +277,13 @@ impl AppView {
                     books,
                     finished: !cancelled,
                 });
+                match save_result {
+                    Ok(()) => v.report(summary, cx),
+                    Err(e) => v.report(
+                        format!("{summary}；会话保存失败：{e}（续跑可能不可用）"),
+                        cx,
+                    ),
+                }
             },
         );
         // 批处理标记交由统一任务状态派生（报告 §2.6）；定时器随后刷新进度。
@@ -316,7 +327,10 @@ impl AppView {
         if self.batch.resume_config.is_none() {
             self.report("旧会话未保存执行配置，按当前配置续跑", cx);
         }
-        self.batch_run(cx);
+        // NG-038：续跑使用上次保存的执行配置（含规则与授权），运行前须再次确认，
+        // 不直接执行。确认面板展示输入/输出/规则摘要。
+        self.batch.confirm_run = true;
+        self.report("续跑将使用上次保存的执行配置，请核对后确认运行", cx);
     }
     /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
     pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
@@ -376,8 +390,8 @@ impl AppView {
                 self.batch.inputs.len(),
                 self.export.format.label()
             )))
-            // 输入清单可见可移除（Phase 2）：最多展示 30 项，其余计数提示。
-            .children(self.batch.inputs.iter().take(30).enumerate().map(|(i, p)| {
+            // 输入清单可见可移除（Phase 2 / NG-037）：完整列出全部输入项供核对。
+            .children(self.batch.inputs.iter().enumerate().map(|(i, p)| {
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -388,9 +402,9 @@ impl AppView {
                         v.batch_remove_input(i, cx)
                     }))
             }))
-            .when(self.batch.inputs.len() > 30, |d| {
-                d.child(note(format!("… 等共 {} 项", self.batch.inputs.len())))
-            })
+            .child(note(
+                "目录输入将在运行时递归展开为其中的 TXT（自然排序、排除历史产物）。",
+            ))
             .child(note(self.batch.out.as_ref().map_or_else(
                 || "尚未选择输出目录".into(),
                 |p| p.display().to_string(),
