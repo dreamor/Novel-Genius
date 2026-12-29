@@ -465,13 +465,36 @@ fn save_project_preserves_rules_plan_extras_and_inherits_export() {
     assert_eq!(loaded.extras.history.first().unwrap().action, "CLI 成书");
     assert!(loaded.extras.history.iter().any(|r| r.detail == "旧记录"));
 
-    // 导出继承 EPUB3 + classic 样式：与显式配置逐字节一致。
+    // 导出继承 EPUB3 + classic 样式：除 EPUB3 必需的 dcterms:modified 时间戳
+    // （取当前时间，跨秒即不同）外，其余条目逐字节一致。
     let mut opts = ExportOptions::epub2_default();
     opts.version = EpubVersion::V3;
     opts.style = StyleOptions::classic();
     let mut expected = Vec::new();
     epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
-    assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
+    let actual = fs::read(dir.join("book.epub")).unwrap();
+    let normalize = |bytes: &[u8]| -> Vec<(String, Vec<u8>)> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec())).unwrap();
+        let mut out = Vec::new();
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).unwrap();
+            let name = f.name().to_owned();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            if name.ends_with("content.opf") {
+                let s = String::from_utf8(data).unwrap();
+                let s = s
+                    .lines()
+                    .filter(|l| !l.contains("dcterms:modified"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                data = s.into_bytes();
+            }
+            out.push((name, data));
+        }
+        out
+    };
+    assert_eq!(normalize(&actual), normalize(&expected));
 }
 
 /// NG-008：显式 CLI 开关覆盖对应存档配置，其余部分仍保留。
