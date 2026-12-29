@@ -65,6 +65,9 @@ impl AppView {
                     .child(button(cx, "导入 custreg", true, Self::load_custreg))
                     .child(button(cx, "导入 remove", true, Self::load_remove)),
             )
+            .child(note(
+                "custreg 兼容提示：含超 255 字符后顾（如 {0,4096}）的 .NET 正则可能无法编译，需在规则库停用该条后再执行。",
+            ))
             .child(
                 row()
                     .child(button(cx, "导入规则 JSON", true, Self::import_rules))

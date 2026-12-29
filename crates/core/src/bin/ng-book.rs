@@ -59,7 +59,9 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --easypub-migrate 文件   显式迁移 EasyPub config.xml：覆盖已映射的排版/样式项并打印警告；
                            分章正则不自动应用（.NET 方言，须预览确认）；与 --easypub-config 互斥
   --save-project 文件      成书后另存项目存档 .ngproj（不覆盖已存在文件；--check-only 下不可用）
-  --custreg 文件           导入 txtFormat 自定义正则合集并执行（显式传入即授权）
+  --custreg 文件           导入 txtFormat 自定义正则合集并执行（显式传入即授权）；
+                           含超 255 字符后顾（如 {0,4096}）的 .NET 正则可能无法编译，
+                           须先从合集移除该条三行块再执行
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
   --rules JSON文件         导入原生规则库 JSON，按文件内启用标记执行
   --audit                  快速审核（18 项只读审计，报告命中与样例，不改正文）

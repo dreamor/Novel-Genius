@@ -102,7 +102,7 @@ cargo run --locked --release --bin ng-book -- \
 | `--split-mode 模式` | 均分边界：`lines`（默认）、`paragraphs`、`sentences`、`strict`；`strict` 为严格字数上限，可能切断句子；须配合 `--split-length` |
 | `--encoding 编码` | `auto`（默认）、`utf8`、`gb18030`、`big5`、`utf16le`、`utf16be`；BIG5 需手工选择 |
 | `--rules JSON文件` | 导入原生规则库 JSON，按文件内启用标记执行 |
-| `--custreg 文件` | 导入并执行 txtFormat 自定义正则合集，显式传入即授权 |
+| `--custreg 文件` | 导入并执行 txtFormat 自定义正则合集，显式传入即授权；含超 255 字符后顾（如 `{0,4096}`）的 .NET 正则可能无法编译，CLI 需先从合集移除该条三行块再执行（GUI 可在规则库停用该条后执行；可用 `cargo run --locked --example import_check -- <custreg.txt>` 预先检查编译失败条数） |
 | `--remove 文件` | 导入并执行 txtFormat 字面删除清单，显式传入即授权 |
 | `--review 词对文件` | 应用错字到正确字的替换对；支持制表符、等号、空格或两行一组 |
 | `--pinyin 词表文件` | 应用用户确认的拼音到汉字词表，仅整段命中 |
