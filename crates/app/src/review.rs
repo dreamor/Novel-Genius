@@ -1,0 +1,491 @@
+//! 审核与审阅工作流：快速审核、精确字符定位、单点/同类最小修复预览、
+//! 三级忽略（本次/本书/长期）与拼音建议入词表（报告 §6.2 / §7.1 模块拆分）。
+use super::panels::{button, clickable, column, heading, note, pager, row};
+use super::*;
+
+impl AppView {
+    /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与可定位问题清单，不改正文。
+    pub(super) fn run_audit(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else {
+            return;
+        };
+        let book = l.doc.snapshot();
+        self.work(
+            "快速审核中…",
+            cx,
+            move || {
+                let findings = core::review::quick_audit(&book.to_text());
+                let hits = core::review::audit_hits(&book);
+                Ok((findings, hits))
+            },
+            |v, (findings, hits), cx| {
+                v.audit.fixes = core::review::audit_fixes(&findings);
+                v.audit.findings = findings
+                    .into_iter()
+                    .map(|f| (f.label.to_owned(), f.count, f.samples))
+                    .collect();
+                v.audit.hits = hits
+                    .into_iter()
+                    .filter(|h| {
+                        let t = h.text.trim();
+                        !v.audit.whitelist.iter().any(|w| w == t)
+                            && !v.audit.global_whitelist.iter().any(|w| w == t)
+                    })
+                    .collect();
+                v.audit.hit_page = 0;
+                v.audit_focus = None;
+                let hits: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+                v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
+            },
+        );
+    }
+    /// 把命中行内 span 换算为正文绝对字节范围（报告 §6.2 精确字符定位）。
+    /// 扫描口径为「标题+正文」拼接后 trim：首行含标题，命中文本无法完整
+    /// 落在正文首行内时返回 None（仍可行级跳转，只是不做字符高亮）。
+    /// 坐标始终相对已确认书稿（loaded），与审核/审阅扫描快照同口径。
+    fn locate_hit_range(
+        &self,
+        chapter: usize,
+        line: usize,
+        text: &str,
+        span: &std::ops::Range<usize>,
+    ) -> Option<(usize, std::ops::Range<usize>)> {
+        let snap = self.loaded.as_ref()?.doc.snapshot();
+        let c = snap.chapters.get(chapter)?;
+        let body_line = line.saturating_sub(1);
+        let mut start = 0usize;
+        let mut raw = "";
+        for (n, r) in c.body.split_inclusive('\n').enumerate() {
+            if n == body_line {
+                raw = r;
+                break;
+            }
+            start += r.len();
+        }
+        let line_text = raw.trim_end_matches('\n');
+        // text 是该行 trim 后的全文，find 即行首空白长度（首行含标题时通常找不到）。
+        let off = line_text.find(text)?;
+        let a = start + off + span.start;
+        let b = start + off + span.end;
+        (a < b && b <= start + line_text.len()).then_some((chapter, a..b))
+    }
+    /// 跳到审核问题所在章：行级滚动 + 命中字符范围高亮（报告 §6.2）。
+    pub(super) fn jump_to_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let (chapter, line, label) = (h.chapter, h.line, h.label);
+        let focus = h
+            .span
+            .as_ref()
+            .and_then(|s| self.locate_hit_range(chapter, line, &h.text, s));
+        self.select(chapter, cx);
+        self.audit_focus = focus;
+        self.scroll_reading_to_line(line.saturating_sub(1));
+        self.report(format!("{label} · 第 {} 章 第 {line} 行", chapter + 1), cx);
+    }
+    /// 跳到审阅词命中位置（报告 §6.2：词典扫描给出具体位置而不只是总数）。
+    pub(super) fn jump_to_term_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.processing.term_hits.get(i) else {
+            return;
+        };
+        let (chapter, line, term) = (h.chapter, h.line, h.term.clone());
+        let focus = self.locate_hit_range(chapter, line, &h.text, &h.span);
+        self.select(chapter, cx);
+        self.audit_focus = focus;
+        self.scroll_reading_to_line(line.saturating_sub(1));
+        self.report(
+            format!("「{term}」· 第 {} 章 第 {line} 行", chapter + 1),
+            cx,
+        );
+    }
+    /// 修复此处：单条命中的最小替换，走普通预览确认（不套用排版方案，报告 §6.2）。
+    pub(super) fn fix_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.report("请先确认或取消当前预览，再修复此处", cx);
+            return;
+        }
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let Some((span, replacement)) = core::review::single_fix(h.label, &h.text) else {
+            self.report("该项不支持单点修复，请用整类建议或人工处理", cx);
+            return;
+        };
+        let Some((chapter, range)) = self.locate_hit_range(h.chapter, h.line, &h.text, &span)
+        else {
+            self.report("无法精确定位原文（首行含标题），请重新审核或人工处理", cx);
+            return;
+        };
+        let label = h.label;
+        let line = h.line;
+        let before = h.text[span.clone()].to_owned();
+        let after = replacement.clone();
+        self.preview_job(
+            move |mut book| {
+                let body = &mut book.chapters[chapter].body;
+                if body.get(range.clone()) != Some(before.as_str()) {
+                    return Err(core::Error::Edit("命中位置与原文不符，请重新审核".into()));
+                }
+                body.replace_range(range, &replacement);
+                Ok((
+                    book,
+                    format!("修复此处：{label}（第 {} 章 第 {line} 行）", chapter + 1),
+                    vec![format!("「{before}」→「{after}」")],
+                ))
+            },
+            cx,
+        );
+    }
+    /// 预览全部同类修复：同一标签的所有命中逐条最小替换，一次预览确认，
+    /// 不套用排版方案（报告 §6.2 单点修复不得携带整书格式化）。
+    pub(super) fn fix_audit_kind(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.report("请先确认或取消当前预览，再做同类修复", cx);
+            return;
+        }
+        let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        let mut skipped = 0usize;
+        for h in self.audit.hits.iter().filter(|h| h.label == label) {
+            let one = core::review::single_fix(h.label, &h.text).and_then(|(span, rep)| {
+                self.locate_hit_range(h.chapter, h.line, &h.text, &span)
+                    .map(|(ch, r)| (ch, r, rep))
+            });
+            match one {
+                Some(e) => edits.push(e),
+                None => skipped += 1,
+            }
+        }
+        if edits.is_empty() {
+            self.report(format!("{label}：没有可自动修复的命中"), cx);
+            return;
+        }
+        // 从后往前替换避免字节位移；同章重叠区间只保留靠后的一条。
+        edits.sort_by_key(|e| std::cmp::Reverse((e.0, e.1.start)));
+        let mut kept: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        for (ch, r, rep) in edits {
+            if let Some((lch, lr, _)) = kept.last() {
+                if *lch == ch && r.end > lr.start {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            kept.push((ch, r, rep));
+        }
+        let n = kept.len();
+        self.preview_job(
+            move |mut book| {
+                for (ch, r, rep) in kept {
+                    book.chapters[ch].body.replace_range(r, &rep);
+                }
+                let summary = if skipped > 0 {
+                    format!("同类修复：{label} · {n} 处（另有 {skipped} 处需人工）")
+                } else {
+                    format!("同类修复：{label} · {n} 处")
+                };
+                Ok((
+                    book,
+                    summary,
+                    vec![format!("共替换 {n} 处，未套用排版方案")],
+                ))
+            },
+            cx,
+        );
+    }
+    /// 忽略本次审核问题（仅从当前清单移除，不改正文、不写白名单）。
+    pub(super) fn ignore_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.audit.hits.len() {
+            self.audit.hits.remove(i);
+            self.audit.hit_page = self
+                .audit
+                .hit_page
+                .min(self.audit.hits.len().saturating_sub(1) / 8);
+            cx.notify();
+        }
+    }
+    /// 忽略本书：按命中行文本过滤本项目后续扫描，随项目存档持久化。
+    pub(super) fn whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(h) = self.audit.hits.get(i) {
+            let text = h.text.trim().to_owned();
+            if !text.is_empty() && !self.audit.whitelist.contains(&text) {
+                self.audit.whitelist.push(text);
+            }
+            self.audit.hits.remove(i);
+            self.audit.hit_page = self
+                .audit
+                .hit_page
+                .min(self.audit.hits.len().saturating_sub(1) / 8);
+            self.settings_changed(cx);
+            self.report("已忽略本书该命中（本项目后续扫描自动过滤）", cx);
+        }
+    }
+    /// 长期白名单：跨项目持久化到用户配置目录，所有项目后续扫描都过滤（报告 §6.2）。
+    pub(super) fn global_whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let text = h.text.trim().to_owned();
+        if !text.is_empty() && !self.audit.global_whitelist.contains(&text) {
+            self.audit.global_whitelist.push(text);
+        }
+        if let Err(e) = storage::save_global_whitelist(&self.audit.global_whitelist) {
+            self.report(format!("长期白名单保存失败：{e}"), cx);
+            return;
+        }
+        self.audit.hits.remove(i);
+        self.audit.hit_page = self
+            .audit
+            .hit_page
+            .min(self.audit.hits.len().saturating_sub(1) / 8);
+        self.report("已加入长期白名单（所有项目后续扫描自动过滤）", cx);
+        cx.notify();
+    }
+    /// 拼音类命中加入拼音词表：取建议汉字，默认停用，仍须启用并预览确认。
+    pub(super) fn add_pinyin_from_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let pairs = core::review::pinyin_suggestion_pairs(&h.text);
+        if pairs.is_empty() {
+            self.report("该行没有可建议的拼音音节", cx);
+            return;
+        }
+        let mut n = 0;
+        for (syl, han) in pairs {
+            if !self.processing.pinyin_pairs.iter().any(|(k, _)| *k == syl) {
+                self.processing.pinyin_pairs.push((syl, han));
+                n += 1;
+            }
+        }
+        // P0-04：词表内容变化即收回整表授权，新词不得继承旧授权直接执行。
+        if n > 0 {
+            self.processing.pinyin_enabled = false;
+        }
+        self.settings_changed(cx);
+        self.report(
+            format!("已加入 {n} 对拼音词（授权已重置；启用后预览确认才执行）"),
+            cx,
+        );
+    }
+    /// 拼音类命中整批加入词表：每条取首个建议，默认停用待确认（报告 §6.2）。
+    pub(super) fn add_pinyin_from_hits(&mut self, cx: &mut Context<Self>) {
+        let mut n = 0;
+        for h in self.audit.hits.iter().filter(|h| h.label == "拼音") {
+            for (syl, han) in core::review::pinyin_suggestion_pairs(&h.text) {
+                if !self.processing.pinyin_pairs.iter().any(|(k, _)| *k == syl) {
+                    self.processing.pinyin_pairs.push((syl, han));
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            self.report("没有新的拼音建议可加入", cx);
+            return;
+        }
+        self.processing.pinyin_enabled = false;
+        self.settings_changed(cx);
+        self.report(
+            format!("已加入 {n} 对拼音词（授权已重置；启用后预览确认才执行）"),
+            cx,
+        );
+    }
+    /// 多候选拼音：用户为某个音节挑选汉字，覆盖或新增词对（报告 §6.2）。
+    pub(super) fn add_pinyin_candidate(
+        &mut self,
+        syl: String,
+        han: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = self
+            .processing
+            .pinyin_pairs
+            .iter_mut()
+            .find(|(k, _)| *k == syl)
+        {
+            p.1 = han.clone();
+        } else {
+            self.processing
+                .pinyin_pairs
+                .push((syl.clone(), han.clone()));
+        }
+        // P0-04：词表内容变化即收回整表授权。
+        self.processing.pinyin_enabled = false;
+        self.settings_changed(cx);
+        self.report(format!("已选 {syl}→{han}（授权已重置，须重新启用）"), cx);
+    }
+    /// 应用一条审核修复建议：Plan 类打补丁并预览；拼音类导入词表；结构类去重预览。
+    pub(super) fn apply_audit_fix(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        use novel_genius_core::review::FixKind;
+        let Some(fix) = self.audit.fixes.iter().find(|f| f.label == label).copied() else {
+            return;
+        };
+        match fix.kind {
+            FixKind::Plan => {
+                if let Some(apply) = fix.apply {
+                    if self.audit_plan_before.is_none() {
+                        self.audit_plan_before = Some(self.plan.clone());
+                    }
+                    apply(&mut self.plan);
+                    self.proof_preview(cx);
+                }
+            }
+            FixKind::Pinyin => self.import_pinyin(cx),
+            FixKind::Structural => self.remove_duplicate_chapters(cx),
+            FixKind::Manual => self.report(format!("{label}：仅人工复核或需授权规则"), cx),
+        }
+    }
+}
+
+impl AppView {
+    /// 快速审核面板：检测→建议修复→预览，问题清单点击跳转与三级忽略（报告 §6.2）。
+    pub(super) fn audit_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        use super::core::review::FixKind;
+        let has_book = self.loaded.is_some();
+        let mut col = column()
+            .child(heading("快速审核 · 18 项只读"))
+            .child(note(
+                "扫描防和谐间隔符/半角标点/硬回车/繁体/括号引号匹配/拼音/HTML 等，仅报告不改正文。",
+            ))
+            .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
+        if !self.audit.findings.is_empty() {
+            let hits: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
+            col = col.child(note(format!("共 {hits} 处命中（检测→建议修复→预览）：")));
+            for fix in &self.audit.fixes {
+                let entry = self.audit.findings.iter().find(|(l, _, _)| l == fix.label);
+                let count = entry.map_or(0, |(_, n, _)| *n);
+                col = col.child(note(format!("{} · {count}", fix.label)).text_color(rgb(0x975412)));
+                if let Some((_, _, samples)) = entry {
+                    for s in samples.iter().take(3) {
+                        col = col.child(note(format!("  {s}")));
+                    }
+                }
+                col = col.child(note(format!("  建议：{}", fix.description)));
+                let label = fix.label;
+                let (btn, enabled) = match fix.kind {
+                    FixKind::Plan => ("应用并预览", has_book),
+                    FixKind::Pinyin => ("导入拼音词表", true),
+                    FixKind::Structural => ("删除重复章", has_book),
+                    FixKind::Manual => ("仅人工复核", false),
+                };
+                col = col.child(row().child(button(cx, btn, enabled, move |v, cx| {
+                    v.apply_audit_fix(label, cx)
+                })));
+                // 单点可修复标签：整批最小替换，一次预览（不套排版方案，报告 §6.2）。
+                if core::review::single_fixable(fix.label) {
+                    col = col.child(row().child(button(
+                        cx,
+                        "预览全部同类修复",
+                        has_book,
+                        move |v, cx| v.fix_audit_kind(label, cx),
+                    )));
+                }
+                if fix.label == "拼音" {
+                    col = col.child(row().child(button(
+                        cx,
+                        "全部加入拼音词表",
+                        has_book,
+                        Self::add_pinyin_from_hits,
+                    )));
+                }
+            }
+        }
+        if !self.audit.hits.is_empty() {
+            col = col
+                .child(heading("问题清单 · 点击跳转"))
+                .child(note(format!(
+                    "共 {} 条：点击跳转并高亮命中字符；可修复此处，或按粒度忽略（本次/本书/长期）。",
+                    self.audit.hits.len()
+                )))
+                .child(row().child(button(cx, "重新检查", has_book, Self::run_audit)));
+            let (bar, range) = pager(
+                cx,
+                "audit-hits",
+                self.audit.hits.len(),
+                self.audit.hit_page,
+                |v, n| v.audit.hit_page = n,
+            );
+            col = col.child(bar).children(range.map(|i| {
+                let h = &self.audit.hits[i];
+                let text = format!(
+                    "{} · 第{}章 L{} · {}",
+                    h.label,
+                    h.chapter + 1,
+                    h.line,
+                    h.text
+                );
+                let is_pinyin = h.label == "拼音";
+                let fixable = core::review::single_fix(h.label, &h.text).is_some();
+                // 多候选拼音：列出每个多候选音节的全部汉字供用户挑选（报告 §6.2）。
+                let cands: Vec<(String, &'static str)> = if is_pinyin {
+                    core::review::pinyin_suggestion_pairs(&h.text)
+                        .into_iter()
+                        .filter(|(syl, _)| core::review::pinyin_candidates(syl).len() > 1)
+                        .flat_map(|(syl, _)| {
+                            core::review::pinyin_candidates(&syl)
+                                .iter()
+                                .map(move |han| (syl.clone(), *han))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let item = note(text).p_2().rounded_md().w_full().bg(rgb(0xf8f2e8));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .child(clickable(cx, ("audit-hit", i), item, true, move |v, cx| {
+                        v.jump_to_audit_hit(i, cx)
+                    }))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(button(cx, "忽略本次", true, move |v, cx| {
+                                v.ignore_audit_hit(i, cx)
+                            }))
+                            .child(button(cx, "忽略本书", true, move |v, cx| {
+                                v.whitelist_audit_hit(i, cx)
+                            }))
+                            .child(button(cx, "长期白名单", true, move |v, cx| {
+                                v.global_whitelist_audit_hit(i, cx)
+                            }))
+                            .when(fixable, |d| {
+                                d.child(button(cx, "修复此处", true, move |v, cx| {
+                                    v.fix_audit_hit(i, cx)
+                                }))
+                            })
+                            .when(is_pinyin, |d| {
+                                d.child(button(cx, "加入拼音词表", true, move |v, cx| {
+                                    v.add_pinyin_from_hit(i, cx)
+                                }))
+                            }),
+                    )
+                    .when(!cands.is_empty(), |d| {
+                        d.child(note(
+                            "多候选拼音 · 点击选择汉字（加入词表后须启用并预览）：",
+                        ))
+                        .child(row().flex_wrap().children(
+                            cands.into_iter().enumerate().map(|(j, (syl, han))| {
+                                let label = format!("{syl}→{han}");
+                                clickable(
+                                    cx,
+                                    ("pinyin-cand", i * 64 + j),
+                                    note(label)
+                                        .px_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(0xc9b28a)),
+                                    true,
+                                    move |v, cx| {
+                                        v.add_pinyin_candidate(syl.clone(), han.to_owned(), cx)
+                                    },
+                                )
+                            }),
+                        ))
+                    })
+            }));
+        }
+        col
+    }
+}

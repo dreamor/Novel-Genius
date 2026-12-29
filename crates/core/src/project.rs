@@ -993,7 +993,12 @@ mod tests {
         assert_eq!(e.cover(), crate::epub::Cover::Text);
         assert_eq!(e.kindle_formats(), None);
         // 主题标签往返。
-        for theme in [Theme::Simple, Theme::Webnovel, Theme::Classic, Theme::Custom] {
+        for theme in [
+            Theme::Simple,
+            Theme::Webnovel,
+            Theme::Classic,
+            Theme::Custom,
+        ] {
             e.theme = Some(theme_label(theme).to_owned());
             assert_eq!(e.theme(), theme);
             assert_eq!(e.style_options().theme, theme);

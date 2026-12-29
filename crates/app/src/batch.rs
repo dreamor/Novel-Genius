@@ -1,0 +1,494 @@
+//! 批处理会话：输入管理、运行/取消/续跑与逐书进度持久化（报告 §7.1 模块拆分）。
+//! 业务规则在核心 [`core::batch`]；本模块只收集参数、驱动任务状态与展示进度。
+use super::panels::{button, column, heading, note, row, toggle};
+use super::*;
+use std::{fs, path::PathBuf, time::Duration};
+
+impl AppView {
+    pub(super) fn batch_pick_inputs(&mut self, cx: &mut Context<Self>) {
+        self.task = TaskState::running("选择输入文件", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let files = rfd::AsyncFileDialog::new()
+                .add_filter("TXT", &["txt"])
+                .pick_files()
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                if let Some(files) = files {
+                    v.batch.inputs = files.into_iter().map(|f| f.path().to_owned()).collect();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn batch_pick_out(&mut self, cx: &mut Context<Self>) {
+        self.task = TaskState::running("选择输出目录", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let out = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                if let Some(f) = out {
+                    v.batch.out = Some(f.path().to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// 移除一项批处理输入（Phase 2：输入清单可见可管理）。
+    pub(super) fn batch_remove_input(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.batch.inputs.len() {
+            self.batch.inputs.remove(i);
+            cx.notify();
+        }
+    }
+    pub(super) fn batch_run(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        self.batch.confirm_run = false;
+        let Some(out_dir) = self.batch.out.clone() else {
+            return;
+        };
+        // 排除本次输出目录及其子目录，防止递归扫描把上一轮产物当作新输入。
+        let inputs = match core::batch::collect_inputs_with_output(
+            &self.batch.inputs,
+            self.batch.recursive,
+            &out_dir,
+        ) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                self.report("批处理未找到任何 TXT 输入", cx);
+                return;
+            }
+            Err(e) => {
+                self.report(e.to_string(), cx);
+                return;
+            }
+        };
+        let total = inputs.len();
+        // 会话持久化所需（报告 §10）：展开后的输入/输出/递归。
+        let session_inputs = inputs.clone();
+        let session_out = out_dir.clone();
+        let session_recursive = self.batch.recursive;
+        // 续跑优先用会话保存的执行配置；新跑则快照当前界面配置（P1-05）。
+        let resume_books = std::mem::take(&mut self.batch.resume_books);
+        let config = match self.batch.resume_config.take() {
+            Some(cfg) => cfg,
+            None => {
+                let mut options = self.export_options(cx);
+                // 字体字节不随会话落盘：只留「启用内嵌」标记，续跑按 font_path 重载。
+                if options.embed_font.is_some() {
+                    options.embed_font = Some(Vec::new());
+                }
+                core::batch::BatchConfig {
+                    plan: self.plan.clone(),
+                    rules: self.rules.clone(),
+                    pairs: self.authorized_pairs(),
+                    pinyin: self.authorized_pinyin(),
+                    formats: self.export.format.kinds().to_vec(),
+                    export_epub: true,
+                    retries: self
+                        .batch
+                        .retry_field
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap_or(0),
+                    options,
+                    converter: self.converter_path(cx),
+                    font_path: self.export.font_path.as_ref().map(PathBuf::from),
+                }
+            }
+        };
+        let plan = config.plan.clone();
+        let pairs = config.pairs.clone();
+        let pinyin = config.pinyin.clone();
+        let retry = config.retries;
+        let mut options = config.options.clone();
+        if options
+            .embed_font
+            .as_ref()
+            .is_some_and(|bytes| bytes.is_empty())
+        {
+            options.embed_font = config.font_path.as_ref().and_then(|p| fs::read(p).ok());
+        }
+        // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
+        let converter = config.converter.clone().or_else(|| self.converter_path(cx));
+        let job = core::batch::BatchJob {
+            inputs,
+            rules: config.rules.clone(),
+            out_dir,
+            formats: config.formats.clone(),
+            export_epub: true,
+        };
+        // 启动即落盘一次会话：中途被杀进程也能按配置与进度续跑。
+        let _ = core::batch::save_session(&core::batch::BatchSession {
+            inputs: session_inputs.clone(),
+            out_dir: session_out.clone(),
+            recursive: session_recursive,
+            reports: Vec::new(),
+            config: Some(config.clone()),
+            books: resume_books.clone(),
+            finished: false,
+        });
+        // 逐书持久化钩子：每本书状态变化即把进度写盘，而不是整批结束才写。
+        let books_slot = self.batch.books_slot.clone();
+        let persist = {
+            let inputs = session_inputs.clone();
+            let out = session_out.clone();
+            let config = config.clone();
+            std::sync::Arc::new(move |books: &[core::batch::BookProgress]| {
+                *books_slot.lock().unwrap() = books.to_vec();
+                let reports = books
+                    .iter()
+                    .filter_map(|b| {
+                        let ok = match b.stage {
+                            core::batch::BookStage::Done => true,
+                            core::batch::BookStage::Failed | core::batch::BookStage::Cancelled => {
+                                false
+                            }
+                            _ => return None,
+                        };
+                        Some(core::batch::BatchReport {
+                            file: b.file.clone(),
+                            ok,
+                            message: b.message.clone(),
+                            chapters: b.chapters,
+                        })
+                    })
+                    .collect();
+                let _ = core::batch::save_session(&core::batch::BatchSession {
+                    inputs: inputs.clone(),
+                    out_dir: out.clone(),
+                    recursive: session_recursive,
+                    reports,
+                    config: Some(config.clone()),
+                    books: books.to_vec(),
+                    finished: false,
+                });
+            })
+        };
+        let hooks = core::batch::BatchHooks {
+            resume: resume_books,
+            persist: Some(persist),
+        };
+        // 每次启动重置取消标志，供「取消批处理」按钮置位。
+        self.batch.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = self.batch.cancel.clone();
+        let cancel_flag = cancel.clone();
+        // 进度共享给后台回调；UI 定时刷新，运行中始终可见进度与取消入口。
+        let progress_state = self.batch.progress.clone();
+        *progress_state.lock().unwrap() = (0, total, String::new());
+        let control = core::batch::BatchControl {
+            pinyin,
+            cancel,
+            retries: retry,
+        };
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let Ok(keep) = this.update(cx, |v, cx| {
+                if v.batch_running() {
+                    // 取消中保持 Cancelling 阶段，不被进度定时器覆盖（报告 §2.6）。
+                    if !v.batch_cancelling() {
+                        let (i, total, file) = v.batch.progress.lock().unwrap().clone();
+                        // 保留任务开始时刻，已耗时不被进度刷新重置（报告 §7.3）。
+                        let started = match &v.task {
+                            TaskState::Running { started, .. } => *started,
+                            _ => std::time::Instant::now(),
+                        };
+                        v.task = TaskState::Running {
+                            label: "批处理".into(),
+                            progress: Some((i + 1, total)),
+                            batch: true,
+                            started,
+                            file,
+                        };
+                    }
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }) else {
+                break;
+            };
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+        self.work(
+            "正在批量处理…",
+            cx,
+            move || {
+                Ok(core::batch::run_controlled_with_hooks(
+                    &job,
+                    converter.as_deref(),
+                    &plan,
+                    &options,
+                    pairs,
+                    &control,
+                    &hooks,
+                    move |i, total, file| {
+                        *progress_state.lock().unwrap() = (i, total, file.to_owned());
+                    },
+                ))
+            },
+            move |v, reports, cx| {
+                let n = reports.iter().filter(|r| r.ok).count();
+                let total = reports.len();
+                let cancelled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
+                let summary = if cancelled {
+                    format!("批处理已取消：成功 {n}/{total}")
+                } else {
+                    format!("批处理成功 {n}/{total}")
+                };
+                // 统一任务终态（报告 §7.3）：全部失败不得显示为完成；
+                // 部分成功单列，提示可续跑重试。
+                v.task = if cancelled || total == 0 || n == total {
+                    TaskState::Completed
+                } else if n == 0 {
+                    TaskState::Failed(format!("批处理全部失败（{total} 本），详见批处理面板"))
+                } else {
+                    TaskState::PartialSuccess(format!("{n}/{total} 本成功，其余可续跑重试"))
+                };
+                v.record_processing("批处理", &summary);
+                v.report(summary, cx);
+                v.batch.reports = reports.clone();
+                let books = v.batch.books_slot.lock().unwrap().clone();
+                v.batch.finished = !cancelled;
+                // 持久化会话：关闭后可查看结果并按保存的配置续跑（报告 §10 / P1-05）。
+                let _ = core::batch::save_session(&core::batch::BatchSession {
+                    inputs: session_inputs,
+                    out_dir: session_out,
+                    recursive: session_recursive,
+                    reports,
+                    config: Some(config),
+                    books,
+                    finished: !cancelled,
+                });
+            },
+        );
+        // 批处理标记交由统一任务状态派生（报告 §2.6）；定时器随后刷新进度。
+        self.task = TaskState::running("批处理", Some((1, total)), true);
+    }
+    /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
+    pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        let Some(session) = core::batch::load_session() else {
+            self.report("没有可续跑的批处理会话", cx);
+            return;
+        };
+        // 旧会话无逐书进度：退回只重跑失败文件；新会话全量输入，Done 由核心跳过。
+        let (inputs, books) = if session.books.is_empty() {
+            let failed: Vec<PathBuf> = session
+                .reports
+                .iter()
+                .filter(|r| !r.ok)
+                .map(|r| PathBuf::from(&r.file))
+                .collect();
+            (failed, Vec::new())
+        } else {
+            (session.inputs.clone(), session.books.clone())
+        };
+        let resumable = !books.is_empty()
+            && books
+                .iter()
+                .any(|b| !matches!(b.stage, core::batch::BookStage::Done))
+            || books.is_empty() && !inputs.is_empty();
+        if !resumable {
+            self.report("上次批处理已全部完成，没有可续跑的文件", cx);
+            return;
+        }
+        self.batch.inputs = inputs;
+        self.batch.out = Some(session.out_dir);
+        self.batch.recursive = session.recursive;
+        self.batch.resume_books = books;
+        self.batch.resume_config = session.config;
+        if self.batch.resume_config.is_none() {
+            self.report("旧会话未保存执行配置，按当前配置续跑", cx);
+        }
+        self.batch_run(cx);
+    }
+    /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
+    pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
+        self.task = TaskState::running("选择目录", None, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let dir = rfd::AsyncFileDialog::new().pick_folder().await;
+            let _ = this.update(cx, |v, cx| {
+                v.task = TaskState::Idle;
+                if let Some(dir) = dir {
+                    v.batch.inputs.push(dir.path().to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// 协作取消正在运行的批处理：当前文件处理完后不再开始新文件。
+    pub(super) fn batch_cancel(&mut self, cx: &mut Context<Self>) {
+        self.batch
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.task = TaskState::Cancelling;
+        self.report("已请求取消批处理（当前文件完成后停止）", cx);
+    }
+}
+
+impl AppView {
+    /// 批处理面板：输入清单、运行前确认、逐书阶段与结果（Phase 2 / P1-05）。
+    pub(super) fn batch_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        let idle = !self.batch_running();
+        let ready = idle
+            && self.batch.out.is_some()
+            && !self.batch.inputs.is_empty()
+            && self.plan.validate().is_ok();
+        let books = self.batch.books_slot.lock().unwrap().clone();
+        let resumable = idle
+            && (self.batch.reports.iter().any(|r| !r.ok)
+                || (!self.batch.finished
+                    && books
+                        .iter()
+                        .any(|b| !matches!(b.stage, core::batch::BookStage::Done))));
+        column()
+            .child(heading("批处理"))
+            .child(note(format!("任务状态：{}", self.batch_phase())))
+            .child(
+                row()
+                    .child(button(cx, "选择输入文件", idle, Self::batch_pick_inputs))
+                    .child(button(cx, "选择目录", idle, Self::batch_pick_dir))
+                    .child(button(cx, "选择输出目录", idle, Self::batch_pick_out)),
+            )
+            .child(toggle(cx, "递归子目录", self.batch.recursive, |v| {
+                v.batch.recursive = !v.batch.recursive;
+            }))
+            .child(note(format!(
+                "输入 {} 项（文件/目录，仅 .txt，自然排序）· {}",
+                self.batch.inputs.len(),
+                self.export.format.label()
+            )))
+            // 输入清单可见可移除（Phase 2）：最多展示 30 项，其余计数提示。
+            .children(self.batch.inputs.iter().take(30).enumerate().map(|(i, p)| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
+                row()
+                    .child(note(format!("{}. {name}", i + 1)).flex_1().min_w_0())
+                    .child(button(cx, "移除", idle, move |v, cx| {
+                        v.batch_remove_input(i, cx)
+                    }))
+            }))
+            .when(self.batch.inputs.len() > 30, |d| {
+                d.child(note(format!("… 等共 {} 项", self.batch.inputs.len())))
+            })
+            .child(note(self.batch.out.as_ref().map_or_else(
+                || "尚未选择输出目录".into(),
+                |p| p.display().to_string(),
+            )))
+            .child(note(self.rule_summary()))
+            .child(note(
+                "批处理使用自动探测编码，直接执行当前排版、已启用的规则、已授权的替换对与拼音词表。可先用单本「整理预览」复核。",
+            ))
+            .child(note("失败重试次数（0 表示不重试）："))
+            .child(self.batch.retry_field.clone())
+            .when_some(self.plan.validate().err(), |d, e| {
+                d.child(note(e.to_string()).text_color(rgb(0xa34a17)))
+            })
+            .when(!idle, |d| {
+                let (i, total, file) = self.batch.progress.lock().unwrap().clone();
+                d.child(
+                    note(if total == 0 {
+                        "正在准备…".to_owned()
+                    } else {
+                        format!("进度 {}/{total} · {file}", i + 1)
+                    })
+                    .text_color(rgb(0x975412)),
+                )
+            })
+            // 运行前确认（Phase 2）：核对输入/输出/规则后再执行。
+            .when(self.batch.confirm_run && idle, |d| {
+                d.child(heading("确认运行批处理？"))
+                    .child(note(format!(
+                        "输入 {} 项 → {}\n{}",
+                        self.batch.inputs.len(),
+                        self.batch.out.as_ref().map_or_else(
+                            || "（未选择输出目录）".into(),
+                            |p| p.display().to_string(),
+                        ),
+                        self.rule_summary()
+                    )))
+                    .child(
+                        row()
+                            .child(button(cx, "确认运行", ready, |v, cx| {
+                                v.batch.confirm_run = false;
+                                v.batch_run(cx);
+                            }))
+                            .child(button(cx, "返回修改", true, |v, cx| {
+                                v.batch.confirm_run = false;
+                                cx.notify();
+                            })),
+                    )
+            })
+            .child(
+                row()
+                    .child(button(
+                        cx,
+                        if idle {
+                            "运行批处理"
+                        } else {
+                            "运行中…"
+                        },
+                        ready && !self.batch.confirm_run,
+                        |v, cx| {
+                            v.batch.confirm_run = true;
+                            cx.notify();
+                        },
+                    ))
+                    .child(button(cx, "取消批处理", !idle, Self::batch_cancel))
+                    .child(button(cx, "续跑", resumable, Self::batch_resume)),
+            )
+            // 逐书阶段（P1-05）：运行中与结束后都可查看每本书的状态。
+            .when(!books.is_empty(), |d| {
+                d.child(heading("逐书进度")).children(books.iter().map(|b| {
+                    let stage = match b.stage {
+                        core::batch::BookStage::Pending => "等待",
+                        core::batch::BookStage::Running => "处理中",
+                        core::batch::BookStage::Done => "成功",
+                        core::batch::BookStage::Failed => "失败",
+                        core::batch::BookStage::Cancelled => "已取消",
+                    };
+                    let name = std::path::Path::new(&b.file)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| b.file.clone());
+                    note(format!("{stage} · {name}"))
+                        .when(matches!(b.stage, core::batch::BookStage::Failed), |d| {
+                            d.text_color(rgb(0xa34a17))
+                        })
+                }))
+            })
+            .when(!self.batch.reports.is_empty(), |d| {
+                d.child(heading("处理结果"))
+            })
+            .children(self.batch.reports.iter().map(|r| {
+                note(format!(
+                    "{} · {}\n{}",
+                    if r.ok { "成功" } else { "失败" },
+                    r.file,
+                    r.message
+                ))
+                .when(!r.ok, |d| d.text_color(rgb(0xa34a17)))
+            }))
+    }
+}
