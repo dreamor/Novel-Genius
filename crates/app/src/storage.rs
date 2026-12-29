@@ -1489,7 +1489,9 @@ fn write_package(
             fs::create_dir_all(parent)?;
         }
         fs::copy(&src, &target)?;
-        let rel_str = rel.to_string_lossy().into_owned();
+        // 包内引用一律用正斜杠（Markdown/EPUB 路径语法）；Windows 的
+        // PathBuf::display 会输出反斜杠，直接改写正文会产生非法引用。
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         if rel_str != *raw {
             rewrites.push((raw.clone(), rel_str.clone()));
         }
