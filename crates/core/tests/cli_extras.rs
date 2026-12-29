@@ -11,7 +11,7 @@ use novel_genius_core::{
 };
 use std::{
     fs,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write},
     path::Path,
     process::{Command, Output},
 };
@@ -458,6 +458,80 @@ fn normalize_epub3_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         out.push((name, data));
     }
     out
+}
+
+#[test]
+fn normalize_epub3_entries_ignores_timestamp_but_keeps_content() {
+    let book = OwnedBook::from_text("第1章 起\n正文甲。\n", "试灯", None, None).unwrap();
+    let mut opts = ExportOptions::epub2_default();
+    opts.version = EpubVersion::V3;
+    let mut base = Vec::new();
+    epub::write_epub(Cursor::new(&mut base), &book.as_book(), &opts).unwrap();
+
+    // 在不 sleep 的前提下构造跨秒副本：替换 content.opf 时间戳并按 zip 重新打包。
+    let repack = |new_ts: Option<&str>, replace_body: bool| -> Vec<u8> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(base.clone())).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut out);
+            for i in 0..zip.len() {
+                let mut f = zip.by_index(i).unwrap();
+                let name = f.name().to_owned();
+                let method = if name == "mimetype" {
+                    zip::CompressionMethod::Stored
+                } else {
+                    zip::CompressionMethod::Deflated
+                };
+                let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+                w.start_file(&name, opts).unwrap();
+                let mut data = Vec::new();
+                f.read_to_end(&mut data).unwrap();
+                if name.ends_with("content.opf") {
+                    if let Some(ts) = new_ts {
+                        let s = String::from_utf8(data).unwrap();
+                        let s = s
+                            .lines()
+                            .map(|l| {
+                                if l.contains("dcterms:modified") {
+                                    format!("  <meta property=\"dcterms:modified\">{ts}</meta>")
+                                } else {
+                                    l.to_owned()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        data = s.into_bytes();
+                    }
+                } else if replace_body {
+                    let s = String::from_utf8_lossy(&data).into_owned();
+                    if s.contains("正文甲。") {
+                        data = s.replace("正文甲。", "正文乙。").into_bytes();
+                    }
+                }
+                w.write_all(&data).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        out.into_inner()
+    };
+
+    // 1) 复现原始失败条件：时间戳不同导致原始 zip 字节不同（旧 assert_eq!(raw) 必失败）。
+    let later = repack(Some("2099-01-01T00:00:00Z"), false);
+    assert_ne!(
+        base, later,
+        "原始字节应因时间戳不同而不同，复现 CI 跨秒失败前提"
+    );
+    let norm_base = normalize_epub3_entries(&base);
+    assert!(norm_base.len() > 1, "归一化结果不应为空");
+    assert_eq!(norm_base, normalize_epub3_entries(&later));
+
+    // 2) 反例保护：即使时间戳不同，正文真实改动仍必须被识别出来。
+    let tampered = repack(Some("2099-01-01T00:00:00Z"), true);
+    assert_ne!(
+        norm_base,
+        normalize_epub3_entries(&tampered),
+        "正文改动不得被归一化掩盖"
+    );
 }
 
 /// NG-008：--save-project 另存保留原存档规则/方案/工作现场，导出继承存档配置。
