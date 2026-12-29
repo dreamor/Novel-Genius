@@ -98,6 +98,33 @@ impl TaskState {
     pub fn is_busy(&self) -> bool {
         matches!(self, Self::Running { .. } | Self::Cancelling)
     }
+    /// 状态栏展示文本（报告 §2.6/§7.3）：运行标签/进度/当前文件/已耗时、
+    /// 取消中、部分成功与失败原因；空闲/完成无附加文本。
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::Running {
+                label,
+                progress,
+                started,
+                file,
+                ..
+            } => {
+                let mut s = match progress {
+                    Some((done, total)) => format!("{label} · {done}/{total}"),
+                    None => label.clone(),
+                };
+                if !file.is_empty() {
+                    s.push_str(&format!(" · {file}"));
+                }
+                s.push_str(&format!(" · 已耗时 {}s", started.elapsed().as_secs()));
+                Some(s)
+            }
+            Self::Cancelling => Some("取消中…".into()),
+            Self::PartialSuccess(s) => Some(format!("部分成功：{s}")),
+            Self::Failed(e) => Some(format!("失败：{e}")),
+            Self::Idle | Self::Completed => None,
+        }
+    }
     /// 统一构造运行态：记录开始时刻，当前文件随后由进度回调填充。
     pub(crate) fn running(
         label: impl Into<String>,

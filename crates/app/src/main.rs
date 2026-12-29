@@ -512,29 +512,7 @@ impl AppView {
     /// 任务详情（报告 §2.6/§7.3）：标签/进度/当前文件/已耗时、取消中、
     /// 部分成功与失败原因，供状态栏展示。
     fn task_detail(&self) -> Option<String> {
-        match &self.task {
-            TaskState::Running {
-                label,
-                progress,
-                started,
-                file,
-                ..
-            } => {
-                let mut s = match progress {
-                    Some((done, total)) => format!("{label} · {done}/{total}"),
-                    None => label.clone(),
-                };
-                if !file.is_empty() {
-                    s.push_str(&format!(" · {file}"));
-                }
-                s.push_str(&format!(" · 已耗时 {}s", started.elapsed().as_secs()));
-                Some(s)
-            }
-            TaskState::Cancelling => Some("取消中…".into()),
-            TaskState::PartialSuccess(s) => Some(format!("部分成功：{s}")),
-            TaskState::Failed(e) => Some(format!("失败：{e}")),
-            _ => None,
-        }
+        self.task.detail()
     }
     fn idle(&self) -> bool {
         !self.busy()
@@ -811,8 +789,10 @@ impl AppView {
         self.processing.term_hit_page = 0;
         self.audit.clear_results();
         self.audit_focus = None;
-        // 文档变化后章节下标可能位移，清空多选避免误删。
+        // 文档变化后章节下标可能位移，清空多选避免误删；阅读区选区同样失效。
         self.selected_set.clear();
+        self.read_anchor = None;
+        self.read_sel = None;
         // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，
         // 导航/编辑不被 O(全书字符) 的统计阻塞。标题/作者字段已在上面同步。
         self.stats_sequence += 1;
@@ -1051,6 +1031,37 @@ mod ui_tests {
         for source in ["a", "shift-enter", "ctrl-enter", "alt-space"] {
             assert!(!super::activates(&event(source, false)));
         }
+    }
+
+    #[test]
+    fn task_state_reports_busy_and_detail() {
+        use super::TaskState;
+        assert!(TaskState::Idle.detail().is_none());
+        assert!(TaskState::Completed.detail().is_none());
+        assert!(!TaskState::Idle.is_busy());
+        assert!(!TaskState::Completed.is_busy());
+        let running = TaskState::running("按当前方案整理中…", None, false);
+        assert!(running.is_busy());
+        assert!(running.detail().unwrap().starts_with("按当前方案整理中…"));
+        let with_progress = TaskState::running("批处理", Some((2, 5)), true);
+        assert!(with_progress.detail().unwrap().starts_with("批处理 · 2/5"));
+        // 当前文件与已耗时随状态栏文本展示（报告 §7.3）。
+        let mut with_file = TaskState::running("批处理", Some((2, 5)), true);
+        if let TaskState::Running { file, .. } = &mut with_file {
+            *file = "a.txt".into();
+        }
+        let d = with_file.detail().unwrap();
+        assert!(d.contains("a.txt") && d.contains("已耗时"), "{d}");
+        // 取消中与失败都应阻止并发启动，并给出可读状态。
+        let cancelling = TaskState::Cancelling;
+        assert!(cancelling.is_busy());
+        assert_eq!(cancelling.detail().as_deref(), Some("取消中…"));
+        let partial = TaskState::PartialSuccess("3 本失败".into());
+        assert!(!partial.is_busy());
+        assert_eq!(partial.detail().as_deref(), Some("部分成功：3 本失败"));
+        let failed = TaskState::Failed("磁盘已满".into());
+        assert!(!failed.is_busy());
+        assert_eq!(failed.detail().as_deref(), Some("失败：磁盘已满"));
     }
 }
 
@@ -1549,7 +1560,7 @@ impl Render for DragGhost {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 排空平台「打开方���」投递的���件（Finder Open With），延迟到下一 tick 打开，
+        // 排空平台「打开方式」投递的文件（Finder Open With），延迟到下一 tick 打开，
         // 避免在渲染期间改动文档状态。
         let pending: Vec<String> = self.pending_open.lock().unwrap().drain(..).collect();
         if let Some(path) = pending.first().and_then(|u| url_to_path(u)) {

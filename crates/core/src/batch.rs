@@ -183,8 +183,14 @@ pub fn run_controlled_with_hooks(
         }
     };
     persist(&books);
-    let workflow =
-        Workflow::new(plan, &job.rules, pairs).map(|flow| flow.with_pinyin(control.pinyin.clone()));
+    // 统一服务层装配（报告 §7.2）：批处理与桌面/CLI 单本共用同一处理入口。
+    let request = crate::service::ProcessingRequest::new(
+        plan.clone(),
+        job.rules.clone(),
+        pairs,
+        control.pinyin.clone(),
+    );
+    let workflow = crate::service::prepare(&request);
     // 转换器缺失是确定性错误：整批立即失败，不逐本尝试、不重试、不产出半成品。
     let converter_missing = (!job.formats.is_empty()
         && crate::kindle::calibre::locate(converter).is_none())
@@ -666,27 +672,41 @@ pub fn session_path() -> Option<PathBuf> {
     crate::project::config_dir().map(|d| d.join("batch-session.json"))
 }
 
+/// 保存批处理会话（原子写，写入指定的会话文件路径）。
+pub fn save_session_in(path: &Path, session: &BatchSession) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(session).map_err(|e| Error::Book(e.to_string()))?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut tmp = match dir {
+        Some(d) => tempfile::NamedTempFile::new_in(d)?,
+        None => tempfile::NamedTempFile::new()?,
+    };
+    use std::io::Write;
+    tmp.write_all(&json)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// 读取指定的批处理会话存档（不存在或损坏返回 None）。
+pub fn load_session_in(path: &Path) -> Option<BatchSession> {
+    let s = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
 /// 保存批处理会话（原子写）。
 pub fn save_session(session: &BatchSession) -> Result<()> {
     let Some(path) = session_path() else {
         return Err(Error::Book("无法确定配置目录".into()));
     };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_vec_pretty(session).map_err(|e| Error::Book(e.to_string()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    use std::io::Write;
-    tmp.write_all(&json)?;
-    tmp.persist(&path).map_err(|e| e.error)?;
-    Ok(())
+    save_session_in(&path, session)
 }
 
 /// 读取上次批处理会话（不存在返回 None）。
 pub fn load_session() -> Option<BatchSession> {
     let path = session_path()?;
-    let s = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&s).ok()
+    load_session_in(&path)
 }
 
 #[cfg(test)]
@@ -1223,5 +1243,47 @@ mod tests {
         let files = collect_inputs(std::slice::from_ref(&root), true).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name().unwrap(), "第1章.txt");
+    }
+
+    #[test]
+    fn batch_session_round_trips_and_keeps_failed_reports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("batch-session.json");
+        let session = BatchSession {
+            inputs: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")],
+            out_dir: PathBuf::from("/tmp/out"),
+            recursive: true,
+            reports: vec![
+                BatchReport {
+                    file: "/tmp/a.txt".into(),
+                    ok: true,
+                    message: "已完成".into(),
+                    chapters: 2,
+                },
+                BatchReport {
+                    file: "/tmp/b.txt".into(),
+                    ok: false,
+                    message: "已取消".into(),
+                    chapters: 0,
+                },
+            ],
+            config: None,
+            books: Vec::new(),
+            finished: false,
+        };
+        save_session_in(&path, &session).unwrap();
+        let back = load_session_in(&path).unwrap();
+        assert_eq!(back.inputs, session.inputs);
+        assert_eq!(back.out_dir, PathBuf::from("/tmp/out"));
+        assert!(back.recursive);
+        assert_eq!(back.reports.len(), 2);
+        assert!(back.reports[0].ok);
+        assert!(!back.reports[1].ok);
+        assert_eq!(back.reports[1].message, "已取消");
+        // 缺失或损坏的会话文件返回 None，不阻断启动。
+        assert!(load_session_in(&tmp.path().join("missing.json")).is_none());
+        let bad = tmp.path().join("bad.json");
+        fs::write(&bad, "{not json").unwrap();
+        assert!(load_session_in(&bad).is_none());
     }
 }

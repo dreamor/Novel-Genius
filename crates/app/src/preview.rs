@@ -249,9 +249,10 @@ impl AppView {
             Ok(true) => {
                 if let Some(mut rec) = record {
                     rec.revision = l.doc.revision();
-                    rec.detail = label;
+                    rec.detail = label.clone();
                     self.last_organize = Some(rec);
                 }
+                self.record_processing("应用预览", &label);
                 self.committed("已应用，可撤销", cx)
             }
             Ok(false) => {

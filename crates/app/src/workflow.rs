@@ -27,6 +27,25 @@ fn search_rule(query: &str, replacement: Option<&str>, regex: bool) -> core::Res
     })
 }
 
+/// 向导步进（0..=5，共 6 步）；到达末步后不再前进。
+pub(crate) const WIZARD_LAST_STEP: usize = 5;
+pub(crate) fn workflow_step_next(step: usize) -> usize {
+    (step + 1).min(WIZARD_LAST_STEP)
+}
+
+/// 按 (逻辑行, 行内字节偏移) 端点提取章节正文选区（报告 §6.1 字符级拖选）。
+/// 反向区间、越界或非字符边界返回 None，不 panic。
+pub(crate) fn copy_range(body: &str, s: (usize, usize), e: (usize, usize)) -> Option<&str> {
+    let line_start = |n: usize| -> usize { body.split_inclusive('\n').take(n).map(str::len).sum() };
+    let a = line_start(s.0) + s.1;
+    let b = line_start(e.0) + e.1;
+    if a < b && b <= body.len() && body.is_char_boundary(a) && body.is_char_boundary(b) {
+        Some(&body[a..b])
+    } else {
+        None
+    }
+}
+
 pub(crate) enum Action {
     Preview,
     PlanOnly,
@@ -175,19 +194,7 @@ impl AppView {
     }
     /// 记录一次处理（报告 §2.5 ProcessingHistory），新→旧，最多 50 条。
     pub(super) fn record_processing(&mut self, action: &str, detail: &str) {
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.project.history.insert(
-            0,
-            project::ProcessingRecord {
-                at,
-                action: action.to_owned(),
-                detail: detail.to_owned(),
-            },
-        );
-        self.project.history.truncate(50);
+        project::push_history(&mut self.project.history, action, detail);
     }
     /// 一键制作向导（报告 §10）：分步引导，复用既有操作。
     pub(super) fn start_wizard(&mut self, cx: &mut Context<Self>) {
@@ -259,7 +266,7 @@ impl AppView {
             );
             return;
         }
-        self.wizard_step += 1;
+        self.wizard_step = workflow_step_next(self.wizard_step);
         cx.notify();
     }
     /// 返回上一步：后续相关确认自动失效（报告 §6.3）。
@@ -291,13 +298,8 @@ impl AppView {
         let Some(c) = self.active().and_then(|bk| bk.chapters.get(self.selected)) else {
             return;
         };
-        // (逻辑行, 行内字节偏移) → 全章字节偏移。
-        let line_start =
-            |n: usize| -> usize { c.body.split_inclusive('\n').take(n).map(str::len).sum() };
-        let a = line_start(s.0) + s.1;
-        let b = line_start(e.0) + e.1;
-        if a < b && b <= c.body.len() {
-            let text = &c.body[a..b];
+        // (逻辑行, 行内字节偏移) → 全章字节偏移，字符级精确复制。
+        if let Some(text) = copy_range(&c.body, s, e) {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
             self.report(format!("已复制选区（{} 字符）", text.chars().count()), cx);
         }
@@ -1466,7 +1468,7 @@ impl AppView {
             }
             _ => None,
         };
-        // 本次实际执行的配置：成功提交��记入 last_organize，供重复执行防护。
+        // 本次实际执行的配置：成功提交后记入 last_organize，供重复执行防护。
         let record = OrganizeRecord {
             revision,
             fingerprint: core::service::organize_fingerprint(&plan, &rules, &pairs, &pinyin),
@@ -1721,5 +1723,24 @@ mod tests {
             .unwrap()
             .compile()
             .is_err());
+    }
+    #[test]
+    fn copy_range_extracts_char_precise_selection_and_clamps() {
+        let body = "甲乙\n丙丁\n戊\n";
+        // 跨行字符级选区：第 0 行第 3 字节（乙前）→ 第 1 行第 3 字节（丙前）。
+        assert_eq!(copy_range(body, (0, 3), (1, 3)), Some("乙\n丙"));
+        // 行内选区。
+        assert_eq!(copy_range(body, (0, 0), (0, 6)), Some("甲乙"));
+        // 末行无换行也完整取出；越界/反向/非字符边界返回 None，不 panic。
+        assert_eq!(copy_range("甲\n乙", (1, 0), (1, 3)), Some("乙"));
+        assert_eq!(copy_range(body, (1, 0), (0, 0)), None);
+        assert_eq!(copy_range(body, (9, 0), (10, 0)), None);
+        assert_eq!(copy_range(body, (0, 1), (0, 4)), None);
+    }
+    #[test]
+    fn wizard_next_stops_at_last_step() {
+        assert_eq!(workflow_step_next(0), 1);
+        assert_eq!(workflow_step_next(WIZARD_LAST_STEP), WIZARD_LAST_STEP);
+        assert_eq!(workflow_step_next(WIZARD_LAST_STEP + 3), WIZARD_LAST_STEP);
     }
 }
