@@ -1,4 +1,4 @@
-; Novel-Genius Windows 安装器（NSIS，需 makensis）。
+﻿; Novel-Genius Windows 安装器（NSIS，需 makensis）。
 ; 由 scripts/bundle-windows.ps1 调用：makensis /DROOT=<仓库根> /DBIN=<exe路径> installer.nsi
 ; 产物：target/NovelGenius-Setup.exe。实机安装/卸载尚待 Windows 验证。
 
