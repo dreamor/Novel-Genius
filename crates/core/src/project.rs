@@ -501,8 +501,14 @@ fn write_json_temp(json: &str, path: &Path) -> Result<tempfile::NamedTempFile> {
 }
 
 /// 相对源路径归一为基于存档目录的绝对路径（P0-05）；绝对路径返回 None 不改写。
+/// 带根路径（Unix `/tmp/…`、Windows `\tmp\…` 或盘符路径）一律视为绝对：
+/// Windows 上 `is_relative()` 对无盘符的根路径返回 true，若误判为相对会把它
+/// 拼到存档目录甚至当前盘符下（跨平台 CI 回归）。
 fn normalize_source_path(source: Option<&str>, path: &Path) -> Option<String> {
-    let s = source.filter(|s| Path::new(s).is_relative())?;
+    let s = source.filter(|s| {
+        let p = Path::new(s);
+        p.is_relative() && !p.has_root()
+    })?;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1075,6 +1081,29 @@ mod tests {
     }
 
     /// §7.4：借用视图保存同样执行 P0-05 相对源路径归一。
+    #[test]
+    fn rooted_source_path_is_never_rewritten_on_any_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.ngproj");
+        // Unix 绝对路径在 Windows 上 is_relative() 为 true，但带根不得改写
+        // （否则被拼到当前盘符下，跨平台 CI 回归）。
+        assert_eq!(normalize_source_path(Some("/tmp/样例.txt"), &archive), None);
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_source_path(Some(r"\tmp\样例.txt"), &archive),
+                None
+            );
+            assert_eq!(
+                normalize_source_path(Some(r"C:\tmp\样例.txt"), &archive),
+                None
+            );
+        }
+        // 真相对路径仍按存档目录归一为绝对路径。
+        let n = normalize_source_path(Some("稿件/样例.txt"), &archive).unwrap();
+        assert!(Path::new(&n).is_absolute(), "{n}");
+        assert!(n.ends_with("样例.txt"), "{n}");
+    }
+
     #[test]
     fn recovery_parts_normalizes_relative_source_path() {
         let dir = tempfile::tempdir().unwrap();
