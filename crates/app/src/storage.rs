@@ -104,6 +104,7 @@ impl AppView {
         self.task = TaskState::Running {
             label: "选择文件".into(),
             progress: None,
+            batch: false,
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -788,6 +789,7 @@ impl AppView {
         self.task = TaskState::Running {
             label: "选择输出位置".into(),
             progress: None,
+            batch: false,
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1216,6 +1218,7 @@ impl AppView {
         self.task = TaskState::Running {
             label: "选择输入文件".into(),
             progress: None,
+            batch: false,
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1237,6 +1240,7 @@ impl AppView {
         self.task = TaskState::Running {
             label: "选择输出目录".into(),
             progress: None,
+            batch: false,
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1251,10 +1255,18 @@ impl AppView {
         })
         .detach();
     }
+    /// 移除一项批处理输入（Phase 2：输入清单可见可管理）。
+    pub(super) fn batch_remove_input(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.batch.inputs.len() {
+            self.batch.inputs.remove(i);
+            cx.notify();
+        }
+    }
     pub(super) fn batch_run(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {
             return;
         }
+        self.batch.confirm_run = false;
         let Some(out_dir) = self.batch.out.clone() else {
             return;
         };
@@ -1383,13 +1395,11 @@ impl AppView {
         };
         // 每次启动重置取消标志，供「取消批处理」按钮置位。
         self.batch.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.batch.cancelling = false;
         let cancel = self.batch.cancel.clone();
         let cancel_flag = cancel.clone();
         // 进度共享给后台回调；UI 定时刷新，运行中始终可见进度与取消入口。
         let progress_state = self.batch.progress.clone();
         *progress_state.lock().unwrap() = (0, total, String::new());
-        self.batch.running = true;
         let control = core::batch::BatchControl {
             pinyin,
             cancel,
@@ -1400,13 +1410,14 @@ impl AppView {
                 .timer(Duration::from_millis(200))
                 .await;
             let Ok(keep) = this.update(cx, |v, cx| {
-                if v.batch.running {
+                if v.batch_running() {
                     // 取消中保持 Cancelling 阶段，不被进度定时器覆盖（报告 §2.6）。
-                    if !v.batch.cancelling {
+                    if !v.batch_cancelling() {
                         let (i, total, _) = v.batch.progress.lock().unwrap().clone();
                         v.task = TaskState::Running {
                             label: "批处理".into(),
                             progress: Some((i + 1, total)),
+                            batch: true,
                         };
                     }
                     cx.notify();
@@ -1465,6 +1476,12 @@ impl AppView {
                 });
             },
         );
+        // 批处理标记交由统一任务状态派生（报告 §2.6）；定时器随后刷新进度。
+        self.task = TaskState::Running {
+            label: "批处理".into(),
+            progress: Some((1, total)),
+            batch: true,
+        };
     }
     /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
     pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {
@@ -1511,6 +1528,7 @@ impl AppView {
         self.task = TaskState::Running {
             label: "选择目录".into(),
             progress: None,
+            batch: false,
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1530,7 +1548,6 @@ impl AppView {
         self.batch
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.batch.cancelling = true;
         self.task = TaskState::Cancelling;
         self.report("已请求取消批处理（当前文件完成后停止）", cx);
     }

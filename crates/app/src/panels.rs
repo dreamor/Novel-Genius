@@ -1551,33 +1551,62 @@ impl AppView {
                 let fs = 14. * style.font_size_percent as f32 / 100.;
                 let lh = fs * style.line_height_percent as f32 / 100.;
                 let indent = "　".repeat(style.indent_em.round() as usize);
+                // 真实正文样例（Phase 2）：取当前章前两个非空行，超长截断；
+                // 无书稿时回退示意文案。
+                let clip = |s: &str| -> String {
+                    let t = s.trim();
+                    if t.chars().count() > 120 {
+                        let mut out: String = t.chars().take(120).collect();
+                        out.push('…');
+                        out
+                    } else {
+                        t.to_owned()
+                    }
+                };
+                let sample: Vec<String> = self
+                    .active()
+                    .and_then(|b| b.chapters.get(self.selected))
+                    .map(|c| c.body.lines().filter(|l| !l.trim().is_empty()).take(2).map(clip).collect())
+                    .unwrap_or_default();
+                let (p1, p2) = match sample.len() {
+                    0 => (
+                        "这是正文排版示例。缩进、行高与段距按当前电子书样式渲染。".to_owned(),
+                        "第二段示意。实际效果以阅读器为准。".to_owned(),
+                    ),
+                    1 => (sample[0].clone(), String::new()),
+                    _ => (sample[0].clone(), sample[1].clone()),
+                };
                 div()
                     .p_3()
                     .rounded_md()
                     .bg(rgb(0xfffcf5))
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .child(div().text_size(px(fs)).line_height(px(lh)).child(format!(
-                        "{indent}这是正文排版示例。缩进、行高与段距按当前电子书样式渲染。"
-                    )))
                     .child(
                         div()
-                            .mt(px(style.paragraph_spacing_em * fs))
                             .text_size(px(fs))
                             .line_height(px(lh))
-                            .child(format!("{indent}第二段示意。实际效果以阅读器为准。")),
+                            .whitespace_normal()
+                            .child(format!("{indent}{p1}")),
                     )
+                    .when(!p2.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .mt(px(style.paragraph_spacing_em * fs))
+                                .text_size(px(fs))
+                                .line_height(px(lh))
+                                .whitespace_normal()
+                                .child(format!("{indent}{p2}")),
+                        )
+                    })
             })
             .when_some(self.active().map(|b| b.chapters.len()), |d, n| {
-                d.child(note(format!(
-                    "最终目录（前 40 项 / 共 {n} 项，按层级嵌套）："
-                )))
+                d.child(note(format!("最终目录（共 {n} 项，按层级嵌套）：")))
             })
             .when_some(self.active(), |d, book| {
                 d.children(
                     book.chapters
                         .iter()
-                        .take(40)
                         .map(|c| note(format!("{}{}", "　".repeat(c.level as usize), c.title))),
                 )
             })
@@ -1598,6 +1627,39 @@ impl AppView {
                 ))
                 .text_color(rgb(if *ok { MUTED } else { 0xa33822 }))
             }))
+            // 可嵌入插图的实际缩略图（Phase 2）：最多 8 张，按资源基准解析相对路径。
+            .child({
+                let base = self.image_base();
+                let thumbs: Vec<std::path::PathBuf> = self
+                    .image_list
+                    .iter()
+                    .filter(|(_, ok)| *ok)
+                    .take(8)
+                    .filter_map(|(raw, _)| {
+                        let p = std::path::Path::new(raw);
+                        if p.is_absolute() {
+                            Some(p.to_path_buf())
+                        } else {
+                            base.as_ref().map(|b| b.join(p))
+                        }
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(thumbs.into_iter().map(|p| {
+                        div()
+                            .w(px(64.))
+                            .h(px(64.))
+                            .overflow_hidden()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(gpui::img(p).w(px(64.)).h(px(64.)))
+                    }))
+            })
     }
 
     fn export_panel(&self, cx: &Context<Self>) -> gpui::Div {
@@ -1938,20 +2000,32 @@ impl AppView {
         col.child(
             row()
                 .child(button(cx, "上一步", step > 0, Self::wizard_prev))
-                .child(button(cx, "下一步", step < 5, Self::wizard_next))
+                .child(button(
+                    cx,
+                    "下一步",
+                    step < 5 && self.wizard_can_next(),
+                    Self::wizard_next,
+                ))
                 .child(button(cx, "关闭向导", true, Self::close_wizard)),
         )
     }
 
     pub(super) fn batch_panel(&self, cx: &Context<Self>) -> gpui::Div {
-        let idle = !self.batch.running;
+        let idle = !self.batch_running();
         let ready = idle
             && self.batch.out.is_some()
             && !self.batch.inputs.is_empty()
             && self.plan.validate().is_ok();
+        let books = self.batch.books_slot.lock().unwrap().clone();
+        let resumable = idle
+            && (self.batch.reports.iter().any(|r| !r.ok)
+                || (!self.batch.finished
+                    && books
+                        .iter()
+                        .any(|b| !matches!(b.stage, core::batch::BookStage::Done))));
         column()
             .child(heading("批处理"))
-            .child(note(format!("任务状态：{}", self.batch.phase())))
+            .child(note(format!("任务状态：{}", self.batch_phase())))
             .child(
                 row()
                     .child(button(cx, "选择输入文件", idle, Self::batch_pick_inputs))
@@ -1966,6 +2040,21 @@ impl AppView {
                 self.batch.inputs.len(),
                 self.export.format.label()
             )))
+            // 输入清单可见可移除（Phase 2）：最多展示 30 项，其余计数提示。
+            .children(self.batch.inputs.iter().take(30).enumerate().map(|(i, p)| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
+                row()
+                    .child(note(format!("{}. {name}", i + 1)).flex_1().min_w_0())
+                    .child(button(cx, "移除", idle, move |v, cx| {
+                        v.batch_remove_input(i, cx)
+                    }))
+            }))
+            .when(self.batch.inputs.len() > 30, |d| {
+                d.child(note(format!("… 等共 {} 项", self.batch.inputs.len())))
+            })
             .child(note(self.batch.out.as_ref().map_or_else(
                 || "尚未选择输出目录".into(),
                 |p| p.display().to_string(),
@@ -1990,6 +2079,30 @@ impl AppView {
                     .text_color(rgb(0x975412)),
                 )
             })
+            // 运行前确认（Phase 2）：核对输入/输出/规则后再执行。
+            .when(self.batch.confirm_run && idle, |d| {
+                d.child(heading("确认运行批处理？"))
+                    .child(note(format!(
+                        "输入 {} 项 → {}\n{}",
+                        self.batch.inputs.len(),
+                        self.batch.out.as_ref().map_or_else(
+                            || "（未选���输出目录）".into(),
+                            |p| p.display().to_string(),
+                        ),
+                        self.rule_summary()
+                    )))
+                    .child(
+                        row()
+                            .child(button(cx, "确认运行", ready, |v, cx| {
+                                v.batch.confirm_run = false;
+                                v.batch_run(cx);
+                            }))
+                            .child(button(cx, "返回修改", true, |v, cx| {
+                                v.batch.confirm_run = false;
+                                cx.notify();
+                            })),
+                    )
+            })
             .child(
                 row()
                     .child(button(
@@ -1999,17 +2112,35 @@ impl AppView {
                         } else {
                             "运行中…"
                         },
-                        ready,
-                        Self::batch_run,
+                        ready && !self.batch.confirm_run,
+                        |v, cx| {
+                            v.batch.confirm_run = true;
+                            cx.notify();
+                        },
                     ))
                     .child(button(cx, "取消批处理", !idle, Self::batch_cancel))
-                    .child(button(
-                        cx,
-                        "续跑失败",
-                        idle && self.batch.reports.iter().any(|r| !r.ok),
-                        Self::batch_resume,
-                    )),
+                    .child(button(cx, "续跑", resumable, Self::batch_resume)),
             )
+            // 逐书阶段（P1-05）：运行中与结束后都可查看每本书的状态。
+            .when(!books.is_empty(), |d| {
+                d.child(heading("逐书进度")).children(books.iter().map(|b| {
+                    let stage = match b.stage {
+                        core::batch::BookStage::Pending => "等待",
+                        core::batch::BookStage::Running => "处理中",
+                        core::batch::BookStage::Done => "成功",
+                        core::batch::BookStage::Failed => "失败",
+                        core::batch::BookStage::Cancelled => "已取消",
+                    };
+                    let name = std::path::Path::new(&b.file)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| b.file.clone());
+                    note(format!("{stage} · {name}"))
+                        .when(matches!(b.stage, core::batch::BookStage::Failed), |d| {
+                            d.text_color(rgb(0xa34a17))
+                        })
+                }))
+            })
             .when(!self.batch.reports.is_empty(), |d| {
                 d.child(heading("处理结果"))
             })

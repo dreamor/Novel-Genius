@@ -682,10 +682,36 @@ impl AppView {
         self.wizard_step = 0;
         cx.notify();
     }
-    pub(super) fn wizard_next(&mut self, cx: &mut Context<Self>) {
-        if self.wizard_step < 5 {
-            self.wizard_step += 1;
+    /// 向导「下一步」前置条件（Phase 2）：缺配置时禁止跳步。
+    pub(super) fn wizard_can_next(&self) -> bool {
+        match self.wizard_step {
+            0 => self.loaded.is_some(),
+            2 => self
+                .loaded
+                .as_ref()
+                .is_some_and(|l| !l.doc.book().title.trim().is_empty()),
+            3 => self.output_dir().is_some(),
+            4 => self.preview.is_some() || self.last_result.is_some(),
+            _ => true,
         }
+    }
+    pub(super) fn wizard_next(&mut self, cx: &mut Context<Self>) {
+        if self.wizard_step >= 5 {
+            return;
+        }
+        if !self.wizard_can_next() {
+            self.report(
+                match self.wizard_step {
+                    0 => "请先打开小说",
+                    2 => "请先填写书名",
+                    3 => "请先选择输出位置",
+                    _ => "请先生成整理预览",
+                },
+                cx,
+            );
+            return;
+        }
+        self.wizard_step += 1;
         cx.notify();
     }
     pub(super) fn wizard_prev(&mut self, cx: &mut Context<Self>) {

@@ -118,7 +118,10 @@ pub(crate) enum TaskState {
     Running {
         label: String,
         progress: Option<(usize, usize)>,
+        /// 是否批处理任务：批处理阶段/面板由统一任务状态派生（报告 §2.6）。
+        batch: bool,
     },
+    /// 取消中（仅批处理支持协作取消）。
     Cancelling,
     Completed,
     Failed(String),
@@ -335,8 +338,6 @@ pub(crate) struct BatchState {
     pub inputs: Vec<PathBuf>,
     pub out: Option<PathBuf>,
     pub reports: Vec<core::batch::BatchReport>,
-    pub running: bool,
-    pub cancelling: bool,
     pub recursive: bool,
     /// 协作取消标志：置 true 后不再开始新文件。
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -347,25 +348,12 @@ pub(crate) struct BatchState {
     pub books_slot: std::sync::Arc<std::sync::Mutex<Vec<core::batch::BookProgress>>>,
     /// 整批是否已正常结束（false=中断/取消，可续跑）。
     pub finished: bool,
+    /// 运行前确认（Phase 2）：展示输入/输出/规则摘要，确认后才执行。
+    pub confirm_run: bool,
     /// 续跑专用：会话保存的执行配置（优先于当前界面配置）。
     pub resume_config: Option<core::batch::BatchConfig>,
     /// 续跑专用：会话保存的逐书进度（Done 跳过，其余沿用同一输出目录续跑）。
     pub resume_books: Vec<core::batch::BookProgress>,
-}
-
-impl BatchState {
-    /// 正式任务阶段表达（报告 2.6）：空闲/运行中/取消中/已完成。
-    pub fn phase(&self) -> &'static str {
-        if self.running && self.cancelling {
-            "取消中"
-        } else if self.running {
-            "运行中"
-        } else if !self.reports.is_empty() {
-            "已完成"
-        } else {
-            "空闲"
-        }
-    }
 }
 
 struct AppView {
@@ -597,14 +585,13 @@ impl AppView {
                 inputs: Vec::new(),
                 out: None,
                 reports: Vec::new(),
-                running: false,
-                cancelling: false,
                 recursive: false,
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 progress: std::sync::Arc::new(std::sync::Mutex::new((0, 0, String::new()))),
                 retry_field: cx.new(|cx| Field::new("0".to_owned(), "失败重试次数", cx)),
                 books_slot: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 finished: true,
+                confirm_run: false,
                 resume_config: None,
                 resume_books: Vec::new(),
             },
@@ -761,10 +748,38 @@ impl AppView {
     fn busy(&self) -> bool {
         self.task.is_busy()
     }
+    /// 批处理运行中（含取消中）：由统一任务状态派生，不再单独维护标志。
+    pub(crate) fn batch_running(&self) -> bool {
+        matches!(
+            self.task,
+            TaskState::Running { batch: true, .. } | TaskState::Cancelling
+        )
+    }
+    pub(crate) fn batch_cancelling(&self) -> bool {
+        matches!(self.task, TaskState::Cancelling)
+    }
+    /// 批处理阶段表达（报告 §2.6）：空闲/运行中/取消中/已完成/部分成功/已中断。
+    pub(crate) fn batch_phase(&self) -> &'static str {
+        if self.batch_cancelling() {
+            "取消中"
+        } else if self.batch_running() {
+            "运行中"
+        } else if !self.batch.reports.is_empty() {
+            if !self.batch.finished {
+                "已中断"
+            } else if self.batch.reports.iter().any(|r| !r.ok) {
+                "部分成功"
+            } else {
+                "已完成"
+            }
+        } else {
+            "空闲"
+        }
+    }
     /// 任务详情（报告 §2.6）：运行标签/进度、取消中、失败原因，供状态栏展示。
     fn task_detail(&self) -> Option<String> {
         match &self.task {
-            TaskState::Running { label, progress } => Some(match progress {
+            TaskState::Running { label, progress, .. } => Some(match progress {
                 Some((done, total)) => format!("{label} · {done}/{total}"),
                 None => label.clone(),
             }),
@@ -996,14 +1011,13 @@ impl AppView {
         self.task = TaskState::Running {
             label: label.to_owned(),
             progress: None,
+            batch: false,
         };
         self.report(label, cx);
         let task = cx.background_executor().spawn(async move { job() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.batch.running = false;
-                this.batch.cancelling = false;
                 match result {
                     Ok(value) => {
                         this.task = TaskState::Completed;
@@ -1374,7 +1388,7 @@ impl AppView {
             .border_color(rgb(BORDER))
             .text_size(px(13.));
         if self.busy() {
-            if self.batch.running {
+            if self.batch_running() {
                 return base.child(self.batch_panel(cx));
             }
             return base
