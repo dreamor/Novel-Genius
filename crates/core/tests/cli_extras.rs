@@ -550,7 +550,7 @@ fn save_project_relative_source_resolves_against_cwd_not_archive_dir() {
     let proj_path = tmp.path().join("projects/a.ngproj");
     let loaded = Project::load(&proj_path).unwrap();
     let src = loaded.source_path.as_deref().unwrap();
-    assert!(src.ends_with("books/a.txt"), "{src}");
+    assert!(Path::new(src).ends_with("books/a.txt"), "{src}");
     assert!(!src.contains("projects"), "源路径被误拼到存档目录：{src}");
     assert!(Path::new(src).is_absolute(), "{src}");
 
