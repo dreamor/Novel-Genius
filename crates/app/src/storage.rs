@@ -1242,6 +1242,89 @@ impl AppView {
             cx,
         );
     }
+    /// 显式迁移 EasyPub config.xml（报告 §8.2）：只覆盖映射到的排版/样式项；
+    /// 分章正则不自动应用（.NET 方言，须人工确认后走分章面板）。
+    pub(super) fn import_easypub(&mut self, cx: &mut Context<Self>) {
+        self.choose(
+            rfd::AsyncFileDialog::new().add_filter("EasyPub config", &["xml"]),
+            false,
+            cx,
+            |v, path, cx| {
+                v.work(
+                    "解析 EasyPub 配置…",
+                    cx,
+                    move || Ok(text::decode_strict(&fs::read(path)?)?.0),
+                    |v, s, cx| match core::legacy_import::easypub::parse_config(&s) {
+                        Ok(cfg) => {
+                            let m = core::legacy_import::easypub_map::map_config(&cfg);
+                            v.apply_easypub_mapping(&m, cx);
+                        }
+                        Err(e) => v.report(e.to_string(), cx),
+                    },
+                );
+            },
+        );
+    }
+    /// 应用映射结果（与文件对话框解耦，供回归测试直接调用）。
+    pub(super) fn apply_easypub_mapping(
+        &mut self,
+        m: &core::legacy_import::easypub_map::EasyPubMapping,
+        cx: &mut Context<Self>,
+    ) {
+        m.apply_to_plan(&mut self.plan);
+        let (lh, fs) = m.style_overrides();
+        if lh.is_some() || fs.is_some() {
+            // 切到自定义样式：先以当前主题样式填充各自定义项，再覆盖映射值。
+            let cur = self.export_options(cx).style;
+            let set = |f: &Entity<Field>, val: String, cx: &mut Context<Self>| {
+                f.update(cx, |f, cx| f.set_value(val, cx));
+            };
+            set(
+                &self.export.custom_size,
+                cur.font_size_percent.to_string(),
+                cx,
+            );
+            set(
+                &self.export.custom_line,
+                cur.line_height_percent.to_string(),
+                cx,
+            );
+            set(
+                &self.export.custom_margin,
+                cur.margin_top_px.to_string(),
+                cx,
+            );
+            set(&self.export.custom_indent, cur.indent_em.to_string(), cx);
+            set(
+                &self.export.custom_spacing,
+                cur.paragraph_spacing_em.to_string(),
+                cx,
+            );
+            set(
+                &self.export.custom_font,
+                cur.font_family.clone().unwrap_or_default(),
+                cx,
+            );
+            self.export.theme = Theme::Custom;
+            if let Some(n) = fs {
+                set(&self.export.custom_size, n.to_string(), cx);
+            }
+            if let Some(n) = lh {
+                set(&self.export.custom_line, n.to_string(), cx);
+            }
+        }
+        self.settings_changed(cx);
+        self.report(
+            format!(
+                "EasyPub 迁移：应用 {} 项；分章正则 {} 条未应用（.NET 方言须人工确认），未映射 {} 项。{}",
+                m.mapped_keys.len(),
+                m.split_candidates.len(),
+                m.unmapped.len(),
+                m.warnings.join("；")
+            ),
+            cx,
+        );
+    }
     fn write_json(&mut self, json: core::Result<String>, name: &str, cx: &mut Context<Self>) {
         let data = match json {
             Ok(s) => s,

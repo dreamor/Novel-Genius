@@ -1,5 +1,5 @@
 //! CLI 补齐项集成测试：--cover/--style/.ngproj 载入/--save-project/--pinyin/
-//! --easypub-config/--convert-phrases。仅自造文本，不调用 Calibre。
+//! --easypub-config/--easypub-migrate/--convert-phrases。仅自造文本，不调用 Calibre。
 use novel_genius_core::{
     automation::Plan,
     epub::{self, Cover, EpubVersion, ExportOptions},
@@ -239,6 +239,86 @@ fn easypub_config_report_is_read_only() {
     assert!(out.contains("未应用"));
     assert!(out.contains("splitmode = 0"));
     assert_eq!(fs::read_to_string(&src).unwrap(), text);
+}
+
+/// --easypub-migrate 显式迁移：覆盖映射项并随存档持久化；分章正则不应用。
+#[test]
+fn easypub_migrate_applies_mapped_options_and_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    let text = "第1章 甲\n正文甲\n\n正文甲二\n";
+    fs::write(&src, text).unwrap();
+    let cfg = tmp.path().join("config.xml");
+    fs::write(
+        &cfg,
+        "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<EasyPubConfig>
+<MyRegExp><FullReg><data>^正文</data></FullReg></MyRegExp>
+<RecentOptions>
+<removeblankline>1</removeblankline>
+<addspace>1</addspace>
+<addspacecount>2</addspacecount>
+<lineheight>125</lineheight>
+<fontsize>120</fontsize>
+<splitmode>0</splitmode>
+</RecentOptions>
+</EasyPubConfig>",
+    )
+    .unwrap();
+    let dir = tmp.path().join("导出");
+    let proj = tmp.path().join("书.ngproj");
+    let result = command(&src)
+        .arg(&dir)
+        .args(["--format", "epub", "--easypub-migrate"])
+        .arg(&cfg)
+        .arg("--save-project")
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let out = stdout(&result);
+    assert!(out.contains("EasyPub 显式映射"));
+    assert!(out.contains("lineheight → 行高 125%"));
+    assert!(out.contains("未自动应用"));
+    assert!(out.contains("splitmode"));
+    let p = Project::load(&proj).unwrap();
+    assert_eq!(p.plan.indent.as_deref(), Some("　　"));
+    assert_eq!(p.plan.paragraph_blank_lines, Some(0));
+    let style = p.extras.style_options();
+    assert_eq!(style.line_height_percent, 125);
+    assert_eq!(style.font_size_percent, 120);
+    // FullReg「^正文」未被应用：仍按默认标题分章，只有 1 章。
+    assert_eq!(p.book.chapters.len(), 1);
+    assert_eq!(fs::read_to_string(&src).unwrap(), text);
+}
+
+/// --easypub-migrate 与 --easypub-config 互斥；批处理不支持迁移。
+#[test]
+fn easypub_migrate_conflicts_and_batch_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("输入.txt");
+    fs::write(&src, "第1章 甲\n正文\n").unwrap();
+    let cfg = tmp.path().join("config.xml");
+    fs::write(&cfg, "<EasyPubConfig/>").unwrap();
+    let bad = command(&src)
+        .args(["--check-only", "--easypub-config"])
+        .arg(&cfg)
+        .arg("--easypub-migrate")
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let out = tmp.path().join("out");
+    let bad = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .arg("--batch")
+        .arg(&out)
+        .arg(&src)
+        .arg("--easypub-migrate")
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!out.exists());
 }
 
 /// 批处理目录化：目录输入递归收集 + 自然排序 + 拼音词表还原。

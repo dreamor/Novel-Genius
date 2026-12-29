@@ -676,3 +676,50 @@ fn dictionary_changes_revoke_pair_authorization(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.delete_pinyin_pair(0, cx));
     view.update(cx, |v, _| assert!(!v.processing.pinyin_enabled));
 }
+
+/// EasyPub 显式迁移：只覆盖映射项，切自定义样式保留原主题其余参数，
+/// 分章正则不应用，状态栏给出警告。
+#[gpui::test]
+fn easypub_migration_applies_mapped_items_only(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "迁移书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        v.plan.compact_han = true;
+        v.plan.indent = Some("\t".into());
+        v.export.theme = Theme::Webnovel;
+        let cfg = core::legacy_import::easypub::parse_config(
+            "<EasyPubConfig>\
+             <MyRegExp><FullReg><data>^正文</data></FullReg></MyRegExp>\
+             <RecentOptions>\
+             <removeblankline>1</removeblankline>\
+             <addspace>1</addspace><addspacecount>2</addspacecount>\
+             <lineheight>125</lineheight><fontsize>120</fontsize>\
+             <splitmode>0</splitmode>\
+             </RecentOptions></EasyPubConfig>",
+        )
+        .unwrap();
+        let m = core::legacy_import::easypub_map::map_config(&cfg);
+        v.apply_easypub_mapping(&m, cx);
+        // 映射项覆盖；未映射项保留。
+        assert_eq!(v.plan.indent.as_deref(), Some("　　"));
+        assert_eq!(v.plan.paragraph_blank_lines, Some(0));
+        assert!(v.plan.compact_han);
+        // 样式切到自定义：行高/字号取映射值，其余沿用原主题。
+        assert_eq!(v.export.theme, Theme::Custom);
+        let style = v.export_options(cx).style;
+        assert_eq!(style.line_height_percent, 125);
+        assert_eq!(style.font_size_percent, 120);
+        assert_eq!(
+            style.paragraph_spacing_em,
+            StyleOptions::webnovel().paragraph_spacing_em
+        );
+        // 分章正则未应用：章节数不变。
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters.len(), 2);
+        assert!(v.project.dirty);
+        assert!(v.status.contains("EasyPub 迁移"));
+        assert!(v.status.contains("未应用"));
+        assert!(v.status.contains(".NET 方言"));
+    });
+}

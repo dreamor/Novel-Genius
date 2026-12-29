@@ -56,6 +56,8 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
   --review 词对文件        错→正 替换对（制表符/等号/空格/两行一组），授权应用到正文
   --pinyin 词表文件        用户确认的 拼音→汉字 词表，仅整段命中还原正文（显式传入即授权）
   --easypub-config 文件    只读解析 EasyPub config.xml 并报告（不应用任何正则/选项）
+  --easypub-migrate 文件   显式迁移 EasyPub config.xml：覆盖已映射的排版/样式项并打印警告；
+                           分章正则不自动应用（.NET 方言，须预览确认）；与 --easypub-config 互斥
   --save-project 文件      成书后另存项目存档 .ngproj（不覆盖已存在文件；--check-only 下不可用）
   --custreg 文件           导入 txtFormat 自定义正则合集并执行（显式传入即授权）
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
@@ -98,6 +100,7 @@ struct Options {
     review: Option<PathBuf>,
     pinyin: Option<PathBuf>,
     easypub_config: Option<PathBuf>,
+    easypub_migrate: Option<PathBuf>,
     save_project: Option<PathBuf>,
     custreg: Option<PathBuf>,
     remove: Option<PathBuf>,
@@ -142,6 +145,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         review: None,
         pinyin: None,
         easypub_config: None,
+        easypub_migrate: None,
         save_project: None,
         custreg: None,
         remove: None,
@@ -236,6 +240,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         }
         if key == "--easypub-config" {
             options.easypub_config = Some(value.into());
+            continue;
+        }
+        if key == "--easypub-migrate" {
+            options.easypub_migrate = Some(value.into());
             continue;
         }
         if key == "--save-project" {
@@ -365,6 +373,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--reset-volume", options.reset_volume),
             ("--save-project", options.save_project.is_some()),
             ("--easypub-config", options.easypub_config.is_some()),
+            ("--easypub-migrate", options.easypub_migrate.is_some()),
         ] {
             if set {
                 return Err(Error::Book(format!("{flag} 仅单本可用，批处理请去掉")));
@@ -396,6 +405,11 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
     }
     if options.split_mode.is_some() && options.split_length.is_none() {
         return Err(Error::Book("--split-mode 须配合 --split-length".into()));
+    }
+    if options.easypub_config.is_some() && options.easypub_migrate.is_some() {
+        return Err(Error::Book(
+            "--easypub-config（只读报告）与 --easypub-migrate（显式迁移）互斥".into(),
+        ));
     }
     // .ngproj 已是确认边界，重分章/改编码会破坏手工切点，明确拒绝。
     let is_project = options
@@ -461,6 +475,17 @@ fn load_pairs(opts: &Options) -> Result<Vec<(String, String)>> {
     Ok(review::parse_pairs(&decode_strict(&raw)?.0))
 }
 
+/// 读取并显式映射 EasyPub 配置（--easypub-migrate）；未指定时 None。
+fn easypub_migration(opts: &Options) -> Result<Option<legacy_import::easypub_map::EasyPubMapping>> {
+    let Some(path) = &opts.easypub_migrate else {
+        return Ok(None);
+    };
+    let raw =
+        fs::read(path).map_err(|e| Error::Book(format!("读取 --easypub-migrate 失败：{e}")))?;
+    let cfg = legacy_import::easypub::parse_config(&decode_strict(&raw)?.0)?;
+    Ok(Some(legacy_import::easypub_map::map_config(&cfg)))
+}
+
 fn load_plan(opts: &Options) -> Result<Plan> {
     if opts.auto && opts.plan.is_some() {
         return Err(Error::Book(
@@ -486,6 +511,10 @@ fn load_plan(opts: &Options) -> Result<Plan> {
     }
     if opts.convert_phrases {
         plan.convert_phrases = true;
+    }
+    // 显式迁移：只覆盖映射到的排版项（--plan/--auto 的其余项保留）。
+    if let Some(m) = easypub_migration(opts)? {
+        m.apply_to_plan(&mut plan);
     }
     Ok(plan)
 }
@@ -539,7 +568,7 @@ fn export_options(
     } else {
         Cover::Text
     };
-    let style = if let Some(name) = opts.style.as_deref() {
+    let mut style = if let Some(name) = opts.style.as_deref() {
         match name {
             "webnovel" => StyleOptions::webnovel(),
             "classic" => StyleOptions::classic(),
@@ -550,6 +579,20 @@ fn export_options(
     } else {
         StyleOptions::default()
     };
+    // 显式迁移的行高/字号覆盖样式预设/存档值（其余样式项保留）；
+    // 切到 Custom 使数值随 --save-project 写入 extras.custom_style（NG-008 一致性）。
+    if let Some(m) = easypub_migration(opts)? {
+        let (lh, fs) = m.style_overrides();
+        if let Some(v) = lh {
+            style.line_height_percent = v;
+        }
+        if let Some(v) = fs {
+            style.font_size_percent = v;
+        }
+        if lh.is_some() || fs.is_some() {
+            style.theme = novel_genius_core::epub_style::Theme::Custom;
+        }
+    }
     let version = if has("--epub3") {
         if opts.epub3 {
             EpubVersion::V3
@@ -611,6 +654,9 @@ fn run_batch(opts: Options) -> Result<()> {
     let out_dir = opts.batch_out.clone().unwrap();
     let library = build_library(&opts)?;
     let plan = load_plan(&opts)?;
+    if let Some(m) = easypub_migration(&opts)? {
+        print!("{}", legacy_import::easypub_map::mapping_report(&m));
+    }
     let options = export_options(&opts, None)?;
     // 目录输入展开为 TXT 列表（--recursive 递归子目录），按文件名自然排序、去重；
     // 排除本次输出目录及其子目录，避免把上一轮生成的 book.txt 当作新输入。
@@ -767,6 +813,9 @@ fn run(mut opts: Options) -> Result<()> {
 
     let mut plan = load_plan(&opts)?;
     plan.reorder |= opts.reorder;
+    if let Some(m) = easypub_migration(&opts)? {
+        print!("{}", legacy_import::easypub_map::mapping_report(&m));
+    }
     let library = build_library(&opts)?;
     // 统一服务层装配（报告 §2.3）：与桌面共用同一处理入口。
     let mut req = service::ProcessingRequest::new(
@@ -876,7 +925,12 @@ fn run(mut opts: Options) -> Result<()> {
             if !has("--rules") && !has("--custreg") && !has("--remove") {
                 project.rules = saved.rules.clone();
             }
-            if !has("--plan") && !has("--auto") && !has("--convert") && !has("--convert-phrases") {
+            if !has("--plan")
+                && !has("--auto")
+                && !has("--convert")
+                && !has("--convert-phrases")
+                && !has("--easypub-migrate")
+            {
                 project.plan = saved.plan.clone();
             }
             project.extras = saved.extras.clone();
@@ -889,7 +943,11 @@ fn run(mut opts: Options) -> Result<()> {
                 _ => 2,
             });
         }
-        if has("--style") || saved_project.is_none() {
+        // Custom 主题仅可能来自 --easypub-migrate 的行高/字号映射（--style 无 custom 预设）。
+        if has("--style")
+            || saved_project.is_none()
+            || options.style.theme == novel_genius_core::epub_style::Theme::Custom
+        {
             project.extras.theme = Some(
                 match options.style.theme {
                     novel_genius_core::epub_style::Theme::Webnovel => "webnovel",

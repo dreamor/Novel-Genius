@@ -455,8 +455,12 @@ impl AppView {
                         v.disable_all_processing(Plan::default(), cx);
                     }))
                     .child(button(cx, "导入方案", true, Self::import_plan))
+                    .child(button(cx, "迁移 EasyPub 配置", true, Self::import_easypub))
                     .child(button(cx, "导出方案", true, Self::export_plan)),
             )
+            .child(note(
+                "EasyPub 迁移只覆盖映射到的项（缩进/段间空行/行高/字号）；分章正则不自动应用，须人工确认。",
+            ))
             .child(flags)
             .when(p.restore_mask, |d| {
                 d.child(
