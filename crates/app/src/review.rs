@@ -3,6 +3,15 @@
 use super::panels::{button, clickable, column, heading, note, pager, row};
 use super::*;
 
+/// NG-051：白名单条目匹配。新格式「类别::命中内容」按类别+内容精确匹配；
+/// 旧格式整行文本（无 `::`）向后兼容，匹配任意类别的该行。
+fn whitelist_matches(entry: &str, label: &str, text: &str) -> bool {
+    match entry.split_once("::") {
+        Some((l, t)) => l == label && t == text,
+        None => entry == text,
+    }
+}
+
 impl AppView {
     /// 快速审核（18 项只读审计）：后台扫描当前书，报告命中与可定位问题清单，不改正文。
     pub(super) fn run_audit(&mut self, cx: &mut Context<Self>) {
@@ -28,14 +37,20 @@ impl AppView {
                     .into_iter()
                     .filter(|h| {
                         let t = h.text.trim();
-                        !v.audit.whitelist.iter().any(|w| w == t)
-                            && !v.audit.global_whitelist.iter().any(|w| w == t)
+                        !v.audit.whitelist.iter().any(|w| whitelist_matches(w, h.label, t))
+                            && !v.audit.global_whitelist.iter().any(|w| whitelist_matches(w, h.label, t))
                     })
                     .collect();
                 v.audit.hit_page = 0;
                 v.audit_focus = None;
-                let hits: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-                v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
+                let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+                // NG-050：分别记录待处理与已忽略，统计与清单一致。
+                v.audit.ignored = total.saturating_sub(v.audit.hits.len());
+                v.report(format!(
+                    "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（只读，未改正文）",
+                    v.audit.hits.len(),
+                    v.audit.ignored
+                ), cx);
             },
         );
     }
@@ -221,6 +236,7 @@ impl AppView {
     pub(super) fn ignore_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.audit.hits.len() {
             self.audit.hits.remove(i);
+            self.audit.ignored += 1;
             self.audit.hit_page = self
                 .audit
                 .hit_page
@@ -232,10 +248,13 @@ impl AppView {
     pub(super) fn whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(h) = self.audit.hits.get(i) {
             let text = h.text.trim().to_owned();
-            if !text.is_empty() && !self.audit.whitelist.contains(&text) {
-                self.audit.whitelist.push(text);
+            // NG-051：白名单绑定类别+命中内容，避免整行误过滤其他类别问题。
+            let entry = format!("{}::{text}", h.label);
+            if !text.is_empty() && !self.audit.whitelist.contains(&entry) {
+                self.audit.whitelist.push(entry);
             }
             self.audit.hits.remove(i);
+            self.audit.ignored += 1;
             self.audit.hit_page = self
                 .audit
                 .hit_page
@@ -250,14 +269,16 @@ impl AppView {
             return;
         };
         let text = h.text.trim().to_owned();
-        if !text.is_empty() && !self.audit.global_whitelist.contains(&text) {
-            self.audit.global_whitelist.push(text);
+        let entry = format!("{}::{text}", h.label);
+        if !text.is_empty() && !self.audit.global_whitelist.contains(&entry) {
+            self.audit.global_whitelist.push(entry);
         }
         if let Err(e) = storage::save_global_whitelist(&self.audit.global_whitelist) {
             self.report(format!("长期白名单保存失败：{e}"), cx);
             return;
         }
         self.audit.hits.remove(i);
+        self.audit.ignored += 1;
         self.audit.hit_page = self
             .audit
             .hit_page
@@ -373,8 +394,12 @@ impl AppView {
             ))
             .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
         if !self.audit.findings.is_empty() {
-            let hits: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
-            col = col.child(note(format!("共 {hits} 处命中（检测→建议修复→预览）：")));
+            let total: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
+            col = col.child(note(format!(
+                "共 {total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（检测→建议修复→预览）：",
+                self.audit.hits.len(),
+                self.audit.ignored
+            )));
             for fix in &self.audit.fixes {
                 let entry = self.audit.findings.iter().find(|(l, _, _)| l == fix.label);
                 let count = entry.map_or(0, |(_, n, _)| *n);

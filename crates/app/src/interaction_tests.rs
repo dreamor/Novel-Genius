@@ -1163,3 +1163,51 @@ fn pending_draft_clears_organize_stamp_in_recovery(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// NG-049：替换四处匹配中的第三处后，停在原第四处（索引 2），不回绕到 0。
+#[gpui::test]
+fn replace_third_of_four_stays_at_next(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "四处.txt", "第1章\n甲甲甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.search.matches.len(), 4);
+        v.search.index = 2; // 跳到第三处
+    });
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲甲乙甲\n");
+        assert_eq!(v.search.matches.len(), 3);
+        assert_eq!(v.search.index, 2, "应停在原第四处（现索引 2），不回绕到 0");
+    });
+}
+
+/// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
+#[gpui::test]
+fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "统计.txt", "第1章\n甲,乙。\n丙,丁。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+        assert!(v.audit.hits.len() >= 2);
+    });
+    view.update(cx, |v, cx| v.ignore_audit_hit(0, cx));
+    view.update(cx, |v, _| {
+        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(v.audit.ignored, 1);
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+    });
+}

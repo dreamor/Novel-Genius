@@ -586,7 +586,9 @@ fn audit_sample(line_no: usize, line: &str) -> String {
 #[derive(Default)]
 struct Tally {
     count: usize,
-    /// 命中行（行号, 截断行文本）；每行至多一条，每类上限 1000 条防内存膨胀。
+    /// 命中行（行号, 完整 trim 行文本）；每行至多一条，每类上限 1000 条防内存膨胀。
+    /// NG-048：保留完整行文本供定位全部命中（展示摘要另行截取），
+    /// 不能用截断文本反推修复范围。
     hits: Vec<(usize, String)>,
     last_line: usize,
 }
@@ -605,8 +607,7 @@ impl Tally {
         }
         self.count += n;
         if self.hits.len() < MAX_HITS_PER_LABEL && self.last_line != line_no {
-            let t: String = line.trim().chars().take(80).collect();
-            self.hits.push((line_no, t));
+            self.hits.push((line_no, line.trim().to_owned()));
             self.last_line = line_no;
         }
     }
@@ -1457,6 +1458,22 @@ mod tests {
         let (span, rep) = single_fix("防和谐间隔符", "防*和谐").unwrap();
         assert_eq!(rep, "");
         assert_eq!(&"防*和谐"[span], "*");
+    }
+
+    /// NG-048：长段落（>80 字）中靠后的命中也能定位，不受摘要截断限制。
+    #[test]
+    fn audit_locates_hits_beyond_80_char_summary() {
+        let long = "中".repeat(100);
+        let text = format!("第1章\n甲,{long},乙。\n");
+        let book = crate::model::OwnedBook::from_text(&text, "书", None, None).unwrap();
+        let hits: Vec<_> = audit_hits(&book)
+            .into_iter()
+            .filter(|h| h.label == "半角标点符号")
+            .collect();
+        assert_eq!(hits.len(), 2, "长段落两处半角逗号都须定位");
+        let findings = quick_audit(&book.to_text());
+        let half = findings.iter().find(|f| f.label == "半角标点符号").unwrap();
+        assert_eq!(half.count, 2);
     }
 
     /// NG-021：审阅词命中同样给出正文字段绝对区间。
