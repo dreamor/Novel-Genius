@@ -193,10 +193,7 @@ pub fn image_inventory(book: &Book<'_>, base: Option<&Path>) -> Vec<(String, boo
 /// 仅改写 `![描述](路径)` 引用内部的路径部分（NG-019）：按精确匹配区间替换，
 /// 普通正文中恰好相同的路径字符串逐字保留。`map` 键为去除首尾空白的原路径，
 /// 值为新路径；不在 map 中的引用原样保留。alt 文本与括号结构不变。
-pub fn rewrite_image_refs(
-    body: &str,
-    map: &std::collections::HashMap<String, String>,
-) -> String {
+pub fn rewrite_image_refs(body: &str, map: &std::collections::HashMap<String, String>) -> String {
     let mut out = String::with_capacity(body.len());
     let mut last = 0;
     for cap in IMAGE_REF.captures_iter(body) {

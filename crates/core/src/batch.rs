@@ -1265,7 +1265,11 @@ mod tests {
             &hooks,
             |i, _, f| seen.push((i, f.to_owned())),
         );
-        assert_eq!(seen, vec![(0, a.display().to_string())], "产物缺失须重新处理");
+        assert_eq!(
+            seen,
+            vec![(0, a.display().to_string())],
+            "产物缺失须重新处理"
+        );
         assert!(reports[0].ok);
         assert!(dir.join("book.epub").is_file(), "重新生成产物");
     }

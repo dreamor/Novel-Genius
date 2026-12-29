@@ -662,8 +662,7 @@ fn epub3_project_output_and_history_report_epub3() {
         "{:?}",
         loaded.extras.history[0]
     );
-    let mut zip =
-        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
     let mut opf = String::new();
     zip.by_name("OEBPS/content.opf")
         .unwrap()
@@ -712,8 +711,7 @@ fn portable_relative_font_resolves_from_project_dir_not_cwd() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{}", stdout(&result));
-    let mut zip =
-        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
     assert!(
         zip.by_name("OEBPS/font.ttf").is_ok(),
         "相对字体须从项目目录嵌入而非进程 CWD"

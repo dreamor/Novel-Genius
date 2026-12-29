@@ -919,8 +919,7 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
                     });
                 } else {
                     for sp in spans {
-                        let (field, range) =
-                            field_range(heading_len, line_start, raw, sp.clone());
+                        let (field, range) = field_range(heading_len, line_start, raw, sp.clone());
                         out.push(AuditHit {
                             label: LABELS[i],
                             chapter: ci,
@@ -1408,13 +1407,8 @@ mod tests {
     /// NG-021：命中绝对字节范围直接落在正文正确行，消除「含标题行号-1」偏移。
     #[test]
     fn audit_hit_range_points_to_correct_body_line() {
-        let book = crate::model::OwnedBook::from_text(
-            "第1章\n甲,乙。\n丙丁。\n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let book = crate::model::OwnedBook::from_text("第1章\n甲,乙。\n丙丁。\n", "书", None, None)
+            .unwrap();
         let hits = audit_hits(&book);
         let h = hits
             .iter()
@@ -1434,13 +1428,8 @@ mod tests {
     /// NG-023：同一行多处同类命中全部展开，供同类修复全覆盖。
     #[test]
     fn audit_hits_expand_all_occurrences_in_one_line() {
-        let book = crate::model::OwnedBook::from_text(
-            "第1章\n甲,乙,丙。\n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let book =
+            crate::model::OwnedBook::from_text("第1章\n甲,乙,丙。\n", "书", None, None).unwrap();
         let hits: Vec<_> = audit_hits(&book)
             .into_iter()
             .filter(|h| h.label == "半角标点符号")

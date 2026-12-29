@@ -936,7 +936,10 @@ fn f3_during_edit_commits_draft_and_researches(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |v, _| {
         assert!(!v.edit_mode, "草稿须已提交");
-        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲乙甲\n");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲乙甲\n"
+        );
         assert_eq!(v.search.matches.len(), 2, "按最新正文重新定位");
     });
 }
@@ -948,7 +951,8 @@ fn replace_current_lands_on_next_match(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
     let path = write_book(home.path(), "替换.txt", "第1章\n甲甲甲\n");
     open_book(&view, cx, path);
-    let (search, replace) = view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
     set_field(&search, cx, "甲");
     set_field(&replace, cx, "乙");
     view.update(cx, |v, cx| v.find(cx));
@@ -957,7 +961,10 @@ fn replace_current_lands_on_next_match(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.replace_current(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
-        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "乙甲甲\n");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "乙甲甲\n"
+        );
         assert_eq!(v.search.matches.len(), 2);
         assert_eq!(v.search.index, 0, "停在下一处（原第二处）");
     });
@@ -966,7 +973,10 @@ fn replace_current_lands_on_next_match(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.replace_current(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
-        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "乙甲乙\n");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "乙甲乙\n"
+        );
         assert_eq!(v.search.matches.len(), 1);
         assert_eq!(v.search.index, 0);
     });
@@ -1006,7 +1016,9 @@ fn organize_export_checks_candidate_not_original(cx: &mut TestAppContext) {
     view.update(cx, |v, _| {
         assert!(v.export_candidate.is_none(), "确认后候选已发布");
         assert_eq!(
-            v.loaded.as_ref().unwrap().doc.book().chapters[0].body.trim(),
+            v.loaded.as_ref().unwrap().doc.book().chapters[0]
+                .body
+                .trim(),
             "",
             "发布的是整理后的同一份候选"
         );
@@ -1030,8 +1042,7 @@ fn edit_state_recovery_captures_draft(cx: &mut TestAppContext) {
         let rec = v.project.recoveries.first().expect("恢复存档已生成");
         let loaded = Project::load(&rec.path).unwrap();
         assert_eq!(
-            loaded.book.chapters[v.selected].body,
-            "草稿正文甲\n",
+            loaded.book.chapters[v.selected].body, "草稿正文甲\n",
             "编辑态恢复须含草稿正文"
         );
     });

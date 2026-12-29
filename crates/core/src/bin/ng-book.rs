@@ -540,12 +540,10 @@ fn export_options(
     } else if !has("--embed-font") && extras.and_then(|e| e.embed_font) == Some(true) {
         // 继承存档内嵌开关：按记录路径重载字体。NG-028：相对字体路径以项目
         // 目录解析（与桌面一致），而非进程 CWD；缺失则不嵌入。
-        extras
-            .and_then(|e| e.font_path.as_ref())
-            .and_then(|p| {
-                let resolved = novel_genius_core::project::resolve_project_path(p, project_dir);
-                fs::read(&resolved).ok()
-            })
+        extras.and_then(|e| e.font_path.as_ref()).and_then(|p| {
+            let resolved = novel_genius_core::project::resolve_project_path(p, project_dir);
+            fs::read(&resolved).ok()
+        })
     } else {
         None
     };

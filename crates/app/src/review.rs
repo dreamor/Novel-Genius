@@ -115,10 +115,7 @@ impl AppView {
         };
         let Some(replacement) = core::review::replacement_for(h.label, &h.text[span.clone()])
         else {
-            self.report(
-                "该处需人工复核（如合法人名间隔符），不提供默认删除",
-                cx,
-            );
+            self.report("该处需人工复核（如合法人名间隔符），不提供默认删除", cx);
             return;
         };
         let Some(range) = Self::hit_body_range(h.field, h.range.as_ref()) else {
@@ -158,8 +155,7 @@ impl AppView {
         for h in self.audit.hits.iter().filter(|h| h.label == label) {
             let one = h.span.clone().and_then(|span| {
                 core::review::replacement_for(h.label, &h.text[span]).and_then(|rep| {
-                    Self::hit_body_range(h.field, h.range.as_ref())
-                        .map(|r| (h.chapter, r, rep))
+                    Self::hit_body_range(h.field, h.range.as_ref()).map(|r| (h.chapter, r, rep))
                 })
             });
             match one {
