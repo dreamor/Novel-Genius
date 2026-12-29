@@ -437,6 +437,11 @@ impl Project {
     pub fn from_json(s: &str) -> Result<Self> {
         let mut project: Self =
             serde_json::from_str(s).map_err(|e| Error::Book(format!("项目 JSON 解析失败: {e}")))?;
+        // 旧版本存档加载即迁移到当前版本（V1→V2：补齐章节 ID、默认 extras/plan），
+        // 保存时统一写当前版本，避免旧版本号在往返中滞留；高于当前支持的版本仍拒绝。
+        if project.version < PROJECT_VERSION {
+            project.version = PROJECT_VERSION;
+        }
         project.validate()?;
         // 旧存档无章节 ID：加载时补齐，折叠等跨修订引用才稳定。
         project.book.ensure_ids();
@@ -1348,5 +1353,40 @@ mod tests {
         fs::write(&path, value.to_string()).unwrap();
         let err = Project::load(&path).unwrap_err();
         assert!(err.to_string().contains("项目版本"), "{err}");
+    }
+
+    /// NG-012 #8：V1 旧存档加载即迁移到当前版本（补齐章节 ID、默认 extras），
+    /// 保存后重开仍为当前版本，正文逐字不变；版本号不再在往返中滞留旧值。
+    #[test]
+    fn v1_archive_migrates_to_current_version_on_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.ngproj");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample().to_json().unwrap()).unwrap();
+        value["version"] = serde_json::json!(1);
+        let obj = value.as_object_mut().unwrap();
+        // 移除 V2 才有的字段，模拟旧存档。
+        obj.remove("extras");
+        obj.remove("view_state");
+        // 旧存档章节无稳定 ID。
+        if let Some(chapters) = value["book"]["chapters"].as_array_mut() {
+            for c in chapters {
+                c["id"] = serde_json::json!(0);
+            }
+        }
+        fs::write(&path, value.to_string()).unwrap();
+        let p = Project::load(&path).unwrap();
+        assert_eq!(p.version, PROJECT_VERSION, "加载即迁移到当前版本");
+        assert!(!p.book.chapters.is_empty());
+        assert!(
+            p.book.chapters.iter().all(|c| c.id != 0),
+            "旧存档章节 ID 必须补齐"
+        );
+        let out = dir.path().join("v2.ngproj");
+        p.save(&out).unwrap();
+        let back = Project::load(&out).unwrap();
+        assert_eq!(back.version, PROJECT_VERSION);
+        assert_eq!(back.book.to_text(), p.book.to_text(), "迁移不得改动正文");
+        assert!(back.book.chapters.iter().all(|c| c.id != 0));
     }
 }

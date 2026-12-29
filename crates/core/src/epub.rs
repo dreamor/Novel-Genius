@@ -1564,6 +1564,34 @@ mod tests {
         assert!(missing_images(&book, Some(tmp.path())).is_empty());
     }
 
+    /// NG-012 #11：不同目录的同名插图按完整相对路径去重，分别嵌入为独立项，
+    /// 字节互不串扰；同一引用跨章重复只收集一次。
+    #[test]
+    fn same_name_images_in_different_dirs_are_distinct_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("a")).unwrap();
+        fs::create_dir_all(tmp.path().join("b")).unwrap();
+        fs::write(tmp.path().join("a/pic.png"), b"png-A").unwrap();
+        fs::write(tmp.path().join("b/pic.png"), b"png-B").unwrap();
+        let owned = crate::model::OwnedBook::from_text(
+            "第1章\n![A](a/pic.png)\n![B](b/pic.png)\n第2章\n![A再次](a/pic.png)\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let book = owned.as_book();
+        let images = collect_images(&book, Some(tmp.path()));
+        assert!(images.missing.is_empty());
+        assert_eq!(images.items.len(), 2, "同名不同目录各成一项，跨章重复去重");
+        assert_eq!(images.by_path["a/pic.png"], 0);
+        assert_eq!(images.by_path["b/pic.png"], 1);
+        assert_eq!(images.items[0].bytes, b"png-A");
+        assert_eq!(images.items[1].bytes, b"png-B");
+        assert_eq!(images.items[0].href, "images/img0.png");
+        assert_eq!(images.items[1].href, "images/img1.png");
+    }
+
     #[test]
     fn nested_ncx_parent_child_and_play_order() {
         let bytes = write_book(&nested_sample(), &ExportOptions::epub3_default());

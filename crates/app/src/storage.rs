@@ -1600,6 +1600,63 @@ mod tests {
         assert!(manifest.contains("fonts/font.ttf"));
     }
 
+    /// NG-012 #11：同名插图在不同目录互不覆盖——安全相对路径保留目录结构分别复制；
+    /// 越界引用的同名文件按出现序号前缀进 assets/，避免文件名碰撞。
+    #[test]
+    fn write_package_keeps_same_name_images_in_different_dirs() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let base = src.path().join("base");
+        fs::create_dir_all(base.join("a")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        fs::create_dir_all(src.path().join("x")).unwrap();
+        fs::create_dir_all(src.path().join("y")).unwrap();
+        fs::write(base.join("a/pic.png"), b"png-A").unwrap();
+        fs::write(base.join("b/pic.png"), b"png-B").unwrap();
+        fs::write(src.path().join("x/pic.png"), b"png-X").unwrap();
+        fs::write(src.path().join("y/pic.png"), b"png-Y").unwrap();
+        let text =
+            "第1章 起\n![A](a/pic.png)\n![B](b/pic.png)\n![X](../x/pic.png)\n![Y](../y/pic.png)\n";
+        let book = OwnedBook::from_text(text, "同名书", None, None).unwrap();
+        let p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
+            Newline::Lf,
+            None,
+        );
+        write_package(p, dest.path(), Some(&base), None).unwrap();
+        // 安全相对路径：目录结构保留，同名片分别落位、字节互不串扰。
+        assert_eq!(fs::read(dest.path().join("a/pic.png")).unwrap(), b"png-A");
+        assert_eq!(fs::read(dest.path().join("b/pic.png")).unwrap(), b"png-B");
+        // 越界同名引用：按出现序号前缀进 assets/，不碰撞。
+        assert_eq!(
+            fs::read(dest.path().join("assets/2-pic.png")).unwrap(),
+            b"png-X"
+        );
+        assert_eq!(
+            fs::read(dest.path().join("assets/3-pic.png")).unwrap(),
+            b"png-Y"
+        );
+        let proj = dest.path().join("同名书.ngproj");
+        let loaded = Project::load(&proj).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("![A](a/pic.png)"), "{body}");
+        assert!(body.contains("![B](b/pic.png)"), "{body}");
+        assert!(body.contains("assets/2-pic.png"), "{body}");
+        assert!(body.contains("assets/3-pic.png"), "{body}");
+        assert!(
+            !body.contains("../x/pic.png") && !body.contains("../y/pic.png"),
+            "{body}"
+        );
+        // 打包后以包目录为基准可解析全部插图。
+        assert!(core::epub::missing_images(&loaded.book.as_book(), Some(dest.path())).is_empty());
+    }
+
     #[test]
     fn write_package_without_font_clears_missing_font_reference() {
         let dest = tempfile::tempdir().unwrap();
