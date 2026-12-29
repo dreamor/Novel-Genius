@@ -460,6 +460,44 @@ fn fresh_output_dir(out_dir: &Path, stem: &str) -> PathBuf {
     }
 }
 
+/// 批处理会话快照（报告 §10 任务列表持久化与续跑）：输入/输出/递归/结果。
+/// 关闭程序后仍可查看上次结果，并对失败文件续跑。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchSession {
+    pub inputs: Vec<PathBuf>,
+    pub out_dir: PathBuf,
+    pub recursive: bool,
+    pub reports: Vec<BatchReport>,
+}
+
+/// 批处理会话存档路径（config_dir/batch-session.json）。
+pub fn session_path() -> Option<PathBuf> {
+    crate::project::config_dir().map(|d| d.join("batch-session.json"))
+}
+
+/// 保存批处理会话（原子写）。
+pub fn save_session(session: &BatchSession) -> Result<()> {
+    let Some(path) = session_path() else {
+        return Err(Error::Book("无法确定配置目录".into()));
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(session).map_err(|e| Error::Book(e.to_string()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    use std::io::Write;
+    tmp.write_all(&json)?;
+    tmp.persist(&path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// 读取上次批处理会话（不存在返回 None）。
+pub fn load_session() -> Option<BatchSession> {
+    let path = session_path()?;
+    let s = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -110,6 +110,27 @@ impl Panel {
     }
 }
 
+/// 通用任务状态（报告 §2.6）：表达 空闲/运行(带标签与进度)/取消中/完成/失败，
+/// 取代裸 busy 布尔，供状态栏与并发门控共用。
+#[derive(Clone)]
+pub(crate) enum TaskState {
+    Idle,
+    Running {
+        label: String,
+        progress: Option<(usize, usize)>,
+    },
+    Cancelling,
+    Completed,
+    Failed(String),
+}
+
+impl TaskState {
+    /// 并发门控：运行中/取消中视为忙。
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Running { .. } | Self::Cancelling)
+    }
+}
+
 struct Loaded {
     doc: Document,
     source: Option<PathBuf>,
@@ -166,10 +187,21 @@ pub(crate) struct ProcessingState {
     /// 用户导入的拼音→汉字确认词表（无内置词典）；默认停用，预览确认后提交。
     pub pinyin_pairs: Vec<(String, String)>,
     pub pinyin_enabled: bool,
+    /// 词典维护：手工新增输入框与列表分页（报告 §4.4/§8 用户词典管理）。
+    pub term_input: Entity<Field>,
+    pub pair_input: Entity<Field>,
+    pub pinyin_input: Entity<Field>,
+    pub term_page: usize,
+    pub pair_page: usize,
+    pub pinyin_page: usize,
 }
 
 impl ProcessingState {
-    fn new() -> Self {
+    fn new(
+        term_input: Entity<Field>,
+        pair_input: Entity<Field>,
+        pinyin_input: Entity<Field>,
+    ) -> Self {
         Self {
             review_terms: Vec::new(),
             review_count: None,
@@ -177,6 +209,12 @@ impl ProcessingState {
             pairs_enabled: false,
             pinyin_pairs: Vec::new(),
             pinyin_enabled: false,
+            term_input,
+            pair_input,
+            pinyin_input,
+            term_page: 0,
+            pair_page: 0,
+            pinyin_page: 0,
         }
     }
     /// 「全关/全部停用」统一入口：不删除已导入内容，只收回执行授权。
@@ -257,6 +295,13 @@ pub(crate) struct ExportState {
     pub txt_newline: usize,
     /// 制作前检查：0=通过 1=风险需确认 2=阻断。
     pub check: Option<workflow::ExportCheck>,
+    /// 自定义样式参数输入框（Theme::Custom 时生效，报告 §8）。
+    pub custom_size: Entity<Field>,
+    pub custom_line: Entity<Field>,
+    pub custom_margin: Entity<Field>,
+    pub custom_indent: Entity<Field>,
+    pub custom_spacing: Entity<Field>,
+    pub custom_font: Entity<Field>,
 }
 
 /// 项目与恢复生命周期状态（ProjectState/RecoveryState）。
@@ -277,6 +322,8 @@ pub(crate) struct ProjectState {
     // 防抖中、写盘中或上次写入失败；只有最新快照真正落盘后才清除。
     pub recovery_pending: bool,
     pub edit_timer: Option<gpui::Task<()>>,
+    /// 处理记录（报告 §2.5），新→旧，随存档持久化。
+    pub history: Vec<project::ProcessingRecord>,
 }
 
 /// 批处理任务状态（BatchState/TaskState）：进度、取消、结果自治。
@@ -318,7 +365,8 @@ struct AppView {
     /// 按 ID 而非下标：重排/移动后折叠状态不漂移。
     collapsed: std::collections::BTreeSet<u64>,
     panel: Panel,
-    busy: bool,
+    /// 通用任务状态（报告 §2.6），并发门控用 busy() 派生。
+    task: TaskState,
     status: String,
     chapter_scroll: UniformListScrollHandle,
     content_scroll: gpui::ScrollHandle,
@@ -345,7 +393,11 @@ struct AppView {
     /// 审核修复只临时改写排版方案；预览确认、放弃或失败时恢复这里的快照。
     audit_plan_before: Option<Plan>,
     /// 简洁模式：只保留主要工作流（预设/预览/查找/结果/审核），隐藏专业参数。
+    /// 默认开启（报告 §7.2：普通用户首次打开不应面对大量参数）。
     simple_mode: bool,
+    /// 一键制作向导（报告 §10 第四轮）：分步引导 打开→方案→检查→输出→预览→制作。
+    wizard_active: bool,
+    wizard_step: usize,
     /// 导出配置（格式/样式/封面/字体/编码/制作前检查）。
     export: ExportState,
     /// 审核结果与白名单。
@@ -388,6 +440,9 @@ struct AppView {
     input_encoding: Option<text::Encoding>,
     /// 阅读区当前页（超大章分页渲染）；切章重置。
     reading_page: usize,
+    /// 阅读区鼠标选取（报告 §4.3）：锚点行与选区行范围（绝对行下标，含端点）。
+    read_anchor: Option<usize>,
+    read_sel: Option<(usize, usize)>,
     /// 插图资源清单（引用, 可嵌入）；按需扫描，缺失标红。
     image_list: Vec<(String, bool)>,
     /// 平台「打开方式」(Finder Open With) 投递的文件 URL 队列；render 时排空打开。
@@ -405,6 +460,15 @@ impl AppView {
         let rule_replacement = field("", "替换为（支持 $1 捕获组）");
         let rule_group = field("", "分组标签（可选，如：广告清理）");
         let rule_profile_name = field("", "规则方案名（如：网文清理）");
+        let custom_size = field("100", "正文字号 %（100=阅读器默认）");
+        let custom_line = field("160", "行高 %（160=1.6 倍）");
+        let custom_margin = field("0", "页面顶部留白 px");
+        let custom_indent = field("0", "首行缩进 em（如 2）");
+        let custom_spacing = field("0.3", "段间距 em");
+        let custom_font = field("", "自定义字体栈（可选，如 \"PingFang SC\", serif）");
+        let term_input = field("", "新增审阅词（回车或点添加）");
+        let pair_input = field("", "新增替换对：错=正");
+        let pinyin_input = field("", "新增拼音词：dēng=灯");
         let mut view = Self {
             title_field: field("", "书名"),
             author_field: field("", "作者（可选）"),
@@ -427,7 +491,7 @@ impl AppView {
             selected_set: std::collections::BTreeSet::new(),
             collapsed: std::collections::BTreeSet::new(),
             panel: Panel::Proof,
-            busy: false,
+            task: TaskState::Idle,
             status: "打开 TXT 或加载项目开始整理".into(),
             chapter_scroll: UniformListScrollHandle::new(),
             content_scroll: gpui::ScrollHandle::new(),
@@ -442,9 +506,11 @@ impl AppView {
                 flagged_only: false,
                 text: String::new(),
             },
-            processing: ProcessingState::new(),
+            processing: ProcessingState::new(term_input, pair_input, pinyin_input),
             audit_plan_before: None,
-            simple_mode: false,
+            simple_mode: true,
+            wizard_active: false,
+            wizard_step: 0,
             export: ExportState {
                 base: None,
                 converter_field: cx
@@ -462,6 +528,12 @@ impl AppView {
                 txt_encoding: 0,
                 txt_newline: 0,
                 check: None,
+                custom_size,
+                custom_line,
+                custom_margin,
+                custom_indent,
+                custom_spacing,
+                custom_font,
             },
             audit: AuditState::new(),
             sandbox_out: String::new(),
@@ -504,6 +576,7 @@ impl AppView {
                 save_sequence: 0,
                 recovery_pending: false,
                 edit_timer: None,
+                history: Vec::new(),
             },
             batch: BatchState {
                 inputs: Vec::new(),
@@ -519,8 +592,17 @@ impl AppView {
             input_encoding: None,
             pending_open: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             reading_page: 0,
+            read_anchor: None,
+            read_sel: None,
             image_list: Vec::new(),
         };
+        // 恢复上次批处理会话（报告 §10 任务列表持久化）。
+        if let Some(s) = core::batch::load_session() {
+            view.batch.inputs = s.inputs;
+            view.batch.out = Some(s.out_dir);
+            view.batch.recursive = s.recursive;
+            view.batch.reports = s.reports;
+        }
         // 编辑器光标、选区和输入法组字都会通知。只对已上屏的内容变化安排恢复存档。
         cx.observe(&view.editor, |this, editor, cx| {
             if !this.edit_mode {
@@ -636,8 +718,24 @@ impl AppView {
             },
         }
     }
+    /// 并发门控：由通用任务状态派生（报告 §2.6）。
+    fn busy(&self) -> bool {
+        self.task.is_busy()
+    }
+    /// 任务详情（报告 §2.6）：运行标签/进度、取消中、失败原因，供状态栏展示。
+    fn task_detail(&self) -> Option<String> {
+        match &self.task {
+            TaskState::Running { label, progress } => Some(match progress {
+                Some((done, total)) => format!("{label} · {done}/{total}"),
+                None => label.clone(),
+            }),
+            TaskState::Cancelling => Some("取消中…".into()),
+            TaskState::Failed(e) => Some(format!("失败：{e}")),
+            _ => None,
+        }
+    }
     fn idle(&self) -> bool {
-        !self.busy
+        !self.busy()
             && !self.edit_mode
             && self.preview.is_none()
             && self.rerun_prompt.is_none()
@@ -714,6 +812,8 @@ impl AppView {
         let n = self.active().map_or(0, |b| b.chapters.len());
         self.selected = i.min(n.saturating_sub(1));
         self.reading_page = 0;
+        self.read_anchor = None;
+        self.read_sel = None;
         // 单选导航（含告警跳转）同步多选集合，避免「删除选中」仍指向旧章节。
         self.selected_set = std::iter::once(self.selected).collect();
         self.content_scroll = gpui::ScrollHandle::new();
@@ -834,21 +934,27 @@ impl AppView {
         job: impl FnOnce() -> core::Result<T> + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        if self.busy {
+        if self.busy() {
             return;
         }
-        self.busy = true;
+        self.task = TaskState::Running {
+            label: label.to_owned(),
+            progress: None,
+        };
         self.report(label, cx);
         let task = cx.background_executor().spawn(async move { job() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.busy = false;
                 this.batch.running = false;
                 this.batch.cancelling = false;
                 match result {
-                    Ok(value) => done(this, value, cx),
+                    Ok(value) => {
+                        this.task = TaskState::Completed;
+                        done(this, value, cx);
+                    }
                     Err(e) => {
+                        this.task = TaskState::Failed(e.to_string());
                         this.restore_audit_plan(cx);
                         this.report(e.to_string(), cx)
                     }
@@ -1133,6 +1239,11 @@ impl AppView {
                 self.open_dialog(cx);
                 true
             }
+            // Cmd/Ctrl+C 复制阅读区选区（非编辑态且有选取时）。
+            ("c", false) if !self.edit_mode && self.read_sel.is_some() => {
+                self.copy_read_selection(cx);
+                true
+            }
             ("s", false) if self.idle() && self.loaded.is_some() => {
                 self.save_project(cx);
                 true
@@ -1188,7 +1299,7 @@ impl AppView {
             .border_l_1()
             .border_color(rgb(BORDER))
             .text_size(px(13.));
-        if self.busy {
+        if self.busy() {
             if self.batch.running {
                 return base.child(self.batch_panel(cx));
             }
@@ -1254,6 +1365,9 @@ impl AppView {
         }
         if self.preview.is_some() {
             return base.child(self.preview_panel(cx));
+        }
+        if self.wizard_active {
+            return base.child(self.wizard_panel(cx));
         }
         // 简洁模式下专业面板不可达，标签高亮回落到校对页。
         let panel = if self.simple_mode
@@ -1380,7 +1494,7 @@ impl AppView {
                                     view.preview.as_ref().is_some_and(|p| p.changed_at(i));
                                 let flagged = view.flagged.contains(&i);
                                 let chars = view.chapter_chars.get(i).copied().unwrap_or(0);
-                                let locked = view.edit_mode || view.busy;
+                                let locked = view.edit_mode || view.busy();
                                 let mut row = div()
                                     .id(("chapter", i))
                                     .h(px(30.))
@@ -1554,6 +1668,7 @@ impl Render for AppView {
             let pages = total_lines.div_ceil(READING_PAGE_LINES);
             let page = self.reading_page.min(pages.saturating_sub(1));
             let skip = page * READING_PAGE_LINES;
+            let read_sel = self.read_sel;
             let mut offset: usize = c.body.split_inclusive('\n').take(skip).map(str::len).sum();
             let pager = (pages > 1).then(|| {
                 div()
@@ -1611,6 +1726,12 @@ impl Render for AppView {
                                         .text_color(rgb(TEXT))
                                         .child(c.title.clone()),
                                 )
+                                .child(secondary_action(
+                                    cx,
+                                    "复制选区",
+                                    read_sel.is_some(),
+                                    Self::copy_read_selection,
+                                ))
                                 .child(secondary_action(cx, "复制本章", true, |v, cx| {
                                     if let Some(c) =
                                         v.active().and_then(|b| b.chapters.get(v.selected))
@@ -1628,10 +1749,14 @@ impl Render for AppView {
                                 .split_inclusive('\n')
                                 .skip(skip)
                                 .take(READING_PAGE_LINES)
-                                .map(|raw| {
+                                .enumerate()
+                                .map(|(li, raw)| {
+                                    let idx = skip + li;
                                     let line = raw.trim_end_matches('\n');
                                     let line_start = offset;
                                     offset += raw.len();
+                                    let selected =
+                                        read_sel.is_some_and(|(a, b)| idx >= a && idx <= b);
                                     let mut hs = Vec::new();
                                     for (range, current) in &highlights {
                                         let s = range.start.max(line_start);
@@ -1660,7 +1785,9 @@ impl Render for AppView {
                                         .line_height(px(28.))
                                         .text_size(px(15.))
                                         .text_color(rgb(0x29332f))
-                                        // 双击复制本段：无需进入编辑即可取用文字。
+                                        .bg(rgb(if selected { 0xd6e9e3 } else { 0xffffff }))
+                                        // 鼠标选取：单击设锚点，Shift+单击扩展跨行/跨段选区，
+                                        // 双击复制本段（报告 §4.3）。
                                         .on_click(cx.listener({
                                             let line = line.to_owned();
                                             move |v, ev: &gpui::ClickEvent, _, cx| {
@@ -1669,6 +1796,18 @@ impl Render for AppView {
                                                         ClipboardItem::new_string(line.clone()),
                                                     );
                                                     v.report("已复制本段（双击）", cx);
+                                                } else if ev.modifiers().shift {
+                                                    if let Some(a) = v.read_anchor {
+                                                        v.read_sel = Some((a.min(idx), a.max(idx)));
+                                                    } else {
+                                                        v.read_anchor = Some(idx);
+                                                        v.read_sel = Some((idx, idx));
+                                                    }
+                                                    cx.notify();
+                                                } else {
+                                                    v.read_anchor = Some(idx);
+                                                    v.read_sel = Some((idx, idx));
+                                                    cx.notify();
                                                 }
                                             }
                                         }));
@@ -1758,6 +1897,7 @@ impl Render for AppView {
                             cx.notify();
                         },
                     ))
+                    .child(secondary_action(cx, "制作向导", idle, Self::start_wizard))
                     .child(secondary_action(cx, "打开小说", idle, Self::open_dialog))
                     .child(action(
                         cx,
@@ -1799,7 +1939,7 @@ impl Render for AppView {
                             .h(px(6.))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(rgb(if self.busy { 0xb07824 } else { ACCENT })),
+                            .bg(rgb(if self.busy() { 0xb07824 } else { ACCENT })),
                     )
                     .child(
                         div()
@@ -1809,7 +1949,10 @@ impl Render for AppView {
                             .text_ellipsis_middle()
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child(self.status.clone()),
+                            .child(match self.task_detail() {
+                                Some(d) => format!("{} · {d}", self.status),
+                                None => self.status.clone(),
+                            }),
                     ),
             )
     }

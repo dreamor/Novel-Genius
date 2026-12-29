@@ -908,6 +908,29 @@ impl AppView {
                 || "未扫描".into(),
                 |n| format!("命中 {n} 处，仅提示"),
             )))
+            .child(self.processing.term_input.clone())
+            .child(row().child(button(cx, "添加审阅词", true, Self::add_review_term)))
+            .child({
+                let (bar, range) = pager(
+                    cx,
+                    "terms",
+                    self.processing.review_terms.len(),
+                    self.processing.term_page,
+                    |v, n| v.processing.term_page = n,
+                );
+                let mut col = column().gap_1().child(bar);
+                for i in range {
+                    let t = self.processing.review_terms[i].clone();
+                    col = col.child(
+                        row()
+                            .child(note(t).flex_1())
+                            .child(button(cx, "删除", true, move |v, cx| {
+                                v.delete_review_term(i, cx)
+                            })),
+                    );
+                }
+                col
+            })
             .child(heading("错字/敏感词替换对"))
             .child(note(
                 "格式：错→正（制表符/等号/空格/两行一组），兼容 txtFormat custerr.txt / replace.txt（推断格式）。仅替换正文，默认只供预览确认；授权后自动整理和批处理直接替换。",
@@ -931,6 +954,29 @@ impl AppView {
                     v.processing.pairs_enabled = !v.processing.pairs_enabled;
                 }))
             })
+            .child(self.processing.pair_input.clone())
+            .child(row().child(button(cx, "添加替换对", true, Self::add_review_pair)))
+            .child({
+                let (bar, range) = pager(
+                    cx,
+                    "pairs",
+                    self.processing.review_pairs.len(),
+                    self.processing.pair_page,
+                    |v, n| v.processing.pair_page = n,
+                );
+                let mut col = column().gap_1().child(bar);
+                for i in range {
+                    let (a, b) = self.processing.review_pairs[i].clone();
+                    col = col.child(
+                        row()
+                            .child(note(format!("{a} → {b}")).flex_1())
+                            .child(button(cx, "删除", true, move |v, cx| {
+                                v.delete_review_pair(i, cx)
+                            })),
+                    );
+                }
+                col
+            })
             .child(heading("拼音还原（用户词表）"))
             .child(note(
                 "无内置词典。导入用户确认的 拼音→汉字 词表（格式同替换对），仅替换正文中带声调的拼音（如 dēng→登）。默认只供预览确认；授权后自动整理直接还原。",
@@ -953,6 +999,29 @@ impl AppView {
                 d.child(toggle(cx, "授权自动整理使用拼音词表", self.processing.pinyin_enabled, |v| {
                     v.processing.pinyin_enabled = !v.processing.pinyin_enabled;
                 }))
+            })
+            .child(self.processing.pinyin_input.clone())
+            .child(row().child(button(cx, "添加拼音词", true, Self::add_pinyin_pair)))
+            .child({
+                let (bar, range) = pager(
+                    cx,
+                    "pinyin",
+                    self.processing.pinyin_pairs.len(),
+                    self.processing.pinyin_page,
+                    |v, n| v.processing.pinyin_page = n,
+                );
+                let mut col = column().gap_1().child(bar);
+                for i in range {
+                    let (a, b) = self.processing.pinyin_pairs[i].clone();
+                    col = col.child(
+                        row()
+                            .child(note(format!("{a} → {b}")).flex_1())
+                            .child(button(cx, "删除", true, move |v, cx| {
+                                v.delete_pinyin_pair(i, cx)
+                            })),
+                    );
+                }
+                col
             })
     }
 
@@ -1405,9 +1474,25 @@ impl AppView {
                     ("简洁", Theme::Simple),
                     ("网文护眼", Theme::Webnovel),
                     ("古籍", Theme::Classic),
+                    ("自定义", Theme::Custom),
                 ],
                 |v, n| v.export.theme = n,
             ))
+            .when(self.export.theme == Theme::Custom, |d| {
+                d.child(heading("自定义样式参数"))
+                    .child(note("字号 %"))
+                    .child(self.export.custom_size.clone())
+                    .child(note("行高 %"))
+                    .child(self.export.custom_line.clone())
+                    .child(note("页面顶部留白 px"))
+                    .child(self.export.custom_margin.clone())
+                    .child(note("首行缩进 em"))
+                    .child(self.export.custom_indent.clone())
+                    .child(note("段间距 em"))
+                    .child(self.export.custom_spacing.clone())
+                    .child(note("字体栈（可选）"))
+                    .child(self.export.custom_font.clone())
+            })
             .child(heading("成品预览"))
             .child(note("封面效果："))
             .child(if let Some(thumb) = &self.export.cover_thumb {
@@ -1460,6 +1545,7 @@ impl AppView {
                 let style = match self.export.theme {
                     Theme::Webnovel => StyleOptions::webnovel(),
                     Theme::Classic => StyleOptions::classic(),
+                    Theme::Custom => self.custom_style_from_fields(cx),
                     _ => StyleOptions::simple(),
                 };
                 let fs = 14. * style.font_size_percent as f32 / 100.;
@@ -1515,7 +1601,7 @@ impl AppView {
     }
 
     fn export_panel(&self, cx: &Context<Self>) -> gpui::Div {
-        let ready = self.loaded.is_some() && !self.busy;
+        let ready = self.loaded.is_some() && !self.busy();
         column()
             .child(heading("制作电子书"))
             .child(choices(
@@ -1769,6 +1855,92 @@ impl AppView {
                     .enumerate()
                     .map(|(i, p)| paths("recent", i, PathBuf::from(p))),
             )
+            .child(heading("处理记录"))
+            .when(self.project.history.is_empty(), |d| {
+                d.child(note("暂无处理记录。"))
+            })
+            .children(self.project.history.iter().take(10).map(|r| {
+                let when = std::time::UNIX_EPOCH
+                    .elapsed()
+                    .map(|now| now.as_secs().saturating_sub(r.at) / 60)
+                    .map(|mins| {
+                        if mins < 60 {
+                            format!("{mins} 分钟前")
+                        } else {
+                            format!("{} 小时前", mins / 60)
+                        }
+                    })
+                    .unwrap_or_default();
+                note(format!("{} · {} · {}", r.action, when, r.detail))
+            }))
+    }
+
+    /// 一键制作向导面板（报告 §10 第四轮）：六步引导，复用既有操作。
+    pub(super) fn wizard_panel(&self, cx: &Context<Self>) -> gpui::Div {
+        let has_book = self.loaded.is_some();
+        let step = self.wizard_step;
+        let titles = [
+            "打开小说",
+            "选择整理方案",
+            "检查书名 / 作者 / 封面",
+            "选择输出格式与位置",
+            "整理预览",
+            "确认并制作",
+        ];
+        let mut col = column()
+            .gap_2()
+            .child(heading(&format!("制作向导 · 步骤 {}/6", step + 1)))
+            .child(note(titles[step.min(5)]));
+        col = match step {
+            0 => col.child(note("打开 TXT 或加载项目开始。")).child(action(
+                cx,
+                "打开小说",
+                true,
+                Self::open_dialog,
+            )),
+            1 => col.child(
+                row()
+                    .child(button(cx, "智能整理", true, |v, cx| {
+                        v.apply_preset("智能整理", cx)
+                    }))
+                    .child(button(cx, "保守整理", true, |v, cx| {
+                        v.apply_preset("保守整理", cx)
+                    }))
+                    .child(button(cx, "网文精校", true, |v, cx| {
+                        v.apply_preset("网文精校", cx)
+                    }))
+                    .child(button(cx, "Kindle成书", true, |v, cx| {
+                        v.apply_preset("Kindle成书", cx)
+                    })),
+            ),
+            2 => col
+                .child(note("书名"))
+                .child(self.title_field.clone())
+                .child(note("作者"))
+                .child(self.author_field.clone())
+                .child(row().child(button(cx, "选择封面图片", true, Self::pick_cover))),
+            3 => col
+                .child(choices(
+                    cx,
+                    "输出格式",
+                    self.export.format,
+                    [Format::Epub, Format::Mobi, Format::Azw3, Format::All].map(|f| (f.label(), f)),
+                    |v, f| v.export.format = f,
+                ))
+                .child(row().child(button(cx, "选择输出位置", true, Self::pick_output))),
+            4 => col
+                .child(note("生成整理预览，逐处确认后再制作。"))
+                .child(action(cx, "整理预览", has_book, Self::auto_preview)),
+            _ => col
+                .child(note("只导出当前已确认内容，不重复整理。"))
+                .child(action(cx, "制作电子书", has_book, Self::export)),
+        };
+        col.child(
+            row()
+                .child(button(cx, "上一步", step > 0, Self::wizard_prev))
+                .child(button(cx, "下一步", step < 5, Self::wizard_next))
+                .child(button(cx, "关闭向导", true, Self::close_wizard)),
+        )
     }
 
     pub(super) fn batch_panel(&self, cx: &Context<Self>) -> gpui::Div {
@@ -1830,7 +2002,13 @@ impl AppView {
                         ready,
                         Self::batch_run,
                     ))
-                    .child(button(cx, "取消批处理", !idle, Self::batch_cancel)),
+                    .child(button(cx, "取消批处理", !idle, Self::batch_cancel))
+                    .child(button(
+                        cx,
+                        "续跑失败",
+                        idle && self.batch.reports.iter().any(|r| !r.ok),
+                        Self::batch_resume,
+                    )),
             )
             .when(!self.batch.reports.is_empty(), |d| {
                 d.child(heading("处理结果"))

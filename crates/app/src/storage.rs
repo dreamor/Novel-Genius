@@ -101,7 +101,10 @@ impl AppView {
         if !self.idle() {
             return;
         }
-        self.busy = true;
+        self.task = TaskState::Running {
+            label: "选择文件".into(),
+            progress: None,
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let file = if save {
@@ -110,7 +113,7 @@ impl AppView {
                 dialog.pick_file().await
             };
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.task = TaskState::Idle;
                 if let Some(f) = file {
                     callback(v, f.path().to_owned(), cx);
                 }
@@ -237,8 +240,30 @@ impl AppView {
                 v.export.theme = match p.extras.theme.as_deref() {
                     Some("webnovel") => Theme::Webnovel,
                     Some("classic") => Theme::Classic,
+                    Some("custom") => Theme::Custom,
                     _ => Theme::Simple,
                 };
+                // 恢复自定义样式参数（报告 §8）。
+                if let Some(cs) = &p.extras.custom_style {
+                    v.export.custom_size.update(cx, |f, cx| {
+                        f.set_value(cs.font_size_percent.to_string(), cx)
+                    });
+                    v.export.custom_line.update(cx, |f, cx| {
+                        f.set_value(cs.line_height_percent.to_string(), cx)
+                    });
+                    v.export
+                        .custom_margin
+                        .update(cx, |f, cx| f.set_value(cs.margin_top_px.to_string(), cx));
+                    v.export
+                        .custom_indent
+                        .update(cx, |f, cx| f.set_value(cs.indent_em.to_string(), cx));
+                    v.export.custom_spacing.update(cx, |f, cx| {
+                        f.set_value(cs.paragraph_spacing_em.to_string(), cx)
+                    });
+                    v.export.custom_font.update(cx, |f, cx| {
+                        f.set_value(cs.font_family.clone().unwrap_or_default(), cx)
+                    });
+                }
                 v.export.epub_version = if p.extras.epub_version == Some(3) {
                     EpubVersion::V3
                 } else {
@@ -291,6 +316,14 @@ impl AppView {
                 v.invalidate_search();
                 v.image_list.clear();
                 v.reading_page = 0;
+                v.project.history = p.extras.history.clone();
+                v.reading_page = p
+                    .view_state
+                    .as_ref()
+                    .and_then(|s| s.get("reading_page"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
                 v.project.dirty = false;
                 v.project.last_saved = None;
                 let file = path.display().to_string();
@@ -378,6 +411,7 @@ impl AppView {
             match self.export.theme {
                 Theme::Webnovel => "webnovel",
                 Theme::Classic => "classic",
+                Theme::Custom => "custom",
                 _ => "simple",
             }
             .to_owned(),
@@ -386,6 +420,8 @@ impl AppView {
             EpubVersion::V3 => 3,
             _ => 2,
         });
+        p.extras.custom_style =
+            (self.export.theme == Theme::Custom).then(|| self.custom_style_from_fields(cx));
         p.extras.kindle_format = Some(
             match self.export.format {
                 Format::Mobi => "mobi",
@@ -395,9 +431,12 @@ impl AppView {
             }
             .to_owned(),
         );
+        p.extras.history = self.project.history.clone();
         p.view_state = Some(serde_json::json!({
             "selected": self.selected,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
+            "reading_page": self.reading_page,
+            "scroll_y": f32::from(self.content_scroll.offset().y),
         }));
         Some(p)
     }
@@ -710,12 +749,15 @@ impl AppView {
         )))
     }
     pub(super) fn pick_output(&mut self, cx: &mut Context<Self>) {
-        self.busy = true;
+        self.task = TaskState::Running {
+            label: "选择输出位置".into(),
+            progress: None,
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let out = rfd::AsyncFileDialog::new().pick_folder().await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.task = TaskState::Idle;
                 if let Some(f) = out {
                     v.export.base = Some(f.path().to_owned());
                 }
@@ -747,12 +789,14 @@ impl AppView {
         }
         None
     }
-    pub(super) fn export_options(&self) -> ExportOptions {
-        let style = match self.export.theme {
+    pub(super) fn export_options(&self, cx: &App) -> ExportOptions {
+        let mut style = match self.export.theme {
             Theme::Webnovel => StyleOptions::webnovel(),
             Theme::Classic => StyleOptions::classic(),
+            Theme::Custom => self.custom_style_from_fields(cx),
             _ => StyleOptions::simple(),
         };
+        style.theme = self.export.theme;
         ExportOptions {
             version: self.export.epub_version,
             cover: self.export.cover.clone(),
@@ -766,6 +810,29 @@ impl AppView {
             },
             // 插图相对路径以资源基准目录解析（源 TXT 目录优先，项目目录兜底）。
             image_base: self.image_base(),
+        }
+    }
+    /// 从自定义样式输入框解析 StyleOptions（Theme::Custom，报告 §8）。
+    /// 非法数值回退默认，避免导出失败。
+    pub(super) fn custom_style_from_fields(&self, cx: &App) -> StyleOptions {
+        let d = StyleOptions::default();
+        let num = |f: &Entity<Field>, default: u32| -> u32 {
+            f.read(cx).value().trim().parse().unwrap_or(default)
+        };
+        let fnum = |f: &Entity<Field>, default: f32| -> f32 {
+            f.read(cx).value().trim().parse().unwrap_or(default)
+        };
+        let font = self.export.custom_font.read(cx).value().trim().to_owned();
+        StyleOptions {
+            font_size_percent: num(&self.export.custom_size, d.font_size_percent).clamp(50, 400),
+            line_height_percent: num(&self.export.custom_line, d.line_height_percent)
+                .clamp(100, 400),
+            margin_top_px: num(&self.export.custom_margin, d.margin_top_px).min(200),
+            indent_em: fnum(&self.export.custom_indent, d.indent_em).clamp(0.0, 8.0),
+            paragraph_spacing_em: fnum(&self.export.custom_spacing, d.paragraph_spacing_em)
+                .clamp(0.0, 4.0),
+            font_family: (!font.is_empty()).then_some(font),
+            theme: Theme::Custom,
         }
     }
     pub(super) fn pick_converter(&mut self, cx: &mut Context<Self>) {
@@ -830,6 +897,102 @@ impl AppView {
             cx,
         );
     }
+    /// 手工新增单个审阅词（报告 §4.4 用户词典管理）。
+    pub(super) fn add_review_term(&mut self, cx: &mut Context<Self>) {
+        let t = self
+            .processing
+            .term_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if t.is_empty() {
+            self.report("请输入要新增的审阅词", cx);
+            return;
+        }
+        if !self.processing.review_terms.contains(&t) {
+            self.processing.review_terms.push(t.clone());
+            self.processing.review_count = None;
+            self.settings_changed(cx);
+        }
+        self.processing
+            .term_input
+            .update(cx, |f, cx| f.set_value(String::new(), cx));
+        self.report(format!("已添加审阅词「{t}」"), cx);
+    }
+    pub(super) fn delete_review_term(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.processing.review_terms.len() {
+            self.processing.review_terms.remove(i);
+            self.processing.review_count = None;
+            self.processing.term_page = self
+                .processing
+                .term_page
+                .min(self.processing.review_terms.len().saturating_sub(1) / 8);
+            self.settings_changed(cx);
+        }
+    }
+    /// 手工新增替换对（错=正），解析同导入格式。
+    pub(super) fn add_review_pair(&mut self, cx: &mut Context<Self>) {
+        let s = self.processing.pair_input.read(cx).value().to_owned();
+        let pairs = core::review::parse_pairs(&s);
+        if pairs.is_empty() {
+            self.report("请按「错=正」格式输入替换对", cx);
+            return;
+        }
+        let mut n = 0;
+        for (a, b) in pairs {
+            if !self.processing.review_pairs.iter().any(|(x, _)| *x == a) {
+                self.processing.review_pairs.push((a, b));
+                n += 1;
+            }
+        }
+        self.processing
+            .pair_input
+            .update(cx, |f, cx| f.set_value(String::new(), cx));
+        self.settings_changed(cx);
+        self.report(format!("已添加 {n} 对替换"), cx);
+    }
+    pub(super) fn delete_review_pair(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.processing.review_pairs.len() {
+            self.processing.review_pairs.remove(i);
+            self.processing.pair_page = self
+                .processing
+                .pair_page
+                .min(self.processing.review_pairs.len().saturating_sub(1) / 8);
+            self.settings_changed(cx);
+        }
+    }
+    /// 手工新增拼音词（拼音=汉字）。
+    pub(super) fn add_pinyin_pair(&mut self, cx: &mut Context<Self>) {
+        let s = self.processing.pinyin_input.read(cx).value().to_owned();
+        let pairs = core::review::parse_pairs(&s);
+        if pairs.is_empty() {
+            self.report("请按「dēng=灯」格式输入拼音词", cx);
+            return;
+        }
+        let mut n = 0;
+        for (a, b) in pairs {
+            if !self.processing.pinyin_pairs.iter().any(|(x, _)| *x == a) {
+                self.processing.pinyin_pairs.push((a, b));
+                n += 1;
+            }
+        }
+        self.processing
+            .pinyin_input
+            .update(cx, |f, cx| f.set_value(String::new(), cx));
+        self.settings_changed(cx);
+        self.report(format!("已添加 {n} 对拼音词"), cx);
+    }
+    pub(super) fn delete_pinyin_pair(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.processing.pinyin_pairs.len() {
+            self.processing.pinyin_pairs.remove(i);
+            self.processing.pinyin_page = self
+                .processing
+                .pinyin_page
+                .min(self.processing.pinyin_pairs.len().saturating_sub(1) / 8);
+            self.settings_changed(cx);
+        }
+    }
     pub(super) fn export(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {
             return;
@@ -854,7 +1017,7 @@ impl AppView {
             return;
         }
         let snapshot = l.doc.snapshot();
-        let opts = self.export_options();
+        let opts = self.export_options(cx);
         let formats = self.export.format.kinds();
         let converter = self.converter_path(cx);
         self.work(
@@ -992,7 +1155,10 @@ impl AppView {
         self.write_json(json, "plan.json", cx);
     }
     pub(super) fn batch_pick_inputs(&mut self, cx: &mut Context<Self>) {
-        self.busy = true;
+        self.task = TaskState::Running {
+            label: "选择输入文件".into(),
+            progress: None,
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let files = rfd::AsyncFileDialog::new()
@@ -1000,7 +1166,7 @@ impl AppView {
                 .pick_files()
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.task = TaskState::Idle;
                 if let Some(files) = files {
                     v.batch.inputs = files.into_iter().map(|f| f.path().to_owned()).collect();
                 }
@@ -1010,12 +1176,15 @@ impl AppView {
         .detach();
     }
     pub(super) fn batch_pick_out(&mut self, cx: &mut Context<Self>) {
-        self.busy = true;
+        self.task = TaskState::Running {
+            label: "选择输出目录".into(),
+            progress: None,
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let out = rfd::AsyncFileDialog::new().pick_folder().await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.task = TaskState::Idle;
                 if let Some(f) = out {
                     v.batch.out = Some(f.path().to_owned());
                 }
@@ -1048,6 +1217,10 @@ impl AppView {
             }
         };
         let total = inputs.len();
+        // 会话持久化所需（报告 §10）：展开后的输入/输出/递归。
+        let session_inputs = inputs.clone();
+        let session_out = out_dir.clone();
+        let session_recursive = self.batch.recursive;
         let job = core::batch::BatchJob {
             inputs,
             rules: self.rules.clone(),
@@ -1056,7 +1229,7 @@ impl AppView {
             export_epub: true,
         };
         let plan = self.plan.clone();
-        let options = self.export_options();
+        let options = self.export_options(cx);
         let pairs = self.authorized_pairs();
         let pinyin = self.authorized_pinyin();
         let retry = self
@@ -1088,6 +1261,11 @@ impl AppView {
                 .await;
             let Ok(keep) = this.update(cx, |v, cx| {
                 if v.batch.running {
+                    let (i, total, _) = v.batch.progress.lock().unwrap().clone();
+                    v.task = TaskState::Running {
+                        label: "批处理".into(),
+                        progress: Some((i + 1, total)),
+                    };
                     cx.notify();
                     true
                 } else {
@@ -1117,21 +1295,47 @@ impl AppView {
                     },
                 ))
             },
-            |v, reports, cx| {
+            move |v, reports, cx| {
                 let n = reports.iter().filter(|r| r.ok).count();
                 v.report(format!("批处理成功 {n}/{}", reports.len()), cx);
-                v.batch.reports = reports;
+                v.batch.reports = reports.clone();
+                // 持久化会话：关闭后可查看结果并续跑失败文件（报告 §10）。
+                let _ = core::batch::save_session(&core::batch::BatchSession {
+                    inputs: session_inputs,
+                    out_dir: session_out,
+                    recursive: session_recursive,
+                    reports,
+                });
             },
         );
     }
+    /// 续跑上次批处理中失败/取消的文件（报告 §10 断点续跑）。
+    pub(super) fn batch_resume(&mut self, cx: &mut Context<Self>) {
+        let failed: Vec<PathBuf> = self
+            .batch
+            .reports
+            .iter()
+            .filter(|r| !r.ok)
+            .map(|r| PathBuf::from(&r.file))
+            .collect();
+        if failed.is_empty() {
+            self.report("没有可续跑的失败文件", cx);
+            return;
+        }
+        self.batch.inputs = failed;
+        self.batch_run(cx);
+    }
     /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
     pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
-        self.busy = true;
+        self.task = TaskState::Running {
+            label: "选择目录".into(),
+            progress: None,
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let dir = rfd::AsyncFileDialog::new().pick_folder().await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.task = TaskState::Idle;
                 if let Some(dir) = dir {
                     v.batch.inputs.push(dir.path().to_owned());
                 }
@@ -1146,6 +1350,7 @@ impl AppView {
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.batch.cancelling = true;
+        self.task = TaskState::Cancelling;
         self.report("已请求取消批处理（当前文件完成后停止）", cx);
     }
     /// 文件拖入窗口打开：仅接受 .txt / .ngproj，其余提示不支持。

@@ -41,6 +41,45 @@ pub fn export_confirmed(
         .publish(dir, formats, converter, options)
 }
 
+/// 一次处理请求（报告 §2.3 统一服务层）：桌面与 CLI 共用同一装配逻辑，
+/// 避免「同一功能在多个入口产生不同行为」。
+pub struct ProcessingRequest {
+    pub plan: Plan,
+    pub rules: RuleLibrary,
+    pub pairs: Vec<(String, String)>,
+    pub pinyin: Vec<(String, String)>,
+    pub delete_duplicates: bool,
+    pub renumber: Option<(u64, bool)>,
+}
+
+impl ProcessingRequest {
+    /// 仅排版方案 + 已授权规则/词对/拼音（桌面自动整理/预览的常用形态）。
+    pub fn new(
+        plan: Plan,
+        rules: RuleLibrary,
+        pairs: Vec<(String, String)>,
+        pinyin: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            plan,
+            rules,
+            pairs,
+            pinyin,
+            delete_duplicates: false,
+            renumber: None,
+        }
+    }
+}
+
+/// 统一处理入口：装配 Workflow（含去重/重编号开关）并执行，返回可预览/提交/发布的结果。
+pub fn process(req: &ProcessingRequest, book: OwnedBook) -> Result<crate::workflow::Outcome> {
+    let mut flow =
+        Workflow::new(&req.plan, &req.rules, req.pairs.clone())?.with_pinyin(req.pinyin.clone());
+    flow.delete_duplicates = req.delete_duplicates;
+    flow.renumber = req.renumber;
+    flow.run(book)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ropey.workspace = true
 regex.workspace = true
 pcre2.workspace = true
 encoding_rs.workspace = true
@@ -23,7 +22,8 @@ tempfile.workspace = true
 allsorts.workspace = true
 roxmltree.workspace = true
 
-# M1 期间 ropey/serde/regex 等供后续模块（text 缓冲/project/chapter）使用，
-# 暂允许未用依赖 lint，避免骨架阶段噪声；模块补齐后移除。
+# 大文本基准（10/30/100MB，release）表明 String/Vec + 写时复制 + 后台化 + 阅读分页
+# 已足够（100MB 整理约 1.4s），无需引入 Rope；ropey 依赖已移除。
+# 其余未用依赖 lint 暂允许，模块补齐后移除。
 [lints.cargo]
 unused_dependencies = "allow"

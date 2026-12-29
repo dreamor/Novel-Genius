@@ -23,13 +23,25 @@ use std::{
     },
 };
 
-/// 当前存档格式版本。读取高于此版本的文件会报错，不做向前兼容猜测。
-pub const PROJECT_VERSION: u32 = 1;
+/// 当前存档格式版本。V2 在 V1 兼容基础上增加处理记录与更完整视图状态；
+/// 读取高于此版本的文件会报错，不做向前兼容猜测。
+pub const PROJECT_VERSION: u32 = 2;
+
+/// 一次处理记录（报告 §2.5 ProcessingHistory）：何时做了什么、结果摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessingRecord {
+    /// Unix  epoch 秒。
+    pub at: u64,
+    /// 操作类型（自动整理/应用预览/导出等）。
+    pub action: String,
+    /// 结果摘要。
+    pub detail: String,
+}
 
 /// 附加工作现场（V1 兼容扩展字段，旧存档加载时全部缺省）。
 /// 只保存定义与素材，不保存执行授权：词对/拼音恢复后仍默认停用，
 /// 与规则库「保存定义、恢复须重新授权」的约定一致。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectExtras {
     /// 错字/敏感词替换对定义（恢复后默认停用）。
@@ -48,6 +60,10 @@ pub struct ProjectExtras {
     pub kindle_format: Option<String>,
     /// 审核问题白名单（按命中行文本精确匹配，扫描时过滤）。
     pub audit_whitelist: Vec<String>,
+    /// 自定义电子书样式参数（Theme::Custom 时使用，报告 §8）。
+    pub custom_style: Option<crate::epub_style::StyleOptions>,
+    /// 处理记录（报告 §2.5 ProcessingHistory），新→旧。
+    pub history: Vec<ProcessingRecord>,
 }
 
 impl ProjectExtras {

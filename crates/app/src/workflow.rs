@@ -19,6 +19,8 @@ pub(super) struct Preview {
     diffs: std::collections::BTreeMap<usize, Vec<DiffSeg>>,
     /// 已拒绝的差异段（章 -> 段下标）；确认时这些段恢复原文。
     rejected: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    /// 当前章差异段导航光标（在 Change 段列表中的位置，报告 §4.2 逐处导航）。
+    hunk_cursor: usize,
 }
 
 /// 行级差异段：Equal 为两侧共享文本；Change 为一次连续修改（旧/新文本）。
@@ -100,6 +102,7 @@ impl Preview {
             organize: None,
             diffs: Default::default(),
             rejected: Default::default(),
+            hunk_cursor: 0,
         }
     }
     pub(super) fn changed_at(&self, i: usize) -> bool {
@@ -460,18 +463,44 @@ impl AppView {
                 .map(|(k, _)| k)
                 .collect();
             if !changes.is_empty() {
+                let total = changes.len();
+                let cursor = p.hunk_cursor.min(total - 1);
+                let page = cursor / 8;
                 col = col.child(note(format!(
-                    "本章 {} 处修改 · 可逐处拒绝/恢复{}",
-                    changes.len(),
+                    "本章 {total} 处修改 · 当前第 {} 处 · 来源：{}{}",
+                    cursor + 1,
+                    p.label,
                     if skip {
                         "（本章已整体跳过）"
                     } else {
                         ""
                     }
                 )));
-                for k in changes.iter().take(40) {
-                    if let Some(DiffSeg::Change { old: o, new: n }) = segs.get(*k) {
-                        let rejected = p.seg_rejected(i, *k);
+                // 逐处导航：在同一章的差异段间移动（报告 §4.2，不只按章跳）。
+                col = col.child(
+                    row()
+                        .child(button(cx, "上一处差异", total > 1, move |v, cx| {
+                            if let Some(p) = &mut v.preview {
+                                let c = p.hunk_cursor.min(total - 1);
+                                p.hunk_cursor = (c + total - 1) % total;
+                                cx.notify();
+                            }
+                        }))
+                        .child(button(cx, "下一处差异", total > 1, move |v, cx| {
+                            if let Some(p) = &mut v.preview {
+                                let c = p.hunk_cursor.min(total - 1);
+                                p.hunk_cursor = (c + 1) % total;
+                                cx.notify();
+                            }
+                        })),
+                );
+                let start = page * 8;
+                let end = (start + 8).min(total);
+                for (offset, &k) in changes[start..end].iter().enumerate() {
+                    let pos = start + offset;
+                    if let Some(DiffSeg::Change { old: o, new: n }) = segs.get(k) {
+                        let rejected = p.seg_rejected(i, k);
+                        let is_current = pos == cursor;
                         let clip = |t: &str| -> String {
                             t.trim_end_matches('\n')
                                 .chars()
@@ -480,7 +509,7 @@ impl AppView {
                                 .replace('\t', "⇥")
                         };
                         let text = format!("− {}\n+ {}", clip(o), clip(n));
-                        let kk = *k;
+                        let kk = k;
                         col = col.child(
                             div()
                                 .flex()
@@ -488,7 +517,16 @@ impl AppView {
                                 .gap_1()
                                 .p_2()
                                 .rounded_md()
-                                .bg(rgb(if rejected { 0xf0f0ee } else { 0xfaf2de }))
+                                .border_1()
+                                .border_color(rgb(if is_current { 0x62ac9a } else { 0xe8edea }))
+                                .bg(rgb(if rejected {
+                                    0xf0f0ee
+                                } else if is_current {
+                                    0xfaf2de
+                                } else {
+                                    0xfbf8f0
+                                }))
+                                .child(note(format!("#{} · 来源：{}", pos + 1, p.label)))
                                 .child(
                                     div()
                                         .text_size(px(12.))
@@ -514,8 +552,12 @@ impl AppView {
                         );
                     }
                 }
-                if changes.len() > 40 {
-                    col = col.child(note("仅显示前 40 处修改。"));
+                if total > 8 {
+                    col = col.child(note(format!(
+                        "第 {}/{} 页（每页 8 处，用上方按钮逐处移动）",
+                        page + 1,
+                        total.div_ceil(8)
+                    )));
                 }
             }
         }
@@ -598,6 +640,61 @@ impl AppView {
         self.refresh(cx);
         self.save_recovery(cx);
         self.report(msg, cx);
+    }
+    /// 记录一次处理（报告 §2.5 ProcessingHistory），新→旧，最多 50 条。
+    pub(super) fn record_processing(&mut self, action: &str, detail: &str) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.project.history.insert(
+            0,
+            project::ProcessingRecord {
+                at,
+                action: action.to_owned(),
+                detail: detail.to_owned(),
+            },
+        );
+        self.project.history.truncate(50);
+    }
+    /// 一键制作向导（报告 §10）：分步引导，复用既有操作。
+    pub(super) fn start_wizard(&mut self, cx: &mut Context<Self>) {
+        self.wizard_active = true;
+        self.wizard_step = 0;
+        cx.notify();
+    }
+    pub(super) fn wizard_next(&mut self, cx: &mut Context<Self>) {
+        if self.wizard_step < 5 {
+            self.wizard_step += 1;
+        }
+        cx.notify();
+    }
+    pub(super) fn wizard_prev(&mut self, cx: &mut Context<Self>) {
+        self.wizard_step = self.wizard_step.saturating_sub(1);
+        cx.notify();
+    }
+    pub(super) fn close_wizard(&mut self, cx: &mut Context<Self>) {
+        self.wizard_active = false;
+        cx.notify();
+    }
+    /// 复制阅读区选取的行范围（报告 §4.3 跨行/跨段选取复制）。
+    pub(super) fn copy_read_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((a, b)) = self.read_sel else {
+            return;
+        };
+        let Some(c) = self.active().and_then(|bk| bk.chapters.get(self.selected)) else {
+            return;
+        };
+        let text: String = c
+            .body
+            .split_inclusive('\n')
+            .skip(a)
+            .take(b.saturating_sub(a) + 1)
+            .collect();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.report(format!("已复制选区（{} 行）", b.saturating_sub(a) + 1), cx);
+        }
     }
     pub(super) fn undo_edit(&mut self, cx: &mut Context<Self>) {
         if self.idle() && self.loaded.as_mut().is_some_and(|l| l.doc.undo()) {
@@ -1663,6 +1760,10 @@ impl AppView {
             .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
             .count()
             + usize::from(self.rules.literals_enabled && !self.rules.literals.is_empty());
+        // 报告 §5.3 补项：输出目录可用性、EPUB 版本、字体缺失。
+        let out_parent_ok = dir.parent().is_some_and(|p| p.is_dir());
+        let epub_version = self.export.epub_version;
+        let font_missing = self.export.embed_font && self.export.font_bytes.is_none();
         self.work(
             "制作前检查…",
             cx,
@@ -1675,11 +1776,20 @@ impl AppView {
                     lines.push((0, format!("书名：{}", book.title)));
                 }
                 lines.push((0, format!("共 {} 章", book.chapters.len())));
+                if out_parent_ok {
+                    lines.push((0, "输出目录可用".into()));
+                } else {
+                    lines.push((2, "输出目录的上级目录不存在或不可用".into()));
+                }
+                lines.push((0, format!("EPUB 版本：{epub_version:?}")));
                 let missing = core::epub::missing_images(&book.as_book(), base.as_deref());
                 if missing.is_empty() {
                     lines.push((0, "插图引用全部可嵌入（或无插图）".into()));
                 } else {
                     lines.push((2, format!("插图缺失：{}", missing.join("、"))));
+                }
+                if font_missing {
+                    lines.push((1, "已勾选嵌入字体但未选择字体文件".into()));
                 }
                 if book.author.as_deref().is_none_or(|a| a.trim().is_empty()) {
                     lines.push((1, "作者未填写（Kindle 可能显示 Unknown）".into()));
@@ -1813,6 +1923,15 @@ impl AppView {
         let snapshot = l.doc.snapshot();
         let revision = l.doc.revision();
         let preview = !matches!(action, Action::Apply | Action::Export(_));
+        let action_label = match &action {
+            Action::Apply => "自动整理",
+            Action::Export(_) => "整理并导出",
+            Action::Preview => "整理预览",
+            Action::PlanOnly => "排版预览",
+            Action::RulesOnly => "规则预览",
+            Action::PairsOnly => "词对预览",
+            Action::PinyinOnly => "拼音预览",
+        };
         let (plan, rules, pairs) = match action {
             Action::PlanOnly => (self.plan.clone(), RuleLibrary::default(), Vec::new()),
             Action::RulesOnly => (Plan::default(), self.rules.clone(), Vec::new()),
@@ -1834,7 +1953,9 @@ impl AppView {
             _ => Vec::new(),
         };
         let export = match action {
-            Action::Export(path) => Some((path, self.export.format.kinds(), self.export_options())),
+            Action::Export(path) => {
+                Some((path, self.export.format.kinds(), self.export_options(cx)))
+            }
             _ => None,
         };
         // 本次实际执行的配置：成功提交后记入 last_organize，供重复执行防护。
@@ -1851,9 +1972,10 @@ impl AppView {
             cx,
             move || {
                 let book = (*snapshot).clone();
-                let result = core::workflow::Workflow::new(&plan, &rules, pairs)?
-                    .with_pinyin(pinyin)
-                    .run(book)?;
+                let result = core::service::process(
+                    &core::service::ProcessingRequest::new(plan, rules, pairs, pinyin),
+                    book,
+                )?;
                 let mut summary = result.report.summary();
                 if !result.report.rules.is_empty() {
                     summary.push_str(&format!("；{}", result.report.rules));
@@ -1892,6 +2014,7 @@ impl AppView {
                             revision: l.doc.revision(),
                             committed: true,
                         });
+                        v.record_processing(action_label, &summary);
                         v.committed(&summary, cx);
                     }
                     Ok(false) => {

@@ -5,7 +5,7 @@
 //! 数值参数始终来自 [`StyleOptions`] 字段，便于 UI 直接绑定。
 
 /// 主题预设：决定默认字体栈与标题装饰，不覆盖显式数值参数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Theme {
     /// 与旧版内置样式一致：无字体栈、无额外装饰。
     #[default]
@@ -19,7 +19,8 @@ pub enum Theme {
 }
 
 /// 排版参数。默认值即旧版 EPUB2 的视觉效果（也是 [`Theme::Simple`]）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StyleOptions {
     /// 正文字号百分比（100 表示不声明 `font-size`，沿用阅读器默认）。
     pub font_size_percent: u32,

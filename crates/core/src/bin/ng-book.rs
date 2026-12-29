@@ -19,8 +19,7 @@ use novel_genius_core::{
         decode_strict, decode_strict_with_meta, decode_with_encoding, detect_newline,
         normalize_to_lf, Encoding,
     },
-    workflow::{self, Workflow},
-    Error, Result,
+    workflow, Error, Result,
 };
 use std::{
     collections::BTreeMap,
@@ -732,11 +731,16 @@ fn run(opts: Options) -> Result<()> {
     let mut plan = load_plan(&opts)?;
     plan.reorder |= opts.reorder;
     let library = build_library(&opts)?;
-    let mut flow =
-        Workflow::new(&plan, &library, load_pairs(&opts)?)?.with_pinyin(load_pinyin(&opts)?);
-    flow.delete_duplicates = opts.delete_duplicates;
-    flow.renumber = opts.renumber.map(|n| (n, opts.reset_volume));
-    let outcome = flow.run(book)?;
+    // 统一服务层装配（报告 §2.3）：与桌面共用同一处理入口。
+    let mut req = service::ProcessingRequest::new(
+        plan.clone(),
+        library.clone(),
+        load_pairs(&opts)?,
+        load_pinyin(&opts)?,
+    );
+    req.delete_duplicates = opts.delete_duplicates;
+    req.renumber = opts.renumber.map(|n| (n, opts.reset_volume));
+    let outcome = service::process(&req, book)?;
     let book = &outcome.book;
     let report = &outcome.report;
     if !report.rules.is_empty() {

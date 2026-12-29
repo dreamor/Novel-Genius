@@ -21,7 +21,6 @@ repository = "https://github.com/dreamor/Novel-Genius"
 rust-version = "1.88"
 
 [workspace.dependencies]
-ropey = "1.6.1"
 regex = "1.13.2"
 pcre2 = "0.2.11"
 encoding_rs = "0.8"
