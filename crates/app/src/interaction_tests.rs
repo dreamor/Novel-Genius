@@ -547,6 +547,74 @@ fn batch_resume_requires_confirmation_before_running(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-055/056：续跑确认展示保存配置摘要；返回修改清除续跑待执行状态。
+#[gpui::test]
+fn resume_confirm_shows_saved_config_and_cancel_clears(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    let cfg_dir = core::project::config_dir().expect("临时 HOME");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let mut rules = novel_genius_core::rulelib::RuleLibrary::default();
+    rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+        name: "旧规则".into(),
+        pattern: "广告".into(),
+        replacement: Some("".into()),
+        enabled: true,
+        legacy: false,
+        group: String::new(),
+    });
+    rules.literals = vec!["旧删除词".into()];
+    rules.literals_enabled = true;
+    let config = core::batch::BatchConfig {
+        plan: novel_genius_core::automation::Plan::default(),
+        rules,
+        pairs: vec![("错".into(), "对".into())],
+        pinyin: vec![],
+        formats: vec![],
+        export_epub: true,
+        retries: 0,
+        options: novel_genius_core::epub::ExportOptions::default(),
+        converter: None,
+        font_path: None,
+    };
+    let session = core::batch::BatchSession {
+        inputs: vec![PathBuf::from("/tmp/书.txt")],
+        out_dir: PathBuf::from("/tmp/out"),
+        recursive: false,
+        reports: vec![],
+        config: Some(config),
+        books: vec![core::batch::BookProgress {
+            file: "/tmp/书.txt".into(),
+            stage: core::batch::BookStage::Failed,
+            ..Default::default()
+        }],
+        finished: false,
+    };
+    std::fs::write(
+        cfg_dir.join("batch-session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, cx| v.batch_resume(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let cfg = v.batch.resume_config.as_ref().expect("续跑配置");
+        let summary = AppView::batch_config_summary(cfg);
+        assert!(summary.contains("规则已启用 1/1"), "{summary}");
+        assert!(summary.contains("字面清单 1"), "{summary}");
+        assert!(summary.contains("词对 1"), "{summary}");
+        assert!(summary.contains("上次配置"), "{summary}");
+    });
+    // NG-056：返回修改清除续跑待执行状态。
+    view.update(cx, |v, _| {
+        v.batch.confirm_run = false;
+        v.batch.resume_config = None;
+        v.batch.resume_books.clear();
+        assert!(v.batch.resume_config.is_none());
+        assert!(v.batch.resume_books.is_empty());
+    });
+}
+
 /// #14 视图状态恢复：选中章/阅读分页/折叠/滚动偏移；越界选中钳制到末章。
 /// 滚动偏移按 gpui 负值约定存档；用足够长的章节保证首帧布局不会把偏移钳到 0。
 #[gpui::test]

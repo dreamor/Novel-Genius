@@ -117,6 +117,11 @@ impl AppView {
         let progress_state = self.batch.progress.clone();
         *progress_state.lock().unwrap() = (0, 0, String::new());
         let books_slot = self.batch.books_slot.clone();
+        // NG-058：会话保存失败标志，后台钩子置位，面板持续警告续跑可能不可用。
+        self.batch
+            .session_save_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let save_failed_hook = self.batch.session_save_failed.clone();
         let control = core::batch::BatchControl {
             pinyin,
             cancel,
@@ -181,12 +186,14 @@ impl AppView {
                     finished: false,
                 }) {
                     eprintln!("批处理会话启动保存失败：{e}");
+                    save_failed_hook.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 // 逐书持久化钩子：每本书状态变化即把进度写盘，而不是整批结束才写。
                 let persist = {
                     let inputs = session_inputs.clone();
                     let out = job_out.clone();
                     let config = hook_config.clone();
+                    let save_failed_persist = save_failed_hook.clone();
                     std::sync::Arc::new(move |books: &[core::batch::BookProgress]| {
                         *books_slot.lock().unwrap() = books.to_vec();
                         let reports = books
@@ -216,6 +223,7 @@ impl AppView {
                             finished: false,
                         }) {
                             eprintln!("批处理进度保存失败：{e}");
+                            save_failed_persist.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     })
                 };
@@ -332,6 +340,31 @@ impl AppView {
         self.batch.confirm_run = true;
         self.report("续跑将使用上次保存的执行配置，请核对后确认运行", cx);
     }
+    /// NG-055：会话保存的执行配置摘要（规则/删除/词对/拼音/格式），供续跑确认展示。
+    pub(crate) fn batch_config_summary(cfg: &core::batch::BatchConfig) -> String {
+        let active = cfg.rules.rules.iter().filter(|r| r.enabled).count();
+        let literals = if cfg.rules.literals_enabled {
+            "已启用删除"
+        } else {
+            "关闭"
+        };
+        let formats = if cfg.formats.is_empty() {
+            "EPUB/TXT".to_owned()
+        } else {
+            cfg.formats
+                .iter()
+                .map(|f| format!("{f:?}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        format!(
+            "【上次配置】规则已启用 {active}/{} · 字面清单 {} 条（{literals}）· 词对 {} · 拼音 {} · 输出 {formats}",
+            cfg.rules.rules.len(),
+            cfg.rules.literals.len(),
+            cfg.pairs.len(),
+            cfg.pinyin.len(),
+        )
+    }
     /// 选择目录加入批处理输入（目录在运行时按 recursive 展开为 TXT）。
     pub(super) fn batch_pick_dir(&mut self, cx: &mut Context<Self>) {
         self.task = TaskState::running("选择目录", None, false);
@@ -413,6 +446,15 @@ impl AppView {
             .child(note(
                 "批处理使用自动探测编码，直接执行当前排版、已启用的规则、已授权的替换对与拼音词表。可先用单本「整理预览」复核。",
             ))
+            .when(
+                self.batch.session_save_failed.load(std::sync::atomic::Ordering::Relaxed),
+                |d| {
+                    d.child(
+                        note("⚠ 批处理进度无法保存：处理仍在继续，但异常退出后可能无法续跑。")
+                            .text_color(rgb(0xa34a17)),
+                    )
+                },
+            )
             .child(note("失败重试次数（0 表示不重试）："))
             .child(self.batch.retry_field.clone())
             .when_some(self.plan.validate().err(), |d, e| {
@@ -431,7 +473,16 @@ impl AppView {
             })
             // 运行前确认（Phase 2）：核对输入/输出/规则后再执行。
             .when(self.batch.confirm_run && idle, |d| {
-                d.child(heading("确认运行批处理？"))
+                // NG-055：续跑确认展示会话保存的实际执行配置，而非当前界面配置。
+                let summary = match &self.batch.resume_config {
+                    Some(cfg) => Self::batch_config_summary(cfg),
+                    None => self.rule_summary(),
+                };
+                d.child(heading(if self.batch.resume_config.is_some() {
+                    "确认按上次保存的配置续跑？"
+                } else {
+                    "确认运行批处理？"
+                }))
                     .child(note(format!(
                         "输入 {} 项 → {}\n{}",
                         self.batch.inputs.len(),
@@ -439,7 +490,7 @@ impl AppView {
                             || "（未选择输出目录）".into(),
                             |p| p.display().to_string(),
                         ),
-                        self.rule_summary()
+                        summary
                     )))
                     .child(
                         row()
@@ -449,6 +500,10 @@ impl AppView {
                             }))
                             .child(button(cx, "返回修改", true, |v, cx| {
                                 v.batch.confirm_run = false;
+                                // NG-056：取消续跑清除待执行的会话配置与进度，
+                                // 避免随后重新选择输入仍沿用旧续跑配置。
+                                v.batch.resume_config = None;
+                                v.batch.resume_books.clear();
                                 cx.notify();
                             })),
                     )

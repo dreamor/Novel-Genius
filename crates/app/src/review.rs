@@ -195,7 +195,6 @@ impl AppView {
             }
             kept.push((ch, r, rep, before));
         }
-        let n = kept.len();
         self.preview_job(
             move |mut book| {
                 // NG-043：逐处校验原文仍等于命中文字才替换；编辑后过期坐标

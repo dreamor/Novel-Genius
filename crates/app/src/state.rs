@@ -392,4 +392,6 @@ pub(crate) struct BatchState {
     pub resume_config: Option<core::batch::BatchConfig>,
     /// 续跑专用：会话保存的逐书进度（Done 跳过，其余沿用同一输出目录续跑）。
     pub resume_books: Vec<core::batch::BookProgress>,
+    /// NG-058：会话保存失败标志（后台钩子置位），面板持续警告续跑可能不可用。
+    pub session_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
