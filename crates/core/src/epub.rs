@@ -1546,13 +1546,9 @@ mod tests {
     fn image_paths_with_spaces_are_recognized_and_embedded() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("图片 1.png"), b"png-bytes").unwrap();
-        let owned = crate::model::OwnedBook::from_text(
-            "第1章\n![插图](图片 1.png)\n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let owned =
+            crate::model::OwnedBook::from_text("第1章\n![插图](图片 1.png)\n", "书", None, None)
+                .unwrap();
         let book = owned.as_book();
         let images = collect_images(&book, Some(tmp.path()));
         assert_eq!(images.items.len(), 1);
@@ -1561,13 +1557,9 @@ mod tests {
         let segs = line_segments("![插图](图片 1.png)", &images);
         assert!(matches!(segs.as_slice(), [Segment::Img { alt, .. }] if alt == "插图"));
         // 首尾空白不影响解析（同一键）。
-        let owned = crate::model::OwnedBook::from_text(
-            "第1章\n![插图]( 图片 1.png )\n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let owned =
+            crate::model::OwnedBook::from_text("第1章\n![插图]( 图片 1.png )\n", "书", None, None)
+                .unwrap();
         let book = owned.as_book();
         assert!(missing_images(&book, Some(tmp.path())).is_empty());
     }

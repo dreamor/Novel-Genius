@@ -139,10 +139,15 @@ pub fn run_controlled(
 #[derive(Clone, Default)]
 pub struct BatchHooks {
     pub resume: Vec<BookProgress>,
-    pub persist: Option<std::sync::Arc<dyn Fn(&[BookProgress]) + Send + Sync>>,
+    pub persist: Option<PersistHook>,
 }
 
+/// 逐书进度持久化回调（共享不可变，供界面实时落盘）。
+pub type PersistHook = std::sync::Arc<dyn Fn(&[BookProgress]) + Send + Sync>;
+
 /// 与 [`run_controlled`] 相同，另带会话续跑与逐书持久化钩子。
+// 参数与 run_controlled 一一对应再加 hooks；拆分会破坏两个入口的对称性。
+#[allow(clippy::too_many_arguments)]
 pub fn run_controlled_with_hooks(
     job: &BatchJob,
     converter: Option<&Path>,
@@ -440,7 +445,10 @@ pub fn mark_output_dir(dir: &Path) -> Result<()> {
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
-    fs::write(&marker, serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?)?;
+    fs::write(
+        &marker,
+        serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?,
+    )?;
     Ok(())
 }
 
@@ -965,7 +973,8 @@ mod tests {
         mark_output_dir(&old_out).unwrap();
         // 本次输出目录与历史输出不同：历史产物仍不得成为输入。
         let new_out = root.join("新输出");
-        let files = collect_inputs_with_output(std::slice::from_ref(&root), true, &new_out).unwrap();
+        let files =
+            collect_inputs_with_output(std::slice::from_ref(&root), true, &new_out).unwrap();
         assert_eq!(files, vec![original]);
         // 直接传入历史输出目录/其中文件同样排除。
         assert!(collect_inputs(&[old_out.clone()], true).unwrap().is_empty());

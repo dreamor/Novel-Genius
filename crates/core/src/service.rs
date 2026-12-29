@@ -284,13 +284,8 @@ mod tests {
     #[test]
     fn preflight_computes_checks_from_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut book = OwnedBook::from_text(
-            "第1章 甲\n正文。\n第1章 乙\n \n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let mut book =
+            OwnedBook::from_text("第1章 甲\n正文。\n第1章 乙\n \n", "书", None, None).unwrap();
         book.title = String::new();
         let lines = preflight(PreflightInput {
             book: &book,
@@ -316,6 +311,8 @@ mod tests {
             font_missing: false,
             risky_rules: 0,
         });
-        assert!(lines.iter().any(|(lv, t)| *lv == 2 && t.contains("上级目录")));
+        assert!(lines
+            .iter()
+            .any(|(lv, t)| *lv == 2 && t.contains("上级目录")));
     }
 }

@@ -744,8 +744,8 @@ mod tests {
     /// P0-03 回归：存档带既有 ID 重新加载后，拆分/插入不得再分配冲突 ID。
     #[test]
     fn ensure_ids_repairs_duplicates_and_reserves_counter() {
-        let mut b = OwnedBook::from_text("第1章\n甲\n第2章\n乙\n第3章\n丙\n", "书", None, None)
-            .unwrap();
+        let mut b =
+            OwnedBook::from_text("第1章\n甲\n第2章\n乙\n第3章\n丙\n", "书", None, None).unwrap();
         // 模拟旧版存档：进程重启后计数器归 1，与存档 ID 冲突。
         b.chapters[0].id = 1;
         b.chapters[1].id = 1;

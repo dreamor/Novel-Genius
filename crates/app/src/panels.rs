@@ -646,13 +646,30 @@ impl AppView {
                 col = col.child(row().child(button(cx, btn, enabled, move |v, cx| {
                     v.apply_audit_fix(label, cx)
                 })));
+                // 单点可修复标签：整批最小替换，一次预览（不套排版方案，报告 §6.2）。
+                if core::review::single_fixable(fix.label) {
+                    col = col.child(row().child(button(
+                        cx,
+                        "预览全部同类修复",
+                        has_book,
+                        move |v, cx| v.fix_audit_kind(label, cx),
+                    )));
+                }
+                if fix.label == "拼音" {
+                    col = col.child(row().child(button(
+                        cx,
+                        "全部加入拼音词表",
+                        has_book,
+                        Self::add_pinyin_from_hits,
+                    )));
+                }
             }
         }
         if !self.audit.hits.is_empty() {
             col = col
                 .child(heading("问题清单 · 点击跳转"))
                 .child(note(format!(
-                    "共 {} 条，可逐条跳转原文或忽略本次（不改正文）。",
+                    "共 {} 条：点击跳转并高亮命中字符；可修复此处，或按粒度忽略（本次/本书/长期）。",
                     self.audit.hits.len()
                 )))
                 .child(row().child(button(cx, "重新检查", has_book, Self::run_audit)));
@@ -673,6 +690,21 @@ impl AppView {
                     h.text
                 );
                 let is_pinyin = h.label == "拼音";
+                let fixable = core::review::single_fix(h.label, &h.text).is_some();
+                // 多候选拼音：列出每个多候选音节的全部汉字供用户挑选（报告 §6.2）。
+                let cands: Vec<(String, &'static str)> = if is_pinyin {
+                    core::review::pinyin_suggestion_pairs(&h.text)
+                        .into_iter()
+                        .filter(|(syl, _)| core::review::pinyin_candidates(syl).len() > 1)
+                        .flat_map(|(syl, _)| {
+                            core::review::pinyin_candidates(&syl)
+                                .iter()
+                                .map(move |han| (syl.clone(), *han))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let item = note(text).p_2().rounded_md().w_full().bg(rgb(0xf8f2e8));
                 div()
                     .flex()
@@ -684,18 +716,50 @@ impl AppView {
                     }))
                     .child(
                         row()
+                            .flex_wrap()
                             .child(button(cx, "忽略本次", true, move |v, cx| {
                                 v.ignore_audit_hit(i, cx)
                             }))
-                            .child(button(cx, "白名单", true, move |v, cx| {
+                            .child(button(cx, "忽略本书", true, move |v, cx| {
                                 v.whitelist_audit_hit(i, cx)
                             }))
+                            .child(button(cx, "长期白名单", true, move |v, cx| {
+                                v.global_whitelist_audit_hit(i, cx)
+                            }))
+                            .when(fixable, |d| {
+                                d.child(button(cx, "修复此处", true, move |v, cx| {
+                                    v.fix_audit_hit(i, cx)
+                                }))
+                            })
                             .when(is_pinyin, |d| {
                                 d.child(button(cx, "加入拼音词表", true, move |v, cx| {
                                     v.add_pinyin_from_hit(i, cx)
                                 }))
                             }),
                     )
+                    .when(!cands.is_empty(), |d| {
+                        d.child(note(
+                            "多候选拼音 · 点击选择汉字（加入词表后须启用并预览）：",
+                        ))
+                        .child(row().flex_wrap().children(
+                            cands.into_iter().enumerate().map(|(j, (syl, han))| {
+                                let label = format!("{syl}→{han}");
+                                clickable(
+                                    cx,
+                                    ("pinyin-cand", i * 64 + j),
+                                    note(label)
+                                        .px_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(0xc9b28a)),
+                                    true,
+                                    move |v, cx| {
+                                        v.add_pinyin_candidate(syl.clone(), han.to_owned(), cx)
+                                    },
+                                )
+                            }),
+                        ))
+                    })
             }));
         }
         col
@@ -899,7 +963,14 @@ impl AppView {
             .child(heading("错字与敏感词审阅"))
             .child(
                 row()
+                    .flex_wrap()
                     .child(button(cx, "导入审阅词典", true, Self::import_review))
+                    .child(button(
+                        cx,
+                        "导出审阅词典",
+                        !self.processing.review_terms.is_empty(),
+                        Self::export_review_terms,
+                    ))
                     .child(button(
                         cx,
                         "扫描",
@@ -911,7 +982,45 @@ impl AppView {
                 || "未扫描".into(),
                 |n| format!("命中 {n} 处，仅提示"),
             )))
+            .when(!self.processing.term_hits.is_empty(), |d| {
+                let (bar, range) = pager(
+                    cx,
+                    "term-hits",
+                    self.processing.term_hits.len(),
+                    self.processing.term_hit_page,
+                    |v, n| v.processing.term_hit_page = n,
+                );
+                d.child(heading("审阅命中 · 点击跳转"))
+                    .child(bar)
+                    .children(range.map(|i| {
+                        let h = &self.processing.term_hits[i];
+                        let text = format!(
+                            "「{}」· 第{}章 L{} · {}",
+                            h.term,
+                            h.chapter + 1,
+                            h.line,
+                            h.text
+                        );
+                        clickable(
+                            cx,
+                            ("term-hit", i),
+                            note(text).p_2().rounded_md().w_full().bg(rgb(0xf8f2e8)),
+                            true,
+                            move |v, cx| v.jump_to_term_hit(i, cx),
+                        )
+                    }))
+            })
             .child(self.processing.term_input.clone())
+            .when(self.processing.term_edit.is_some(), |d| {
+                d.child(
+                    row()
+                        .child(note(format!(
+                            "正在编辑第 {} 条，点「添加审阅词」保存覆盖",
+                            self.processing.term_edit.unwrap_or(0) + 1
+                        )))
+                        .child(button(cx, "取消编辑", true, Self::cancel_dict_edit)),
+                )
+            })
             .child(row().child(button(cx, "添加审阅词", true, Self::add_review_term)))
             .child({
                 let (bar, range) = pager(
@@ -927,6 +1036,9 @@ impl AppView {
                     col = col.child(
                         row()
                             .child(note(t).flex_1())
+                            .child(button(cx, "编辑", true, move |v, cx| {
+                                v.edit_review_term(i, cx)
+                            }))
                             .child(button(cx, "删除", true, move |v, cx| {
                                 v.delete_review_term(i, cx)
                             })),
@@ -940,7 +1052,14 @@ impl AppView {
             ))
             .child(
                 row()
+                    .flex_wrap()
                     .child(button(cx, "导入替换对", true, Self::import_review_pairs))
+                    .child(button(
+                        cx,
+                        "导出替换对",
+                        !self.processing.review_pairs.is_empty(),
+                        Self::export_review_pairs,
+                    ))
                     .child(button(
                         cx,
                         "预览替换",
@@ -958,6 +1077,16 @@ impl AppView {
                 }))
             })
             .child(self.processing.pair_input.clone())
+            .when(self.processing.pair_edit.is_some(), |d| {
+                d.child(
+                    row()
+                        .child(note(format!(
+                            "正在编辑第 {} 对，点「添加替换对」保存覆盖",
+                            self.processing.pair_edit.unwrap_or(0) + 1
+                        )))
+                        .child(button(cx, "取消编辑", true, Self::cancel_dict_edit)),
+                )
+            })
             .child(row().child(button(cx, "添加替换对", true, Self::add_review_pair)))
             .child({
                 let (bar, range) = pager(
@@ -973,6 +1102,9 @@ impl AppView {
                     col = col.child(
                         row()
                             .child(note(format!("{a} → {b}")).flex_1())
+                            .child(button(cx, "编辑", true, move |v, cx| {
+                                v.edit_review_pair(i, cx)
+                            }))
                             .child(button(cx, "删除", true, move |v, cx| {
                                 v.delete_review_pair(i, cx)
                             })),
@@ -986,7 +1118,14 @@ impl AppView {
             ))
             .child(
                 row()
+                    .flex_wrap()
                     .child(button(cx, "导入拼音词表", true, Self::import_pinyin))
+                    .child(button(
+                        cx,
+                        "导出拼音词表",
+                        !self.processing.pinyin_pairs.is_empty(),
+                        Self::export_pinyin_pairs,
+                    ))
                     .child(button(
                         cx,
                         "预览还原",
@@ -1004,6 +1143,16 @@ impl AppView {
                 }))
             })
             .child(self.processing.pinyin_input.clone())
+            .when(self.processing.pinyin_edit.is_some(), |d| {
+                d.child(
+                    row()
+                        .child(note(format!(
+                            "正在编辑第 {} 对，点「添加拼音词」保存覆盖",
+                            self.processing.pinyin_edit.unwrap_or(0) + 1
+                        )))
+                        .child(button(cx, "取消编辑", true, Self::cancel_dict_edit)),
+                )
+            })
             .child(row().child(button(cx, "添加拼音词", true, Self::add_pinyin_pair)))
             .child({
                 let (bar, range) = pager(
@@ -1019,6 +1168,9 @@ impl AppView {
                     col = col.child(
                         row()
                             .child(note(format!("{a} → {b}")).flex_1())
+                            .child(button(cx, "编辑", true, move |v, cx| {
+                                v.edit_pinyin_pair(i, cx)
+                            }))
                             .child(button(cx, "删除", true, move |v, cx| {
                                 v.delete_pinyin_pair(i, cx)
                             })),
@@ -1569,7 +1721,14 @@ impl AppView {
                 let sample: Vec<String> = self
                     .active()
                     .and_then(|b| b.chapters.get(self.selected))
-                    .map(|c| c.body.lines().filter(|l| !l.trim().is_empty()).take(2).map(clip).collect())
+                    .map(|c| {
+                        c.body
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .take(2)
+                            .map(clip)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let (p1, p2) = match sample.len() {
                     0 => (
@@ -1903,7 +2062,7 @@ impl AppView {
                         if self.project.cleanup_confirm {
                             "确认清理"
                         } else {
-                            "清理旧存档"
+                            "清��旧存档"
                         },
                         self.project.recoveries.len() > self.project.keep,
                         Self::request_recovery_cleanup,

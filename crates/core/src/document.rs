@@ -176,11 +176,7 @@ impl Document {
             return Err(Error::Book("至少保留一个章节".into()));
         }
         let mut ids = std::collections::HashSet::new();
-        if next
-            .chapters
-            .iter()
-            .any(|c| c.id != 0 && !ids.insert(c.id))
-        {
+        if next.chapters.iter().any(|c| c.id != 0 && !ids.insert(c.id)) {
             return Err(Error::Book("章节稳定 ID 重复，请重新加载项目修复".into()));
         }
         next.protect_boundaries();

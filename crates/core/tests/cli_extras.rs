@@ -410,8 +410,16 @@ fn save_project_explicit_flags_override_inherited_config() {
     assert!(result.status.success(), "{}", stdout(&result));
 
     let loaded = Project::load(&dst).unwrap();
-    assert_eq!(loaded.extras.theme.as_deref(), Some("webnovel"), "显式样式覆盖");
-    assert_eq!(loaded.extras.epub_version, Some(3), "未显式指定的版本仍继承");
+    assert_eq!(
+        loaded.extras.theme.as_deref(),
+        Some("webnovel"),
+        "显式样式覆盖"
+    );
+    assert_eq!(
+        loaded.extras.epub_version,
+        Some(3),
+        "未显式指定的版本仍继承"
+    );
     assert_eq!(loaded.rules, rules);
     assert_eq!(loaded.plan, plan);
 

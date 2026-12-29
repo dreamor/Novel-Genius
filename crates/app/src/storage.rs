@@ -7,6 +7,57 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// 删除第 i 条后修正原位编辑下标：被删条目取消编辑（返回 true），其后条目下标前移。
+fn shift_edit_index(edit: &mut Option<usize>, removed: usize) -> bool {
+    match *edit {
+        Some(e) if e == removed => {
+            *edit = None;
+            true
+        }
+        Some(e) if e > removed => {
+            *edit = Some(e - 1);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// 长期白名单文件：用户主目录下 .novel-genius/audit-whitelist.txt（跨项目共用）。
+fn global_whitelist_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".novel-genius")
+            .join("audit-whitelist.txt"),
+    )
+}
+
+/// 启动时加载长期白名单；文件不存在或不可读时静默返回空表。
+pub(super) fn load_global_whitelist() -> Vec<String> {
+    let Some(p) = global_whitelist_path() else {
+        return Vec::new();
+    };
+    fs::read_to_string(p)
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 保存长期白名单（每行一条命中行文本，与项目白名单同口径）。
+pub(super) fn save_global_whitelist(list: &[String]) -> std::io::Result<()> {
+    let p = global_whitelist_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法定位用户主目录"))?;
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(p, list.join("\n") + "\n")
+}
+
 fn parse_txt(path: &Path, bytes: &[u8], encoding: Option<Encoding>) -> core::Result<Project> {
     let (decoded, meta) = match encoding {
         Some(enc) => text::decode_with_encoding(bytes, enc)?,
@@ -229,10 +280,7 @@ impl AppView {
                     .as_ref()
                     .and_then(|path| fs::read(path).ok());
                 // 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」。
-                v.export.embed_font = p
-                    .extras
-                    .embed_font
-                    .unwrap_or(v.export.font_bytes.is_some());
+                v.export.embed_font = p.extras.embed_font.unwrap_or(v.export.font_bytes.is_some());
                 v.export.font_label = match (&v.export.font_bytes, &v.export.font_path) {
                     (Some(_), Some(path)) => Path::new(path)
                         .file_name()
@@ -286,6 +334,12 @@ impl AppView {
                 v.processing.pinyin_enabled = false;
                 v.audit_plan_before = None;
                 v.audit.clear_results();
+                v.audit_focus = None;
+                v.processing.term_hits.clear();
+                v.processing.term_hit_page = 0;
+                v.processing.term_edit = None;
+                v.processing.pair_edit = None;
+                v.processing.pinyin_edit = None;
                 v.audit.whitelist = p.extras.audit_whitelist.clone();
                 v.last_result = None;
                 // 恢复最近整理戳：绑定到加载后文档的初始修订（Document::new 从 0 起），
@@ -922,6 +976,7 @@ impl AppView {
             "txt",
             |v, s| {
                 v.processing.pairs_enabled = false;
+                v.processing.pair_edit = None;
                 v.processing.review_pairs = core::review::parse_pairs(s);
                 Ok(format!(
                     "导入 {} 对错字/敏感词替换",
@@ -937,6 +992,7 @@ impl AppView {
             "txt",
             |v, s| {
                 v.processing.pinyin_enabled = false;
+                v.processing.pinyin_edit = None;
                 v.processing.pinyin_pairs = core::review::parse_pairs(s);
                 Ok(format!(
                     "导入 {} 对拼音还原词（仅用户确认）",
@@ -946,7 +1002,7 @@ impl AppView {
             cx,
         );
     }
-    /// 手工新增单个审阅词（报告 §4.4 用户词典管理）。
+    /// 手工新增/原位编辑单个审阅词（报告 §4.4 / §6.2 词典维护）。
     pub(super) fn add_review_term(&mut self, cx: &mut Context<Self>) {
         let t = self
             .processing
@@ -959,33 +1015,105 @@ impl AppView {
             self.report("请输入要新增的审阅词", cx);
             return;
         }
-        if !self.processing.review_terms.contains(&t) {
-            self.processing.review_terms.push(t.clone());
-            self.processing.review_count = None;
-            self.settings_changed(cx);
+        let edit = self.processing.term_edit;
+        if self
+            .processing
+            .review_terms
+            .iter()
+            .enumerate()
+            .any(|(j, x)| x == &t && Some(j) != edit)
+        {
+            self.report("词典中已有该审阅词", cx);
+            return;
         }
+        match edit {
+            Some(i) if i < self.processing.review_terms.len() => {
+                self.processing.review_terms[i] = t.clone();
+            }
+            _ => self.processing.review_terms.push(t.clone()),
+        }
+        self.processing.review_count = None;
+        self.processing.term_hits.clear();
+        self.processing.term_hit_page = 0;
+        self.processing.term_edit = None;
+        self.settings_changed(cx);
         self.processing
             .term_input
             .update(cx, |f, cx| f.set_value(String::new(), cx));
-        self.report(format!("已添加审阅词「{t}」"), cx);
+        self.report(
+            if edit.is_some() {
+                format!("已更新审阅词「{t}」")
+            } else {
+                format!("已添加审阅词「{t}」")
+            },
+            cx,
+        );
     }
     pub(super) fn delete_review_term(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.processing.review_terms.len() {
             self.processing.review_terms.remove(i);
             self.processing.review_count = None;
+            self.processing.term_hits.clear();
+            self.processing.term_hit_page = 0;
             self.processing.term_page = self
                 .processing
                 .term_page
                 .min(self.processing.review_terms.len().saturating_sub(1) / 8);
+            if shift_edit_index(&mut self.processing.term_edit, i) {
+                self.processing
+                    .term_input
+                    .update(cx, |f, cx| f.set_value(String::new(), cx));
+            }
             self.settings_changed(cx);
         }
     }
-    /// 手工新增替换对（错=正），解析同导入格式。
+    /// 进入原位编辑：把第 i 条载入输入框，保存时覆盖（报告 §6.2）。
+    pub(super) fn edit_review_term(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.processing.review_terms.get(i).cloned() else {
+            return;
+        };
+        self.processing.term_edit = Some(i);
+        self.processing
+            .term_input
+            .update(cx, |f, cx| f.set_value(t, cx));
+        cx.notify();
+    }
+    /// 手工新增/原位编辑替换对（错=正），解析同导入格式。
     pub(super) fn add_review_pair(&mut self, cx: &mut Context<Self>) {
         let s = self.processing.pair_input.read(cx).value().to_owned();
         let pairs = core::review::parse_pairs(&s);
         if pairs.is_empty() {
             self.report("请按「错=正」格式输入替换对", cx);
+            return;
+        }
+        let edit = self.processing.pair_edit;
+        if let Some(i) = edit {
+            // 原位编辑只接受一对，且不得与其他条目重键。
+            if pairs.len() != 1 {
+                self.report("编辑时请输入一对「错=正」", cx);
+                return;
+            }
+            let (a, b) = pairs.into_iter().next().expect("已检查 len==1");
+            if self
+                .processing
+                .review_pairs
+                .iter()
+                .enumerate()
+                .any(|(j, (x, _))| *x == a && j != i)
+            {
+                self.report("已有同错词的替换对", cx);
+                return;
+            }
+            if i < self.processing.review_pairs.len() {
+                self.processing.review_pairs[i] = (a, b);
+            }
+            self.processing.pair_edit = None;
+            self.processing.pairs_enabled = false;
+            self.processing
+                .pair_input
+                .update(cx, |f, cx| f.set_value(String::new(), cx));
+            self.settings_changed(cx);
+            self.report("已更新替换对（授权已重置，须重新启用）", cx);
             return;
         }
         let mut n = 0;
@@ -1013,15 +1141,60 @@ impl AppView {
                 .processing
                 .pair_page
                 .min(self.processing.review_pairs.len().saturating_sub(1) / 8);
+            if shift_edit_index(&mut self.processing.pair_edit, i) {
+                self.processing
+                    .pair_input
+                    .update(cx, |f, cx| f.set_value(String::new(), cx));
+            }
             self.settings_changed(cx);
         }
     }
-    /// 手工新增拼音词（拼音=汉字）。
+    /// 进入原位编辑：把第 i 对载入输入框（制表符分隔，导入格式兼容）。
+    pub(super) fn edit_review_pair(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some((a, b)) = self.processing.review_pairs.get(i).cloned() else {
+            return;
+        };
+        self.processing.pair_edit = Some(i);
+        self.processing
+            .pair_input
+            .update(cx, |f, cx| f.set_value(format!("{a}\t{b}"), cx));
+        cx.notify();
+    }
+    /// 手工新增/原位编辑拼音词（拼音=汉字）。
     pub(super) fn add_pinyin_pair(&mut self, cx: &mut Context<Self>) {
         let s = self.processing.pinyin_input.read(cx).value().to_owned();
         let pairs = core::review::parse_pairs(&s);
         if pairs.is_empty() {
             self.report("请按「dēng=灯」格式输入拼音词", cx);
+            return;
+        }
+        let edit = self.processing.pinyin_edit;
+        if let Some(i) = edit {
+            if pairs.len() != 1 {
+                self.report("编辑时请输入一对「拼音=汉字」", cx);
+                return;
+            }
+            let (a, b) = pairs.into_iter().next().expect("已检查 len==1");
+            if self
+                .processing
+                .pinyin_pairs
+                .iter()
+                .enumerate()
+                .any(|(j, (x, _))| *x == a && j != i)
+            {
+                self.report("已有同拼音的词条", cx);
+                return;
+            }
+            if i < self.processing.pinyin_pairs.len() {
+                self.processing.pinyin_pairs[i] = (a, b);
+            }
+            self.processing.pinyin_edit = None;
+            self.processing.pinyin_enabled = false;
+            self.processing
+                .pinyin_input
+                .update(cx, |f, cx| f.set_value(String::new(), cx));
+            self.settings_changed(cx);
+            self.report("已更新拼音词（授权已重置，须重新启用）", cx);
             return;
         }
         let mut n = 0;
@@ -1049,8 +1222,111 @@ impl AppView {
                 .processing
                 .pinyin_page
                 .min(self.processing.pinyin_pairs.len().saturating_sub(1) / 8);
+            if shift_edit_index(&mut self.processing.pinyin_edit, i) {
+                self.processing
+                    .pinyin_input
+                    .update(cx, |f, cx| f.set_value(String::new(), cx));
+            }
             self.settings_changed(cx);
         }
+    }
+    /// 进入原位编辑：把第 i 对拼音词载入输入框。
+    pub(super) fn edit_pinyin_pair(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some((a, b)) = self.processing.pinyin_pairs.get(i).cloned() else {
+            return;
+        };
+        self.processing.pinyin_edit = Some(i);
+        self.processing
+            .pinyin_input
+            .update(cx, |f, cx| f.set_value(format!("{a}\t{b}"), cx));
+        cx.notify();
+    }
+    /// 取消全部词典原位编辑并清空输入框。
+    pub(super) fn cancel_dict_edit(&mut self, cx: &mut Context<Self>) {
+        self.processing.term_edit = None;
+        self.processing.pair_edit = None;
+        self.processing.pinyin_edit = None;
+        for f in [
+            &self.processing.term_input,
+            &self.processing.pair_input,
+            &self.processing.pinyin_input,
+        ] {
+            f.update(cx, |f, cx| f.set_value(String::new(), cx));
+        }
+        cx.notify();
+    }
+    /// 导出审阅词典（每行一词，可直接再导入；报告 §6.2 词典可迁移）。
+    pub(super) fn export_review_terms(&mut self, cx: &mut Context<Self>) {
+        let terms = self.processing.review_terms.clone();
+        if terms.is_empty() {
+            self.report("审阅词典为空，无可导出内容", cx);
+            return;
+        }
+        let n = terms.len();
+        let content = terms.join("\n") + "\n";
+        self.choose(
+            rfd::AsyncFileDialog::new()
+                .add_filter("文本", &["txt"])
+                .set_file_name("review-terms.txt"),
+            true,
+            cx,
+            move |v, path, cx| match fs::write(&path, &content) {
+                Ok(()) => v.report(format!("已导出 {n} 条审阅词"), cx),
+                Err(e) => v.report(format!("导出失败：{e}"), cx),
+            },
+        );
+    }
+    /// 导出替换对（制表符分隔，parse_pairs 可直接读回）。
+    pub(super) fn export_review_pairs(&mut self, cx: &mut Context<Self>) {
+        let pairs = self.processing.review_pairs.clone();
+        if pairs.is_empty() {
+            self.report("替换对为空，无可导出内容", cx);
+            return;
+        }
+        let n = pairs.len();
+        let content = pairs
+            .iter()
+            .map(|(a, b)| format!("{a}\t{b}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        self.choose(
+            rfd::AsyncFileDialog::new()
+                .add_filter("文本", &["txt"])
+                .set_file_name("review-pairs.txt"),
+            true,
+            cx,
+            move |v, path, cx| match fs::write(&path, &content) {
+                Ok(()) => v.report(format!("已导出 {n} 对替换"), cx),
+                Err(e) => v.report(format!("导出失败：{e}"), cx),
+            },
+        );
+    }
+    /// 导出拼音词表（制表符分隔，parse_pairs 可直接读回）。
+    pub(super) fn export_pinyin_pairs(&mut self, cx: &mut Context<Self>) {
+        let pairs = self.processing.pinyin_pairs.clone();
+        if pairs.is_empty() {
+            self.report("拼音词表为空，无可导出内容", cx);
+            return;
+        }
+        let n = pairs.len();
+        let content = pairs
+            .iter()
+            .map(|(a, b)| format!("{a}\t{b}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        self.choose(
+            rfd::AsyncFileDialog::new()
+                .add_filter("文本", &["txt"])
+                .set_file_name("pinyin-pairs.txt"),
+            true,
+            cx,
+            move |v, path, cx| match fs::write(&path, &content) {
+                Ok(()) => v.report(format!("已导出 {n} 对拼音词"), cx),
+                Err(e) => v.report(format!("导出失败：{e}"), cx),
+            },
+        );
     }
     pub(super) fn export(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {
@@ -1163,6 +1439,9 @@ impl AppView {
             |v, s| {
                 v.processing.review_terms = core::legacy_import::parse_review_list(s);
                 v.processing.review_count = None;
+                v.processing.term_hits.clear();
+                v.processing.term_hit_page = 0;
+                v.processing.term_edit = None;
                 Ok(format!("导入 {} 个审阅词", v.processing.review_terms.len()))
             },
             cx,
@@ -1366,8 +1645,9 @@ impl AppView {
                     .filter_map(|b| {
                         let ok = match b.stage {
                             core::batch::BookStage::Done => true,
-                            core::batch::BookStage::Failed
-                            | core::batch::BookStage::Cancelled => false,
+                            core::batch::BookStage::Failed | core::batch::BookStage::Cancelled => {
+                                false
+                            }
                             _ => return None,
                         };
                         Some(core::batch::BatchReport {

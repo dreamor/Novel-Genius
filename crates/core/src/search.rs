@@ -47,9 +47,10 @@ impl SearchScope {
         match self {
             Self::All => true,
             Self::Chapter(i) => *i == chapter,
-            Self::Selection { chapter: i, range: r } => {
-                *i == chapter && range.start >= r.start && range.end <= r.end
-            }
+            Self::Selection {
+                chapter: i,
+                range: r,
+            } => *i == chapter && range.start >= r.start && range.end <= r.end,
         }
     }
 

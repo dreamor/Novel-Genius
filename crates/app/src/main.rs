@@ -201,6 +201,13 @@ pub(crate) struct ProcessingState {
     pub term_page: usize,
     pub pair_page: usize,
     pub pinyin_page: usize,
+    /// 审阅词命中位置清单（报告 §6.2：不只报总数，可逐条跳转）。
+    pub term_hits: Vec<core::review::TermHit>,
+    pub term_hit_page: usize,
+    /// 词典原位编辑：Some(i)=输入框内容保存时覆盖第 i 条；None=新增。
+    pub term_edit: Option<usize>,
+    pub pair_edit: Option<usize>,
+    pub pinyin_edit: Option<usize>,
 }
 
 impl ProcessingState {
@@ -222,6 +229,11 @@ impl ProcessingState {
             term_page: 0,
             pair_page: 0,
             pinyin_page: 0,
+            term_hits: Vec::new(),
+            term_hit_page: 0,
+            term_edit: None,
+            pair_edit: None,
+            pinyin_edit: None,
         }
     }
     /// 「全关/全部停用」统一入口：不删除已导入内容，只收回执行授权。
@@ -237,8 +249,10 @@ pub(crate) struct AuditState {
     pub fixes: Vec<core::review::AuditFix>,
     pub hits: Vec<core::review::AuditHit>,
     pub hit_page: usize,
-    /// 白名单（命中行文本）：扫描时过滤，随项目存档。
+    /// 白名单（命中行文本）：扫描时过滤，随项目存档（忽略本书）。
     pub whitelist: Vec<String>,
+    /// 长期白名单：跨项目共用，存用户配置目录，启动时加载（报告 §6.2 忽略粒度）。
+    pub global_whitelist: Vec<String>,
 }
 
 impl AuditState {
@@ -249,6 +263,7 @@ impl AuditState {
             hits: Vec::new(),
             hit_page: 0,
             whitelist: Vec::new(),
+            global_whitelist: storage::load_global_whitelist(),
         }
     }
     pub fn clear_results(&mut self) {
@@ -450,6 +465,8 @@ struct AppView {
     read_sel: Option<((usize, usize), (usize, usize))>,
     /// 左键拖选进行中（松开即止）。
     read_selecting: bool,
+    /// 审核/审阅命中定位高亮：(章下标, 正文绝对字节范围)；切章/改稿即清除。
+    audit_focus: Option<(usize, std::ops::Range<usize>)>,
     /// 插图资源清单（引用, 可嵌入）；按需扫描，缺失标红。
     image_list: Vec<(String, bool)>,
     /// 平台「打开方式」(Finder Open With) 投递的文件 URL 队列；render 时排空打开。
@@ -607,6 +624,7 @@ impl AppView {
             read_anchor: None,
             read_sel: None,
             read_selecting: false,
+            audit_focus: None,
             image_list: Vec::new(),
         };
         // 恢复上次批处理会话（报告 §10 任务列表持久化）。
@@ -786,7 +804,9 @@ impl AppView {
     /// 任务详情（报告 §2.6）：运行标签/进度、取消中、失败原因，供状态栏展示。
     fn task_detail(&self) -> Option<String> {
         match &self.task {
-            TaskState::Running { label, progress, .. } => Some(match progress {
+            TaskState::Running {
+                label, progress, ..
+            } => Some(match progress {
                 Some((done, total)) => format!("{label} · {done}/{total}"),
                 None => label.clone(),
             }),
@@ -896,6 +916,7 @@ impl AppView {
             self.read_selecting = false;
             self.content_scroll = gpui::ScrollHandle::new();
             self.pending_search_scroll = None;
+            self.audit_focus = None;
             // 「仅当前章」的命中绑定旧章：切章即作废，与查询范围同步（报告 §6.1）。
             if self.search.current_only && !self.search.matches.is_empty() {
                 self.invalidate_search();
@@ -1054,7 +1075,10 @@ impl AppView {
         self.issue_page = 0;
         self.invalidate_search();
         self.processing.review_count = None;
+        self.processing.term_hits.clear();
+        self.processing.term_hit_page = 0;
         self.audit.clear_results();
+        self.audit_focus = None;
         // 文档变化后章节下标可能位移，清空多选避免误删。
         self.selected_set.clear();
         // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，
@@ -1367,8 +1391,7 @@ impl AppView {
         }
         // Alt+↑/↓：上一章 / 下一章。编辑态同样可用（先自动提交草稿，NG-011）。
         if modifiers.alt && !command {
-            let nav_ok = (self.idle() || (self.edit_mode && !self.busy()))
-                && self.loaded.is_some();
+            let nav_ok = (self.idle() || (self.edit_mode && !self.busy())) && self.loaded.is_some();
             let handled = match key {
                 "up" if nav_ok => {
                     self.select(self.selected.saturating_sub(1), cx);
@@ -1395,16 +1418,13 @@ impl AppView {
                 true
             }
             // Cmd/Ctrl+C 复制阅读区选区（非编辑态且有选取时）。
-            ("c", false)
-                if !self.edit_mode && self.read_sel.is_some_and(|(s, e)| s != e) =>
-            {
+            ("c", false) if !self.edit_mode && self.read_sel.is_some_and(|(s, e)| s != e) => {
                 self.copy_read_selection(cx);
                 true
             }
             // 编辑态 Cmd+S：先提交当前章草稿再保存项目（NG-011）。
             ("s", false)
-                if (self.idle() || (self.edit_mode && !self.busy()))
-                    && self.loaded.is_some() =>
+                if (self.idle() || (self.edit_mode && !self.busy())) && self.loaded.is_some() =>
             {
                 if self.commit_draft(cx) {
                     self.save_project(cx);
@@ -1412,8 +1432,7 @@ impl AppView {
                 true
             }
             ("s", true)
-                if (self.idle() || (self.edit_mode && !self.busy()))
-                    && self.loaded.is_some() =>
+                if (self.idle() || (self.edit_mode && !self.busy())) && self.loaded.is_some() =>
             {
                 if self.commit_draft(cx) {
                     self.save_project_as(cx);
@@ -1849,6 +1868,12 @@ impl Render for AppView {
             } else {
                 Vec::new()
             };
+            // 审核/审阅命中定位高亮（报告 §6.2）：仅已确认书稿叠加，预览时不画旧坐标。
+            let focus = self
+                .audit_focus
+                .as_ref()
+                .filter(|(ch, _)| *ch == self.selected && self.preview.is_none())
+                .map(|(_, r)| r.clone());
             // 超大章分页渲染：只创建当前页的行元素，避免全书 UI 一次性构建。
             let total_lines = c.body.split_inclusive('\n').count();
             let pages = total_lines.div_ceil(READING_PAGE_LINES);
@@ -1909,153 +1934,152 @@ impl Render for AppView {
                         v.read_selecting = false;
                     }
                 }))
-                .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| {
-                    v.read_selecting = false;
-                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|v, _, _, _| {
+                        v.read_selecting = false;
+                    }),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                                .gap_2()
-                                .pb_3()
-                                .mb_2()
-                                .border_b_1()
-                                .border_color(rgb(0xe8ece9))
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .text_size(px(20.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT))
-                                        .child(c.title.clone()),
-                                )
-                                .child(secondary_action(
-                                    cx,
-                                    "复制选区",
-                                    read_sel.is_some_and(|(s, e)| s != e),
-                                    Self::copy_read_selection,
-                                ))
-                                .child(secondary_action(cx, "复制本章", true, |v, cx| {
-                                    if let Some(c) =
-                                        v.active().and_then(|b| b.chapters.get(v.selected))
-                                    {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            c.body.clone(),
-                                        ));
-                                        v.report("已复制本章正文", cx);
-                                    }
-                                })),
+                        .gap_2()
+                        .pb_3()
+                        .mb_2()
+                        .border_b_1()
+                        .border_color(rgb(0xe8ece9))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(c.title.clone()),
                         )
-                        .children(pager)
-                        .children(
-                            c.body
-                                .split_inclusive('\n')
-                                .skip(skip)
-                                .take(READING_PAGE_LINES)
-                                .enumerate()
-                                .map(|(li, raw)| {
-                                    let idx = skip + li;
-                                    let line = raw.trim_end_matches('\n');
-                                    let line_start = offset;
-                                    offset += raw.len();
-                                    // 字符级选区在本行的字节范围（报告 §6.1）。
-                                    let sel_range = read_sel.and_then(|(s, e)| {
-                                        if s == e || idx < s.0 || idx > e.0 {
-                                            return None;
-                                        }
-                                        let a = if idx == s.0 { s.1 } else { 0 };
-                                        let b = if idx == e.0 { e.1 } else { line.len() };
-                                        (a < b).then_some((a, b))
-                                    });
-                                    let mut hs = Vec::new();
-                                    if let Some((a, b)) = sel_range {
-                                        hs.push((
-                                            a..b,
-                                            gpui::HighlightStyle {
-                                                background_color: Some(rgb(0xd6e9e3).into()),
-                                                ..Default::default()
-                                            },
-                                        ));
-                                    }
-                                    for (range, current) in &highlights {
-                                        let s = range.start.max(line_start);
-                                        let e = range.end.min(line_start + line.len());
-                                        if s < e {
-                                            hs.push((
-                                                s - line_start..e - line_start,
-                                                gpui::HighlightStyle {
-                                                    background_color: Some(
-                                                        rgb(if *current {
-                                                            0xf0b45c
-                                                        } else {
-                                                            0xf5e0b0
-                                                        })
-                                                        .into(),
-                                                    ),
-                                                    ..Default::default()
-                                                },
-                                            ));
-                                        }
-                                    }
-                                    let base = div()
-                                        .id(("line", line_start))
-                                        .flex_shrink_0()
-                                        .min_h(px(28.))
-                                        .line_height(px(28.))
-                                        .text_size(px(15.))
-                                        .text_color(rgb(0x29332f))
-                                        .bg(rgb(0xffffff))
-                                        // 鼠标拖选：按下设字符锚点，拖动按字符扩展（可跨行），
-                                        // Shift+单击扩展选区，双击复制本段（报告 §4.3 / §6.1）。
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                move |v,
-                                                      ev: &gpui::MouseDownEvent,
-                                                      window,
-                                                      cx| {
-                                                    if let Some(p) =
-                                                        v.read_position_at(ev.position, window)
-                                                    {
-                                                        if ev.modifiers.shift {
-                                                            if let Some(a) = v.read_anchor {
-                                                                v.read_sel =
-                                                                    Some((a.min(p), a.max(p)));
-                                                            } else {
-                                                                v.read_anchor = Some(p);
-                                                                v.read_sel = Some((p, p));
-                                                            }
-                                                        } else {
-                                                            v.read_anchor = Some(p);
-                                                            v.read_sel = Some((p, p));
-                                                        }
-                                                        v.read_selecting = true;
-                                                        cx.notify();
-                                                    }
-                                                },
+                        .child(secondary_action(
+                            cx,
+                            "复制选区",
+                            read_sel.is_some_and(|(s, e)| s != e),
+                            Self::copy_read_selection,
+                        ))
+                        .child(secondary_action(cx, "复制本章", true, |v, cx| {
+                            if let Some(c) = v.active().and_then(|b| b.chapters.get(v.selected)) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(c.body.clone()));
+                                v.report("已复制本章正文", cx);
+                            }
+                        })),
+                )
+                .children(pager)
+                .children(
+                    c.body
+                        .split_inclusive('\n')
+                        .skip(skip)
+                        .take(READING_PAGE_LINES)
+                        .enumerate()
+                        .map(|(li, raw)| {
+                            let idx = skip + li;
+                            let line = raw.trim_end_matches('\n');
+                            let line_start = offset;
+                            offset += raw.len();
+                            // 字符级选区在本行的字节范围（报告 §6.1）。
+                            let sel_range = read_sel.and_then(|(s, e)| {
+                                if s == e || idx < s.0 || idx > e.0 {
+                                    return None;
+                                }
+                                let a = if idx == s.0 { s.1 } else { 0 };
+                                let b = if idx == e.0 { e.1 } else { line.len() };
+                                (a < b).then_some((a, b))
+                            });
+                            let mut hs = Vec::new();
+                            if let Some((a, b)) = sel_range {
+                                hs.push((
+                                    a..b,
+                                    gpui::HighlightStyle {
+                                        background_color: Some(rgb(0xd6e9e3).into()),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                            if let Some(r) = &focus {
+                                let s = r.start.max(line_start);
+                                let e = r.end.min(line_start + line.len());
+                                if s < e {
+                                    hs.push((
+                                        s - line_start..e - line_start,
+                                        gpui::HighlightStyle {
+                                            background_color: Some(rgb(0xf0a8a0).into()),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
+                            }
+                            for (range, current) in &highlights {
+                                let s = range.start.max(line_start);
+                                let e = range.end.min(line_start + line.len());
+                                if s < e {
+                                    hs.push((
+                                        s - line_start..e - line_start,
+                                        gpui::HighlightStyle {
+                                            background_color: Some(
+                                                rgb(if *current { 0xf0b45c } else { 0xf5e0b0 })
+                                                    .into(),
                                             ),
-                                        )
-                                        .on_click(cx.listener({
-                                            let line = line.to_owned();
-                                            move |v, ev: &gpui::ClickEvent, _, cx| {
-                                                if ev.click_count() == 2 {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(line.clone()),
-                                                    );
-                                                    v.report("已复制本段（双击）", cx);
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
+                            }
+                            let base = div()
+                                .id(("line", line_start))
+                                .flex_shrink_0()
+                                .min_h(px(28.))
+                                .line_height(px(28.))
+                                .text_size(px(15.))
+                                .text_color(rgb(0x29332f))
+                                .bg(rgb(0xffffff))
+                                // 鼠标拖选：按下设字符锚点，拖动按字符扩展（可跨行），
+                                // Shift+单击扩展选区，双击复制本段（报告 §4.3 / §6.1）。
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, ev: &gpui::MouseDownEvent, window, cx| {
+                                        if let Some(p) = v.read_position_at(ev.position, window) {
+                                            if ev.modifiers.shift {
+                                                if let Some(a) = v.read_anchor {
+                                                    v.read_sel = Some((a.min(p), a.max(p)));
+                                                } else {
+                                                    v.read_anchor = Some(p);
+                                                    v.read_sel = Some((p, p));
                                                 }
+                                            } else {
+                                                v.read_anchor = Some(p);
+                                                v.read_sel = Some((p, p));
                                             }
-                                        }));
-                                    if hs.is_empty() {
-                                        base.child(line.to_owned())
-                                    } else {
-                                        base.child(
-                                            gpui::StyledText::new(line.to_owned())
-                                                .with_highlights(hs),
-                                        )
+                                            v.read_selecting = true;
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .on_click(cx.listener({
+                                    let line = line.to_owned();
+                                    move |v, ev: &gpui::ClickEvent, _, cx| {
+                                        if ev.click_count() == 2 {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                line.clone(),
+                                            ));
+                                            v.report("已复制本段（双击）", cx);
+                                        }
                                     }
-                                }),
+                                }));
+                            if hs.is_empty() {
+                                base.child(line.to_owned())
+                            } else {
+                                base.child(
+                                    gpui::StyledText::new(line.to_owned()).with_highlights(hs),
+                                )
+                            }
+                        }),
                 );
             // 本帧布局完成后，按命中行的真实边界精确校正滚动（软换行不再估偏）。
             if let Some(ix) = self.pending_search_scroll.take() {

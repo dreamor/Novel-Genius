@@ -166,9 +166,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             positional.push(PathBuf::from(key));
             continue;
         }
-        options
-            .explicit
-            .insert(key.to_string_lossy().into_owned());
+        options.explicit.insert(key.to_string_lossy().into_owned());
         if key == "--check-only" {
             check_only = true;
             continue;
@@ -894,8 +892,7 @@ fn run(mut opts: Options) -> Result<()> {
             if !has("--rules") && !has("--custreg") && !has("--remove") {
                 project.rules = saved.rules.clone();
             }
-            if !has("--plan") && !has("--auto") && !has("--convert") && !has("--convert-phrases")
-            {
+            if !has("--plan") && !has("--auto") && !has("--convert") && !has("--convert-phrases") {
                 project.plan = saved.plan.clone();
             }
             project.extras = saved.extras.clone();
@@ -932,18 +929,15 @@ fn run(mut opts: Options) -> Result<()> {
             };
         }
         if has("--embed-font") || saved_project.is_none() {
-            project.extras.font_path = opts
-                .embed_font
-                .as_ref()
-                .map(|p| p.display().to_string());
+            project.extras.font_path = opts.embed_font.as_ref().map(|p| p.display().to_string());
             project.extras.embed_font = Some(options.embed_font.is_some());
         }
         if has("--format") || saved_project.is_none() {
             project.extras.kindle_format = Some(
                 match opts.formats {
-                    &[] => "epub",
-                    &[KindleFormat::Dual] => "mobi",
-                    &[KindleFormat::Kf8] => "azw3",
+                    [] => "epub",
+                    [KindleFormat::Dual] => "mobi",
+                    [KindleFormat::Kf8] => "azw3",
                     _ => "all",
                 }
                 .to_owned(),

@@ -272,8 +272,7 @@ impl OrganizeRecord {
         pinyin: &[(String, String)],
     ) -> bool {
         self.revision == doc.revision()
-            && self.fingerprint
-                == core::service::organize_fingerprint(plan, rules, pairs, pinyin)
+            && self.fingerprint == core::service::organize_fingerprint(plan, rules, pairs, pinyin)
     }
 }
 
@@ -454,7 +453,9 @@ impl AppView {
                 ))
             })
             .when(p.structure_changed && p.changed.is_empty(), |d| {
-                d.child(note("章节结构已调整（增删/重排），正文内容未变，确认后生效。"))
+                d.child(note(
+                    "章节结构已调整（增删/重排），正文内容未变，确认后生效。",
+                ))
             })
             .child(format!("跳过 {} 章 · 结构变更须整体确认", p.skipped.len()))
             .child(action(
@@ -967,23 +968,171 @@ impl AppView {
                     .collect();
                 v.audit.hits = hits
                     .into_iter()
-                    .filter(|h| !v.audit.whitelist.iter().any(|w| w == h.text.trim()))
+                    .filter(|h| {
+                        let t = h.text.trim();
+                        !v.audit.whitelist.iter().any(|w| w == t)
+                            && !v.audit.global_whitelist.iter().any(|w| w == t)
+                    })
                     .collect();
                 v.audit.hit_page = 0;
+                v.audit_focus = None;
                 let hits: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
                 v.report(format!("快速审核：{hits} 处命中（只读，未改正文）"), cx);
             },
         );
     }
-    /// 跳到审核问题所在章并近似滚动到命中行。
+    /// 把命中行内 span 换算为正文绝对字节范围（报告 §6.2 精确字符定位）。
+    /// 扫描口径为「标题+正文」拼接后 trim：首行含标题，命中文本无法完整
+    /// 落在正文首行内时返回 None（仍可行级跳转，只是不做字符高亮）。
+    /// 坐标始终相对已确认书稿（loaded），与审核/审阅扫描快照同口径。
+    fn locate_hit_range(
+        &self,
+        chapter: usize,
+        line: usize,
+        text: &str,
+        span: &std::ops::Range<usize>,
+    ) -> Option<(usize, std::ops::Range<usize>)> {
+        let snap = self.loaded.as_ref()?.doc.snapshot();
+        let c = snap.chapters.get(chapter)?;
+        let body_line = line.saturating_sub(1);
+        let mut start = 0usize;
+        let mut raw = "";
+        for (n, r) in c.body.split_inclusive('\n').enumerate() {
+            if n == body_line {
+                raw = r;
+                break;
+            }
+            start += r.len();
+        }
+        let line_text = raw.trim_end_matches('\n');
+        // text 是该行 trim 后的全文，find 即行首空白长度（首行含标题时通常找不到）。
+        let off = line_text.find(text)?;
+        let a = start + off + span.start;
+        let b = start + off + span.end;
+        (a < b && b <= start + line_text.len()).then_some((chapter, a..b))
+    }
+    /// 跳到审核问题所在章：行级滚动 + 命中字符范围高亮（报告 §6.2）。
     pub(super) fn jump_to_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(h) = self.audit.hits.get(i) else {
             return;
         };
         let (chapter, line, label) = (h.chapter, h.line, h.label);
+        let focus = h
+            .span
+            .as_ref()
+            .and_then(|s| self.locate_hit_range(chapter, line, &h.text, s));
         self.select(chapter, cx);
+        self.audit_focus = focus;
         self.scroll_reading_to_line(line.saturating_sub(1));
         self.report(format!("{label} · 第 {} 章 第 {line} 行", chapter + 1), cx);
+    }
+    /// 跳到审阅词命中位置（报告 §6.2：词典扫描给出具体位置而不只是总数）。
+    pub(super) fn jump_to_term_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.processing.term_hits.get(i) else {
+            return;
+        };
+        let (chapter, line, term) = (h.chapter, h.line, h.term.clone());
+        let focus = self.locate_hit_range(chapter, line, &h.text, &h.span);
+        self.select(chapter, cx);
+        self.audit_focus = focus;
+        self.scroll_reading_to_line(line.saturating_sub(1));
+        self.report(
+            format!("「{term}」· 第 {} 章 第 {line} 行", chapter + 1),
+            cx,
+        );
+    }
+    /// 修复此处：单条命中的最小替换，走普通预览确认（不套用排版方案，报告 §6.2）。
+    pub(super) fn fix_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.report("请先确认或取消当前预览，再修复此处", cx);
+            return;
+        }
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let Some((span, replacement)) = core::review::single_fix(h.label, &h.text) else {
+            self.report("该项不支持单点修复，请用整类建议或人工处理", cx);
+            return;
+        };
+        let Some((chapter, range)) = self.locate_hit_range(h.chapter, h.line, &h.text, &span)
+        else {
+            self.report("无法精确定位原文（首行含标题），请重新审核或人工处理", cx);
+            return;
+        };
+        let label = h.label;
+        let line = h.line;
+        let before = h.text[span.clone()].to_owned();
+        let after = replacement.clone();
+        self.preview_job(
+            move |mut book| {
+                let body = &mut book.chapters[chapter].body;
+                if body.get(range.clone()) != Some(before.as_str()) {
+                    return Err(core::Error::Edit("命中位置与原文不符，请重新审核".into()));
+                }
+                body.replace_range(range, &replacement);
+                Ok((
+                    book,
+                    format!("修复此处：{label}（第 {} 章 第 {line} 行）", chapter + 1),
+                    vec![format!("「{before}」→「{after}」")],
+                ))
+            },
+            cx,
+        );
+    }
+    /// 预览全部同类修复：同一标签的所有命中逐条最小替换，一次预览确认，
+    /// 不套用排版方案（报告 §6.2 单点修复不得携带整书格式化）。
+    pub(super) fn fix_audit_kind(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.report("请先确认或取消当前预览，再做同类修复", cx);
+            return;
+        }
+        let mut edits: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        let mut skipped = 0usize;
+        for h in self.audit.hits.iter().filter(|h| h.label == label) {
+            let one = core::review::single_fix(h.label, &h.text).and_then(|(span, rep)| {
+                self.locate_hit_range(h.chapter, h.line, &h.text, &span)
+                    .map(|(ch, r)| (ch, r, rep))
+            });
+            match one {
+                Some(e) => edits.push(e),
+                None => skipped += 1,
+            }
+        }
+        if edits.is_empty() {
+            self.report(format!("{label}：没有可自动修复的命中"), cx);
+            return;
+        }
+        // 从后往前替换避免字节位移；同章重叠区间只保留靠后的一条。
+        edits.sort_by_key(|e| std::cmp::Reverse((e.0, e.1.start)));
+        let mut kept: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        for (ch, r, rep) in edits {
+            if let Some((lch, lr, _)) = kept.last() {
+                if *lch == ch && r.end > lr.start {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            kept.push((ch, r, rep));
+        }
+        let n = kept.len();
+        self.preview_job(
+            move |mut book| {
+                for (ch, r, rep) in kept {
+                    book.chapters[ch].body.replace_range(r, &rep);
+                }
+                let summary = if skipped > 0 {
+                    format!("同类修复：{label} · {n} 处（另有 {skipped} 处需人工）")
+                } else {
+                    format!("同类修复：{label} · {n} 处")
+                };
+                Ok((
+                    book,
+                    summary,
+                    vec![format!("共替换 {n} 处，未套用排版方案")],
+                ))
+            },
+            cx,
+        );
     }
     /// 忽略本次审核问题（仅从当前清单移除，不改正文、不写白名单）。
     pub(super) fn ignore_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -996,7 +1145,7 @@ impl AppView {
             cx.notify();
         }
     }
-    /// 加入白名单：按命中行文本过滤后续扫描，随项目存档持久化。
+    /// 忽略本书：按命中行文本过滤本项目后续扫描，随项目存档持久化。
     pub(super) fn whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(h) = self.audit.hits.get(i) {
             let text = h.text.trim().to_owned();
@@ -1009,8 +1158,29 @@ impl AppView {
                 .hit_page
                 .min(self.audit.hits.len().saturating_sub(1) / 8);
             self.settings_changed(cx);
-            self.report("已加入审核白名单（后续扫描自动过滤）", cx);
+            self.report("已忽略本书该命中（本项目后续扫描自动过滤）", cx);
         }
+    }
+    /// 长期白名单：跨项目持久化到用户配置目录，所有项目后续扫描都过滤（报告 §6.2）。
+    pub(super) fn global_whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(h) = self.audit.hits.get(i) else {
+            return;
+        };
+        let text = h.text.trim().to_owned();
+        if !text.is_empty() && !self.audit.global_whitelist.contains(&text) {
+            self.audit.global_whitelist.push(text);
+        }
+        if let Err(e) = storage::save_global_whitelist(&self.audit.global_whitelist) {
+            self.report(format!("长期白名单保存失败：{e}"), cx);
+            return;
+        }
+        self.audit.hits.remove(i);
+        self.audit.hit_page = self
+            .audit
+            .hit_page
+            .min(self.audit.hits.len().saturating_sub(1) / 8);
+        self.report("已加入长期白名单（所有项目后续扫描自动过滤）", cx);
+        cx.notify();
     }
     /// 拼音类命中加入拼音词表：取建议汉字，默认停用，仍须启用并预览确认。
     pub(super) fn add_pinyin_from_hit(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -1038,6 +1208,52 @@ impl AppView {
             format!("已加入 {n} 对拼音词（授权已重置；启用后预览确认才执行）"),
             cx,
         );
+    }
+    /// 拼音类命中整批加入词表：每条取首个建议，默认停用待确认（报告 §6.2）。
+    pub(super) fn add_pinyin_from_hits(&mut self, cx: &mut Context<Self>) {
+        let mut n = 0;
+        for h in self.audit.hits.iter().filter(|h| h.label == "拼音") {
+            for (syl, han) in core::review::pinyin_suggestion_pairs(&h.text) {
+                if !self.processing.pinyin_pairs.iter().any(|(k, _)| *k == syl) {
+                    self.processing.pinyin_pairs.push((syl, han));
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            self.report("没有新的拼音建议可加入", cx);
+            return;
+        }
+        self.processing.pinyin_enabled = false;
+        self.settings_changed(cx);
+        self.report(
+            format!("已加入 {n} 对拼音词（授权已重置；启用后预览确认才执行）"),
+            cx,
+        );
+    }
+    /// 多候选拼音：用户为某个音节挑选汉字，覆盖或新增词对（报告 §6.2）。
+    pub(super) fn add_pinyin_candidate(
+        &mut self,
+        syl: String,
+        han: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = self
+            .processing
+            .pinyin_pairs
+            .iter_mut()
+            .find(|(k, _)| *k == syl)
+        {
+            p.1 = han.clone();
+        } else {
+            self.processing
+                .pinyin_pairs
+                .push((syl.clone(), han.clone()));
+        }
+        // P0-04：词表内容变化即收回整表授权。
+        self.processing.pinyin_enabled = false;
+        self.settings_changed(cx);
+        self.report(format!("已选 {syl}→{han}（授权已重置，须重新启用）"), cx);
     }
     /// 应用一条审核修复建议：Plan 类打补丁并预览；拼音类导入词表；结构类去重预览。
     pub(super) fn apply_audit_fix(&mut self, label: &'static str, cx: &mut Context<Self>) {
@@ -1678,13 +1894,13 @@ impl AppView {
         self.work(
             "词典扫描中…",
             cx,
-            move || {
-                let text = book.to_text();
-                core::review::scan_terms(&text, &terms)
-            },
-            |v, n, cx| {
+            move || core::review::term_hits(&book, &terms),
+            |v, hits, cx| {
+                let n = hits.len();
                 v.processing.review_count = Some(n);
-                v.report(format!("审阅命中 {n} 处，未改正文"), cx);
+                v.processing.term_hits = hits;
+                v.processing.term_hit_page = 0;
+                v.report(format!("审阅命中 {n} 处，可逐条跳转（未改正文）"), cx);
             },
         );
     }
@@ -2143,7 +2359,7 @@ pub(crate) struct BookStats {
     pub stats: String,
 }
 
-/// 复现 refresh 的全书重负载：告警分析、逐章非空白字数、字符/汉字/行计数、标记集合。
+/// 复现 refresh 的全书重负载：告警分析、逐章非空白字数、���符/汉字/行计数、标记集合。
 /// 只读克隆快照，不触碰正式文档，故无修订冲突。
 pub(crate) fn compute_stats(book: &OwnedBook) -> BookStats {
     let count = book.chapters.len();

@@ -284,7 +284,10 @@ impl Project {
         } else {
             self
         };
-        project.write_temp(path)?.persist(path).map_err(|e| e.error)?;
+        project
+            .write_temp(path)?
+            .persist(path)
+            .map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -324,10 +327,7 @@ impl Project {
             } else {
                 project_dir.join(src)
             };
-            if let Some(dir) = src
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
+            if let Some(dir) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
                 if dir.is_dir() {
                     return dir.to_path_buf();
                 }

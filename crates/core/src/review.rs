@@ -117,44 +117,54 @@ fn toned_spans(s: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// 保守的带声调拼音 → 最常见汉字对照表（32 个常见音节）。
-/// 同音多字仅取一个最常用者，注释列出主要候选；最终一律需人工确认。
-/// 轻声 `ma` 在表内仅作对照：当前「必须含声调」门槛下不会触发，
-/// 以免把英文 `ma` 等误判为拼音。
-const PINYIN_MAP: &[(&str, &str)] = &[
-    ("dēng", "灯"), // 灯/登/蹬
-    ("sè", "色"),   // 色/涩/瑟
-    ("xìng", "性"), // 性/姓/幸
-    ("mā", "妈"),   // 妈/抹
-    ("ma", "吗"),   // 轻声，仅对照，不触发
-    ("shā", "杀"),  // 杀/沙/纱
-    ("sǐ", "死"),
-    ("xuè", "血"),
-    ("yīn", "阴"),  // 阴/因/音
-    ("jīng", "精"), // 精/经/京/惊
-    ("shè", "射"),  // 射/社/设
-    ("qíng", "情"), // 情/晴
-    ("yù", "欲"),   // 欲/玉/遇
-    ("ròu", "肉"),
-    ("luǒ", "裸"),
-    ("tǐ", "体"),
-    ("xiōng", "胸"), // 胸/兄/凶
-    ("tuǐ", "腿"),
-    ("nǚ", "女"),
-    ("lǜ", "绿"), // 绿/律/率
-    ("hǎo", "好"),
-    ("shì", "是"), // 是/事/世/市
-    ("wǒ", "我"),
-    ("nǐ", "你"),
-    ("tā", "他"), // 他/她/它
-    ("rén", "人"),
-    ("dà", "大"),
-    ("xiǎo", "小"),  // 小/晓
-    ("zhōng", "中"), // 中/钟/终
-    ("guó", "国"),
-    ("tiān", "天"),
-    ("hēi", "黑"),
+/// 保守的带声调拼音 → 同音候选表（32 个常见音节）。
+/// 首位为最常用字（与旧对照表一致），其余为常见候选，供上下文选字（报告 §6.2）；
+/// 最终一律需人工确认。轻声 `ma` 在表内仅作对照：当前「必须含声调」门槛下
+/// 不会触发，以免把英文 `ma` 等误判为拼音。
+const PINYIN_CANDIDATES: &[(&str, &[&str])] = &[
+    ("dēng", &["灯", "登", "蹬"]),
+    ("sè", &["色", "涩", "瑟"]),
+    ("xìng", &["性", "姓", "幸"]),
+    ("mā", &["妈", "抹"]),
+    ("ma", &["吗"]), // 轻声，仅对照，不触发
+    ("shā", &["杀", "沙", "纱"]),
+    ("sǐ", &["死"]),
+    ("xuè", &["血"]),
+    ("yīn", &["阴", "因", "音"]),
+    ("jīng", &["精", "经", "京", "惊"]),
+    ("shè", &["射", "社", "设"]),
+    ("qíng", &["情", "晴"]),
+    ("yù", &["欲", "玉", "遇"]),
+    ("ròu", &["肉"]),
+    ("luǒ", &["裸"]),
+    ("tǐ", &["体"]),
+    ("xiōng", &["胸", "兄", "凶"]),
+    ("tuǐ", &["腿"]),
+    ("nǚ", &["女"]),
+    ("lǜ", &["绿", "律", "率"]),
+    ("hǎo", &["好"]),
+    ("shì", &["是", "事", "世", "市"]),
+    ("wǒ", &["我"]),
+    ("nǐ", &["你"]),
+    ("tā", &["他", "她", "它"]),
+    ("rén", &["人"]),
+    ("dà", &["大"]),
+    ("xiǎo", &["小", "晓"]),
+    ("zhōng", &["中", "钟", "终"]),
+    ("guó", &["国"]),
+    ("tiān", &["天"]),
+    ("hēi", &["黑"]),
 ];
+
+/// 音节的同音候选（首位最常用）；未收录返回空切片。
+/// 供问题清单按上下文选字入词表（报告 §6.2 同音多候选）。
+pub fn pinyin_candidates(syllable: &str) -> &'static [&'static str] {
+    PINYIN_CANDIDATES
+        .iter()
+        .find(|(k, _)| *k == syllable)
+        .map(|(_, v)| *v)
+        .unwrap_or(&[])
+}
 
 /// 对文本中带声调的完整拼音音节给出最常见汉字建议。
 ///
@@ -166,10 +176,9 @@ pub fn pinyin_suggestions(text: &str) -> Vec<(Range<usize>, String)> {
         .into_iter()
         .filter_map(|range| {
             let syllable = &text[range.clone()];
-            PINYIN_MAP
-                .iter()
-                .find(|(key, _)| *key == syllable)
-                .map(|(_, han)| (range, format!("{han}（需人工确认）")))
+            pinyin_candidates(syllable)
+                .first()
+                .map(|han| (range, format!("{han}（需人工确认）")))
         })
         .collect()
 }
@@ -217,7 +226,7 @@ pub fn pinyin_suggestion_pairs(text: &str) -> Vec<(String, String)> {
 /// 与 [`pinyin_suggestions`] 的只读建议不同：本函数按用户导入并确认的
 /// `拼音→汉字` 词表实际替换，但**仅当带声调整段与词表键逐字相等**时才替换。
 /// 未命中音节、普通英文、未收录词、多候选一律原样保留；绝不使用内置词典
-/// （[`PINYIN_MAP`] 只用于建议）。调用方应只传正文，不传标题，以保护标题。
+/// （[`PINYIN_CANDIDATES`] 只用于建议）。调用方应只传正文，不传标题，以保护标题。
 ///
 /// `pairs` 宜来自 [`parse_pairs`]（已去重、首见优先）。返回 `(新文本, 替换段数)`。
 /// 受 [`toned_spans`] 约束：键须为含声调、≤12 字节的音节/词，否则不会被命中。
@@ -776,6 +785,8 @@ pub struct LocatedAudit {
     pub label: &'static str,
     pub line: usize,
     pub text: String,
+    /// 问题在 `text`（trim 后行文本）内的字节范围；无法精确定位的类别为 None。
+    pub span: Option<Range<usize>>,
 }
 
 /// 与 [`quick_audit`] 同一扫描，但返回全部命中行（每类上限 1000 条），
@@ -788,6 +799,7 @@ pub fn audit_located(text: &str) -> Vec<LocatedAudit> {
             out.push(LocatedAudit {
                 label: LABELS[i],
                 line: *ln,
+                span: locate(LABELS[i], txt),
                 text: txt.clone(),
             });
         }
@@ -817,6 +829,7 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
                     label: LABELS[i],
                     chapter: ci,
                     line: *ln,
+                    span: locate(LABELS[i], txt),
                     text: txt.clone(),
                 });
             }
@@ -830,11 +843,13 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
     groups.sort_by_key(|(_, v)| v[0]);
     for (title, locs) in groups {
         for &(ci, ln) in &locs[1..] {
+            let span = Some(0..title.len());
             out.push(AuditHit {
                 label: "重复章节名",
                 chapter: ci,
                 line: ln,
                 text: title.clone(),
+                span,
             });
         }
     }
@@ -849,6 +864,161 @@ pub struct AuditHit {
     pub chapter: usize,
     pub line: usize,
     pub text: String,
+    /// 问题在 `text`（trim 后行文本）内的字节范围；无法精确定位的类别为 None。
+    /// 供点击问题直接定位到准确字符（报告 §6.2）。
+    pub span: Option<Range<usize>>,
+}
+
+/// 定位命中行内第一处问题的字节范围（相对 trim 后的行文本）。
+/// 括号/引号匹配、硬回车等无法可靠单点定位的类别返回 None（仍按行跳转）。
+pub fn locate(label: &str, text: &str) -> Option<Range<usize>> {
+    match label {
+        "拼音" => pinyin_suggestions(text).into_iter().next().map(|(r, _)| r),
+        "HTML 标识" => HTML_MARK.find(text).map(|m| m.start()..m.end()),
+        "繁体字" => {
+            let set = convert::traditional_char_count;
+            text.char_indices()
+                .find(|(_, c)| set(&c.to_string()) > 0)
+                .map(|(i, c)| i..i + c.len_utf8())
+        }
+        "防和谐间隔符" | "干扰符" | "半角标点符号" | "不常见特殊字符" => {
+            let cs: Vec<(usize, char)> = text.char_indices().collect();
+            for (k, &(i, c)) in cs.iter().enumerate() {
+                let prev = k.checked_sub(1).map(|j| cs[j].1);
+                let next = cs.get(k + 1).map(|&(_, c)| c);
+                let both_han = prev.is_some_and(han) && next.is_some_and(han);
+                let hit = match label {
+                    "防和谐间隔符" => both_han && MASK_CHARS.contains(&c),
+                    "干扰符" => both_han && JAM_CHARS.contains(&c),
+                    "半角标点符号" => {
+                        HALF_PUNCT.contains(&c) && (prev.is_some_and(han) || next.is_some_and(han))
+                    }
+                    _ => SPECIAL_CHARS.contains(&c),
+                };
+                if hit {
+                    return Some(i..i + c.len_utf8());
+                }
+            }
+            None
+        }
+        "中文间空格" => {
+            let cs: Vec<(usize, char)> = text.char_indices().collect();
+            for (k, &(i, c)) in cs.iter().enumerate() {
+                if !matches!(c, ' ' | '\u{3000}') {
+                    continue;
+                }
+                let prev_han = k.checked_sub(1).is_some_and(|j| han(cs[j].1));
+                let mut end = k;
+                while end < cs.len() && matches!(cs[end].1, ' ' | '\u{3000}') {
+                    end += 1;
+                }
+                let next_han = cs.get(end).is_some_and(|&(_, c)| han(c));
+                if prev_han && next_han {
+                    let byte_end = cs.get(end).map_or(text.len(), |&(i, _)| i);
+                    return Some(i..byte_end);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// 保守单点修复：返回 (行文本内字节范围, 替换文本)。
+/// 仅覆盖字符级无歧义的类别（半角标点→全角、中文间空格/间隔符/干扰符删除、
+/// 繁体单字→简体）；拼音走用户词表确认，其余类别仅人工复核（报告 §6.2）。
+/// 与 [`locate`] 同一判据，保证「定位到的那一处」就是「修复的那一处」。
+/// 该标签是否支持「修复此处 / 同类批量」最小替换（报告 §6.2）。
+/// 其余标签需整类方案、词表授权或人工复核，不走单点替换。
+pub fn single_fixable(label: &str) -> bool {
+    matches!(
+        label,
+        "半角标点符号" | "中文间空格" | "防和谐间隔符" | "干扰符" | "繁体字"
+    )
+}
+
+pub fn single_fix(label: &str, text: &str) -> Option<(Range<usize>, String)> {
+    let span = locate(label, text)?;
+    let piece = &text[span.clone()];
+    let replacement = match label {
+        "半角标点符号" => {
+            let c = piece.chars().next()?;
+            match c {
+                ',' => "，",
+                '.' => "。",
+                '!' => "！",
+                '?' => "？",
+                ';' => "；",
+                ':' => "：",
+                _ => return None,
+            }
+            .to_owned()
+        }
+        "中文间空格" | "防和谐间隔符" | "干扰符" => String::new(),
+        "繁体字" => convert::to_simplified(piece),
+        _ => return None,
+    };
+    Some((span, replacement))
+}
+
+/// 一条审阅词命中：词 + 章节下标 + 章内行号（1 起，含标题行）+ 行文本与字节范围。
+/// 供审阅词扫描给出具体命中位置而不只是总数（报告 §6.2）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermHit {
+    pub term: String,
+    pub chapter: usize,
+    pub line: usize,
+    pub text: String,
+    pub span: Range<usize>,
+}
+
+/// 全书审阅词命中位置。与 [`audit_hits`] 同一口径（标题+正文、trim 行文本）；
+/// 重叠词最长优先，与 [`scan_terms`] 一致。空词典返回空列表。
+pub fn term_hits(book: &crate::model::OwnedBook, terms: &[String]) -> crate::Result<Vec<TermHit>> {
+    let mut sorted: Vec<&str> = terms
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sorted.is_empty() {
+        return Ok(Vec::new());
+    }
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    sorted.dedup();
+    let pattern = sorted
+        .iter()
+        .map(|s| regex::escape(s))
+        .collect::<Vec<_>>()
+        .join("|");
+    let re = regex::Regex::new(&pattern).map_err(|e| crate::Error::RegexCompile {
+        rule: "词典扫描".into(),
+        message: e.to_string(),
+    })?;
+    let mut out = Vec::new();
+    for (ci, c) in book.chapters.iter().enumerate() {
+        let mut text = String::new();
+        if let Some(h) = &c.heading {
+            text.push_str(h);
+        }
+        text.push_str(&c.body);
+        for (ln0, raw) in text.split('\n').enumerate() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            for m in re.find_iter(line) {
+                out.push(TermHit {
+                    term: m.as_str().to_owned(),
+                    chapter: ci,
+                    line: ln0 + 1,
+                    text: line.to_owned(),
+                    span: m.start()..m.end(),
+                });
+            }
+        }
+    }
+    out.sort_by_key(|h| (h.chapter, h.line, h.span.start));
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -934,5 +1104,103 @@ mod tests {
         let findings = quick_audit(&book.to_text());
         let total: usize = findings.iter().map(|f| f.count).sum();
         assert!(total >= hits.len());
+    }
+
+    /// §6.2：locate 与 single_fix 同一判据，定位到的就是修复的那一处。
+    #[test]
+    fn single_fixable_covers_exactly_the_minimal_labels() {
+        for label in LABELS {
+            if !single_fixable(label) {
+                // 非单点标签在任何样本上都不给出最小替换。
+                assert!(
+                    single_fix(label, "你好,世界。防*和谐 dēng").is_none(),
+                    "{label}"
+                );
+            }
+        }
+        for label in [
+            "半角标点符号",
+            "中文间空格",
+            "防和谐间隔符",
+            "干扰符",
+            "繁体字",
+        ] {
+            assert!(single_fixable(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn locate_and_single_fix_agree_on_first_spot() {
+        // 半角标点：首个与汉字邻接的半角逗号 → 全角。
+        let text = "你好,世界, again";
+        let span = locate("半角标点符号", text).unwrap();
+        assert_eq!(&text[span.clone()], ",");
+        let (fix_span, repl) = single_fix("半角标点符号", text).unwrap();
+        assert_eq!(fix_span, span);
+        assert_eq!(repl, "，");
+
+        // 中文间空格：两汉字间的空格段整段删除。
+        let text = "甲 乙　丙";
+        let (span, repl) = single_fix("中文间空格", text).unwrap();
+        assert_eq!(&text[span], " ");
+        assert_eq!(repl, "");
+
+        // 防和谐间隔符：两汉字间的 * 删除。
+        let text = "防*和谐";
+        let (span, repl) = single_fix("防和谐间隔符", text).unwrap();
+        assert_eq!(&text[span], "*");
+        assert_eq!(repl, "");
+
+        // 繁体字：首个繁体单字 → 简体。
+        let text = "頭髮很黑";
+        let (span, repl) = single_fix("繁体字", text).unwrap();
+        assert_eq!(&text[span], "頭");
+        assert_eq!(repl, "头");
+
+        // 拼音：定位到首个带声调音节。
+        let text = "dēng 光了";
+        let span = locate("拼音", text).unwrap();
+        assert_eq!(&text[span], "dēng");
+        // 拼音不走 single_fix（须用户词表确认）。
+        assert!(single_fix("拼音", text).is_none());
+
+        // 无法可靠单点定位的类别返回 None。
+        assert!(locate("不匹配括号", "（甲").is_none());
+        assert!(single_fix("引号不匹配", "“甲").is_none());
+    }
+
+    /// §6.2：同音多候选，首位与旧建议一致。
+    #[test]
+    fn pinyin_candidates_first_matches_suggestion() {
+        assert_eq!(pinyin_candidates("dēng"), &["灯", "登", "蹬"]);
+        assert_eq!(pinyin_candidates("tā"), &["他", "她", "它"]);
+        assert!(pinyin_candidates("unknown").is_empty());
+        let sug = pinyin_suggestions("dēng 光了");
+        assert_eq!(sug.len(), 1);
+        assert!(sug[0].1.starts_with("灯"));
+    }
+
+    /// §6.2：审阅词扫描给出具体命中位置（章/行/字节范围），最长优先。
+    #[test]
+    fn term_hits_locate_each_occurrence() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章 甲\n敏感词出现在这里\n第二行也有敏感词\n第2章 乙\n敏感词组长词优先\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let terms = vec!["敏感词".to_string(), "敏感词组".to_string()];
+        let hits = term_hits(&book, &terms).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].chapter, 0);
+        assert_eq!(hits[0].line, 2); // 标题为第 1 行
+        assert_eq!(&hits[0].text[hits[0].span.clone()], "敏感词");
+        // 最长优先：「敏感词组」整体命中，不再拆出「敏感词」。
+        let last = hits.last().unwrap();
+        assert_eq!(last.term, "敏感词组");
+        assert_eq!(last.chapter, 1);
+        // 空词典不报错、无命中。
+        assert!(term_hits(&book, &[]).unwrap().is_empty());
     }
 }
