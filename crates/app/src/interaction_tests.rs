@@ -1,0 +1,678 @@
+//! NG-012 用户操作链回归（gpui 测试上下文）：验证最终状态而非中间调用。
+//! 每个用例串行运行并把 HOME/APPDATA 指向临时目录，自动恢复存档、最近列表、
+//! 批处理会话与规则方案都不触碰真实用户配置。
+
+use super::*;
+use gpui::{EntityInputHandler, TestAppContext};
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// 把配置目录重定向到临时目录；Drop 时恢复原环境变量。
+struct TempHome {
+    _dir: tempfile::TempDir,
+    old_home: Option<std::ffi::OsString>,
+    old_appdata: Option<std::ffi::OsString>,
+}
+
+impl TempHome {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        let old_appdata = std::env::var_os("APPDATA");
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("APPDATA", dir.path());
+        Self {
+            _dir: dir,
+            old_home,
+            old_appdata,
+        }
+    }
+    fn path(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        match &self.old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match &self.old_appdata {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
+    }
+}
+
+fn lock_env() -> (std::sync::MutexGuard<'static, ()>, TempHome) {
+    let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    (guard, TempHome::new())
+}
+
+/// 两章样书：第1章含「甲」，第2章含「乙」与「甲」。
+const SAMPLE: &str = "第1章 起\n甲你好\n第2章 承\n乙甲\n";
+
+fn write_book(dir: &std::path::Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+/// 打开 TXT 并等待后台任务（含统计刷新）全部落定。
+fn open_book(view: &Entity<AppView>, cx: &mut gpui::VisualTestContext, path: PathBuf) {
+    view.update(cx, |v, cx| v.open(path, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.loaded.is_some(), "打开失败：{}", v.status);
+    });
+}
+
+fn set_field(field: &Entity<Field>, cx: &mut gpui::VisualTestContext, value: &str) {
+    field.update(cx, |f, cx| f.set_value(value.to_owned(), cx));
+}
+
+/// #13 封面变更触发未保存标记，并随项目持久化；未载入时不置 dirty。
+#[gpui::test]
+fn cover_change_marks_dirty_and_persists(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 未载入：配置变更不应产生未保存标记。
+    view.update(cx, |v, cx| v.settings_changed(cx));
+    view.update(cx, |v, _| assert!(!v.project.dirty));
+
+    let path = write_book(home.path(), "封面书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| assert!(!v.project.dirty));
+    view.update(cx, |v, cx| {
+        v.export.cover = Cover::Image {
+            bytes: vec![0x89, 0x50, 0x4e, 0x47],
+            mime: "image/png".into(),
+        };
+        v.settings_changed(cx);
+    });
+    view.update(cx, |v, _| {
+        assert!(v.project.dirty, "封面变更必须触发未保存标记");
+        assert!(v.project.recovery_pending, "封面变更必须触发自动恢复存档");
+    });
+    cx.run_until_parked();
+    // 快照与正式存档都带上封面字节。
+    let proj = home.path().join("封面.ngproj");
+    view.update(cx, |v, cx| {
+        let snap = v.snapshot(cx).expect("快照");
+        assert_eq!(
+            snap.extras.cover.as_ref().map(|c| c.bytes.clone()),
+            Some(vec![0x89, 0x50, 0x4e, 0x47])
+        );
+        v.save_project_to(proj.clone(), cx);
+    });
+    cx.run_until_parked();
+    let back = Project::load(&proj).unwrap();
+    assert_eq!(
+        back.extras.cover.map(|c| (c.mime, c.bytes)),
+        Some(("image/png".to_owned(), vec![0x89, 0x50, 0x4e, 0x47]))
+    );
+}
+
+/// #16 编辑时切章：自动提交草稿（一次可撤销事务）、置 dirty、退出编辑态。
+#[gpui::test]
+fn switching_chapter_while_editing_commits_draft(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "切章书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    view.update(cx, |v, _| assert!(v.edit_mode));
+    editor.update(cx, |e, cx| e.set_value("全新正文\n".into(), cx));
+    view.update(cx, |v, cx| v.select(1, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(!v.edit_mode, "切章后必须退出编辑态");
+        assert_eq!(v.selected, 1);
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "全新正文\n"
+        );
+        assert!(v.project.dirty);
+        assert!(v.status.contains("自动保存草稿"));
+        assert!(v.draft.is_empty());
+    });
+    // 草稿提交是一次可撤销事务。
+    view.update(cx, |v, _| {
+        let l = v.loaded.as_ref().unwrap();
+        assert!(l.doc.can_undo());
+    });
+}
+
+/// #16 组字中拒绝切章与提交：输入法未上屏的拼音不得混入正文。
+#[gpui::test]
+fn composing_blocks_chapter_switch_and_commit(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "组字书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    // 模拟微软拼音/ macOS 输入法组字（marked text）。
+    editor.update_in(cx, |e, window, cx| {
+        e.replace_and_mark_text_in_range(None, "yue", None, window, cx);
+    });
+    editor.read_with(cx, |e, _| assert!(e.composing()));
+    view.update(cx, |v, cx| v.select(1, cx));
+    view.update(cx, |v, _| {
+        assert!(v.edit_mode, "组字中切章必须被拒绝");
+        assert_eq!(v.selected, 0);
+        assert!(v.status.contains("组字"));
+    });
+    view.update(cx, |v, cx| v.finish_edit(cx));
+    view.update(cx, |v, _| {
+        assert!(v.edit_mode, "组字中提交必须被拒绝");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲你好\n"
+        );
+    });
+    // 取消组字后切章恢复正常。
+    editor.update_in(cx, |e, window, cx| e.unmark_text(window, cx));
+    editor.read_with(cx, |e, _| assert!(!e.composing()));
+    view.update(cx, |v, cx| v.select(1, cx));
+    view.update(cx, |v, _| {
+        assert!(!v.edit_mode);
+        assert_eq!(v.selected, 1);
+    });
+}
+
+/// #15 查找后编辑正文再按 F3：过期命中作废并提示重新查找。
+/// 两层防护：真实编辑链经 refresh 立即作废；任何路径残留的过期命中
+/// 在 F3 跳转时由修订守卫兜底作废，绝不按旧偏移跳转。
+#[gpui::test]
+fn f3_after_body_edit_invalidates_stale_hits(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "查找书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "甲");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.search.matches.len(), 2);
+        assert!(v.search.revision.is_some());
+    });
+    // 真实编辑链：进入编辑 → 改正文 → 完成；refresh 立即作废旧命中。
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("乙你好\n".into(), cx));
+    view.update(cx, |v, cx| v.finish_edit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.search.matches.is_empty(), "编辑后旧命中必须立即作废");
+        assert!(v.search.revision.is_none());
+    });
+    // 无命中时 F3 安全空转：不跳转、不 panic。
+    view.update(cx, |v, cx| v.next_match(cx));
+    view.update(cx, |v, _| {
+        assert_eq!(v.selected, 0);
+        assert!(v.search.matches.is_empty());
+    });
+    // 兜底守卫：重新查找后模拟未经 refresh 的正文变动（修订已过期），
+    // F3 必须作废残留命中并提示重新查找，而不是按旧偏移跳转。
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    // find 自动跳到首个命中（第 2 章）；记录跳转后的选中章。
+    let sel_before = view.update(cx, |v, _| {
+        assert_eq!(v.search.matches.len(), 1);
+        v.selected
+    });
+    view.update(cx, |v, _| {
+        v.loaded
+            .as_mut()
+            .unwrap()
+            .doc
+            .replace_body(0, "丙你好\n")
+            .unwrap();
+    });
+    view.update(cx, |v, cx| v.next_match(cx));
+    view.update(cx, |v, _| {
+        assert!(v.search.matches.is_empty(), "过期命中必须作废");
+        assert!(v.search.revision.is_none());
+        assert!(v.status.contains("过期"), "{}", v.status);
+        assert_eq!(v.selected, sel_before, "过期命中不得触发跳转");
+    });
+}
+
+/// #1 「仅当前章」命中绑定旧章：切章即作废（与查询范围同步）。
+#[gpui::test]
+fn current_only_hits_invalidated_on_chapter_switch(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "范围书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "甲");
+    view.update(cx, |v, _| v.search.current_only = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.search.matches.len(), 1);
+        assert!(v.search.matches.iter().all(|m| m.chapter == 0));
+    });
+    view.update(cx, |v, cx| v.select(1, cx));
+    view.update(cx, |v, _| {
+        assert!(v.search.matches.is_empty(), "切章必须作废仅当前章命中");
+    });
+}
+
+/// #17 预览放弃：文档分毫未动，选中章回到预览前，预览清空。
+#[gpui::test]
+fn preview_discard_restores_document_and_selection(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "预览书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.select(1, cx));
+    let (revision, next) = view.update(cx, |v, _| {
+        let l = v.loaded.as_ref().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "预览修改\n".into();
+        (l.doc.revision(), next)
+    });
+    view.update(cx, |v, cx| {
+        v.start_preview(next, "测试预览".into(), vec![], false, cx);
+    });
+    view.update(cx, |v, _| {
+        assert!(v.preview.is_some());
+        assert_eq!(v.selected, 0, "预览跳到首个变化章");
+    });
+    view.update(cx, |v, cx| v.discard(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.preview.is_none());
+        assert_eq!(v.selected, 1, "放弃后回到预览前选中章");
+        let l = v.loaded.as_ref().unwrap();
+        assert_eq!(l.doc.revision(), revision, "放弃预览不得修改文档");
+        assert_eq!(l.doc.book().chapters[0].body, "甲你好\n");
+        assert!(!v.show_original);
+    });
+}
+
+/// #17 预览确认：整理记录绑定提交后修订，可撤销整理。
+#[gpui::test]
+fn preview_accept_records_organize_at_new_revision(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "确认书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "整理后\n".into();
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let l = v.loaded.as_ref().unwrap();
+        assert_eq!(l.doc.book().chapters[0].body, "整理后\n");
+        let rec = v.last_organize.as_ref().expect("整理记录");
+        assert_eq!(rec.revision, l.doc.revision(), "整理记录必须绑定提交后修订");
+        assert!(workflow::result_undo_available(
+            &workflow::OrganizeResult {
+                lines: vec![],
+                output: None,
+                revision: rec.revision,
+                committed: true,
+            },
+            &l.doc,
+            true,
+        ));
+    });
+}
+
+/// #19 向导跳步约束与返回失效：缺配置禁止前进；回退作废方案选择与悬置预览。
+#[gpui::test]
+fn wizard_gates_skip_and_back_invalidation(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, cx| v.start_wizard(cx));
+    // 第 0 步：没有书禁止前进。
+    view.update(cx, |v, cx| {
+        assert!(!v.wizard_can_next());
+        v.wizard_next(cx);
+        assert_eq!(v.wizard_step, 0);
+    });
+    let path = write_book(home.path(), "向导书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        v.wizard_next(cx); // → 1 方案
+        assert_eq!(v.wizard_step, 1);
+        assert!(!v.wizard_can_next(), "未选方案且未勾选不整理");
+        v.wizard_next(cx);
+        assert_eq!(v.wizard_step, 1);
+        v.wizard_skip = true;
+        v.wizard_next(cx); // → 2 检查
+        assert_eq!(v.wizard_step, 2);
+        v.wizard_next(cx); // → 3 输出（书名非空）
+        assert_eq!(v.wizard_step, 3);
+        assert!(v.output_dir().is_some());
+        v.wizard_next(cx); // → 4 预览（skip=true 视为完成）
+        assert_eq!(v.wizard_step, 4);
+        assert!(v.wizard_organize_ok());
+        v.wizard_next(cx); // → 5 制作
+        assert_eq!(v.wizard_step, 5);
+    });
+    // 回退：最终确认失效；回到方案步作废选择并丢弃悬置预览。
+    view.update(cx, |v, cx| {
+        v.wizard_confirmed = true;
+        v.wizard_prev(cx);
+        assert_eq!(v.wizard_step, 4);
+        assert!(!v.wizard_confirmed);
+        v.wizard_skip = false;
+        assert!(!v.wizard_can_next(), "未整理且未确认预览");
+        let l = v.loaded.as_ref().unwrap();
+        let mut next = l.doc.book().clone();
+        next.chapters[0].body = "悬置预览\n".into();
+        v.start_preview(next, "悬置".into(), vec![], false, cx);
+        assert!(!v.wizard_can_next(), "悬置预览禁止制作");
+        v.wizard_prev(cx); // → 3
+        v.wizard_prev(cx); // → 2
+        v.wizard_prev(cx); // → 1：方案选择与预览作废
+        assert_eq!(v.wizard_step, 1);
+        assert!(!v.wizard_plan_chosen);
+        assert!(v.preview.is_none());
+    });
+}
+
+/// #18 简洁模式 Cmd/Ctrl+G：退出简洁模式并切到目录页。
+#[gpui::test]
+fn cmd_g_exits_simple_mode_to_chapters(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "快捷键书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        assert!(v.simple_mode, "默认简洁模式");
+    });
+    let source = if cfg!(target_os = "macos") {
+        "cmd-g"
+    } else {
+        "ctrl-g"
+    };
+    let event = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(source).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    view.update_in(cx, |v, window, cx| v.key_down(&event, window, cx));
+    view.update(cx, |v, _| {
+        assert!(!v.simple_mode, "Cmd+G 必须退出简洁模式");
+        assert!(matches!(v.panel, Panel::Chapters));
+        assert!(v.status.contains("完整模式"));
+    });
+    // 再次按下不再改变模式（已是完整模式）。
+    view.update_in(cx, |v, window, cx| v.key_down(&event, window, cx));
+    view.update(cx, |v, _| assert!(!v.simple_mode));
+}
+
+/// #20 批处理运行中取消：统一任务状态进入取消中，标志置位，阶段表达正确。
+#[gpui::test]
+fn batch_cancel_uses_unified_task_state(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, _| {
+        v.task = TaskState::running("批处理", None, true);
+        assert!(v.batch_running());
+        assert!(!v.batch_cancelling());
+        assert_eq!(v.batch_phase(), "运行中");
+    });
+    view.update(cx, |v, cx| v.batch_cancel(cx));
+    view.update(cx, |v, _| {
+        assert!(v.batch_cancelling());
+        assert!(v.batch_running(), "取消中仍属运行中（禁用重复启动）");
+        assert!(v.batch.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(v.batch_phase(), "取消中");
+        assert!(v.status.contains("取消"));
+    });
+}
+
+/// #21 启动恢复批处理会话：输入/输出/结果与中断标记跨重启保留。
+#[gpui::test]
+fn batch_session_restored_on_startup(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    // 在临时配置目录写入上次会话（路径随平台：macOS Application Support / Windows APPDATA）。
+    let cfg = core::project::config_dir().expect("临时 HOME 已设置");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let session = core::batch::BatchSession {
+        inputs: vec![PathBuf::from("/tmp/书1.txt"), PathBuf::from("/tmp/书2.txt")],
+        out_dir: PathBuf::from("/tmp/out"),
+        recursive: true,
+        reports: vec![
+            core::batch::BatchReport {
+                file: "/tmp/书1.txt".into(),
+                ok: true,
+                message: "完成".into(),
+                chapters: 2,
+            },
+            core::batch::BatchReport {
+                file: "/tmp/书2.txt".into(),
+                ok: false,
+                message: "已取消".into(),
+                chapters: 0,
+            },
+        ],
+        config: None,
+        books: vec![],
+        finished: false,
+    };
+    std::fs::write(
+        cfg.join("batch-session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, _| {
+        assert_eq!(v.batch.inputs.len(), 2);
+        assert_eq!(
+            v.batch.out.as_deref(),
+            Some(std::path::Path::new("/tmp/out"))
+        );
+        assert!(v.batch.recursive);
+        assert_eq!(v.batch.reports.len(), 2);
+        assert!(!v.batch.finished, "中断会话必须可续跑");
+        assert_eq!(v.batch_phase(), "已中断");
+    });
+}
+
+/// #14 视图状态恢复：选中章/阅读分页/折叠/滚动偏移；越界选中钳制到末章。
+/// 滚动偏移按 gpui 负值约定存档；用足够长的章节保证首帧布局不会把偏移钳到 0。
+#[gpui::test]
+fn view_state_restores_position_and_clamps_out_of_range(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 第 2 章足够长（分页后当前页仍有大量行），滚动容器可滚动，-40 不被钳制。
+    let tall = format!("第1章 起\n甲你好\n第2章 承\n{}", "乙\n".repeat(2500));
+    let book = OwnedBook::from_text(&tall, "视图书", None, None).unwrap();
+    let first_id = book.chapters[0].id;
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.view_state = Some(serde_json::json!({
+        "selected": 1,
+        "reading_page": 2,
+        "collapsed": [first_id],
+        "scroll_y": -40.0,
+    }));
+    let proj = home.path().join("视图.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert_eq!(v.selected, 1);
+        assert_eq!(v.reading_page, 2);
+        assert!(v.collapsed.contains(&first_id));
+        assert_eq!(f32::from(v.content_scroll.offset().y), -40.0);
+        assert!(!v.project.dirty, "刚打开的项目不应有未保存标记");
+    });
+    // 越界 selected 钳制到末章；缺失字段回退默认。
+    let book2 = OwnedBook::from_text(SAMPLE, "钳制书", None, None).unwrap();
+    let mut p2 = Project::from_book(
+        book2,
+        RuleLibrary::default(),
+        Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p2.view_state = Some(serde_json::json!({"selected": 99}));
+    let proj2 = home.path().join("钳制.ngproj");
+    p2.save(&proj2).unwrap();
+    open_book(&view, cx, proj2);
+    view.update(cx, |v, _| {
+        assert_eq!(v.selected, 1, "越界选中必须钳制到末章");
+        assert_eq!(v.reading_page, 0);
+    });
+}
+
+/// #12 字体内嵌开关：存档显式 false 重载后仍为 false（不被默认值翻回）。
+#[gpui::test]
+fn embed_font_false_survives_reload(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let book = OwnedBook::from_text(SAMPLE, "字体书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(false);
+    let proj = home.path().join("字体.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert!(!v.export.embed_font, "显式关闭的字体内嵌不得被翻回开启");
+    });
+}
+
+/// #7 修改已启用规则的表达式/替换后授权收回；仅改名保留授权。
+#[gpui::test]
+fn editing_enabled_rule_revokes_authorization(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "规则书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let (name_f, pattern_f, repl_f, group_f) = view.update(cx, |v, _| {
+        v.rules.rules[0].enabled = true; // 模拟用户已授权启用
+        let e = &v.rule_editor;
+        (
+            e.name.clone(),
+            e.pattern.clone(),
+            e.replacement.clone(),
+            e.group.clone(),
+        )
+    });
+    let old = view.update(cx, |v, _| v.rules.rules[0].clone());
+    // 仅改名：保留授权。
+    set_field(&name_f, cx, "新名字");
+    set_field(&pattern_f, cx, &old.pattern);
+    set_field(&repl_f, cx, old.replacement.as_deref().unwrap_or(""));
+    set_field(&group_f, cx, "");
+    view.update(cx, |v, cx| {
+        v.rule_editor.edit_index = Some(0);
+        v.rule_editor.edit_mode = if old.replacement.is_none() { 0 } else { 1 };
+        v.save_rule_editor(cx);
+    });
+    view.update(cx, |v, _| {
+        assert!(v.rules.rules[0].enabled, "仅改名不得收回授权");
+        assert_eq!(v.rules.rules[0].name, "新名字");
+    });
+    // 改表达式：收回授权并提示。
+    set_field(&pattern_f, cx, "完全不同的表达式");
+    view.update(cx, |v, cx| {
+        v.rule_editor.edit_index = Some(0);
+        v.save_rule_editor(cx);
+    });
+    view.update(cx, |v, _| {
+        assert!(!v.rules.rules[0].enabled, "表达式变化必须收回执行授权");
+        assert!(v.status.contains("收回"), "{}", v.status);
+    });
+    // 复制规则默认关闭。
+    view.update(cx, |v, cx| v.duplicate_rule(0, cx));
+    view.update(cx, |v, _| assert!(!v.rules.rules[1].enabled));
+}
+
+/// #7 词表内容变化收回整表授权：新增/原位编辑/删除替换对与拼音词。
+#[gpui::test]
+fn dictionary_changes_revoke_pair_authorization(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "词表书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let (pair_f, pinyin_f) = view.update(cx, |v, _| {
+        v.processing.pairs_enabled = true;
+        v.processing.pinyin_enabled = true;
+        (
+            v.processing.pair_input.clone(),
+            v.processing.pinyin_input.clone(),
+        )
+    });
+    // 新增替换对 → 整表授权收回。
+    set_field(&pair_f, cx, "错=对");
+    view.update(cx, |v, cx| v.add_review_pair(cx));
+    view.update(cx, |v, _| {
+        assert_eq!(v.processing.review_pairs.len(), 1);
+        assert!(!v.processing.pairs_enabled);
+    });
+    // 重新授权后原位编辑 → 再次收回。
+    view.update(cx, |v, _| v.processing.pairs_enabled = true);
+    view.update(cx, |v, cx| v.edit_review_pair(0, cx));
+    set_field(&pair_f, cx, "错=新");
+    view.update(cx, |v, cx| v.add_review_pair(cx));
+    view.update(cx, |v, _| {
+        assert_eq!(v.processing.review_pairs[0], ("错".into(), "新".into()));
+        assert!(!v.processing.pairs_enabled);
+    });
+    // 删除 → 收回。
+    view.update(cx, |v, _| v.processing.pairs_enabled = true);
+    view.update(cx, |v, cx| v.delete_review_pair(0, cx));
+    view.update(cx, |v, _| assert!(!v.processing.pairs_enabled));
+    // 拼音词表同理。
+    set_field(&pinyin_f, cx, "dēng=灯");
+    view.update(cx, |v, cx| v.add_pinyin_pair(cx));
+    view.update(cx, |v, _| {
+        assert_eq!(v.processing.pinyin_pairs.len(), 1);
+        assert!(!v.processing.pinyin_enabled);
+    });
+    view.update(cx, |v, _| v.processing.pinyin_enabled = true);
+    view.update(cx, |v, cx| v.delete_pinyin_pair(0, cx));
+    view.update(cx, |v, _| assert!(!v.processing.pinyin_enabled));
+}

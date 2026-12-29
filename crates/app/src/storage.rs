@@ -7,6 +7,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」（NG-012 #12）。
+/// 显式 Some(false) 绝不因重载时恰好有字体字节而被翻回开启。
+fn embed_font_on_load(saved: Option<bool>, has_font_bytes: bool) -> bool {
+    saved.unwrap_or(has_font_bytes)
+}
+
 /// 长期白名单文件：用户主目录下 .novel-genius/audit-whitelist.txt（跨项目共用）。
 fn global_whitelist_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
@@ -269,7 +275,8 @@ impl AppView {
                     fs::read(resolved).ok()
                 });
                 // 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」。
-                v.export.embed_font = p.extras.embed_font.unwrap_or(v.export.font_bytes.is_some());
+                v.export.embed_font =
+                    embed_font_on_load(p.extras.embed_font, v.export.font_bytes.is_some());
                 v.export.font_label = match (&v.export.font_bytes, &v.export.font_path) {
                     (Some(_), Some(path)) => Path::new(path)
                         .file_name()
@@ -430,7 +437,7 @@ impl AppView {
         // 输入框的已上屏编辑已进入 Document；导出和快照绝不混入 IME 组字或预览值。
         Some(self.loaded.as_ref()?.doc.book().clone())
     }
-    fn snapshot(&self, cx: &App) -> Option<Project> {
+    pub(super) fn snapshot(&self, cx: &App) -> Option<Project> {
         let l = self.loaded.as_ref()?;
         let mut book = self.current_book(cx)?;
         if self.edit_mode {
@@ -662,7 +669,7 @@ impl AppView {
             },
         );
     }
-    fn save_project_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn save_project_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Some(p) = self.snapshot(cx) else {
             return;
         };
@@ -1458,6 +1465,18 @@ fn write_package(
 mod tests {
     use super::*;
 
+    /// NG-012 #12：显式关闭的内嵌开关在重载后保持关闭（四种组合全覆盖）。
+    #[test]
+    fn embed_font_on_load_respects_explicit_choice() {
+        assert!(!embed_font_on_load(Some(false), true));
+        assert!(!embed_font_on_load(Some(false), false));
+        assert!(embed_font_on_load(Some(true), false));
+        assert!(embed_font_on_load(Some(true), true));
+        // 旧存档无字段：有字体即内嵌，无字体不内嵌。
+        assert!(embed_font_on_load(None, true));
+        assert!(!embed_font_on_load(None, false));
+    }
+
     #[test]
     fn manual_txt_encoding_is_strict_and_preserves_source_metadata() {
         let path = Path::new("示例.txt");
@@ -1549,7 +1568,7 @@ mod tests {
         // 文件名净化：非法字符替换为下划线。
         let proj = dest.path().join("书_名___.ngproj");
         assert!(proj.is_file(), "{}", proj.display());
-        // 安全相对路径原样保留；越界/绝对引用进 assets/ 并改写正文。
+        // 安全相对路径原样保留；越界/绝对引用进 assets/ 并改写正文���
         assert_eq!(fs::read(dest.path().join("pic/a.png")).unwrap(), b"png-a");
         let loaded = Project::load(&proj).unwrap();
         let body = &loaded.book.chapters[0].body;

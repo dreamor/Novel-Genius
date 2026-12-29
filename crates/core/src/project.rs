@@ -624,7 +624,8 @@ impl Recovery {
         Self::in_dir(config_dir())
     }
 
-    fn in_dir(dir: Option<PathBuf>) -> Self {
+    /// 指定配置目录创建恢复会话（测试与可移植模式用）；不触碰文件系统。
+    pub fn in_dir(dir: Option<PathBuf>) -> Self {
         Self {
             state: Arc::new(Mutex::new(RecoveryState {
                 path: dir.map(|d| d.join(recovery_name())),
@@ -704,7 +705,8 @@ pub fn recoveries() -> Vec<PathBuf> {
     recoveries_in(&dir)
 }
 
-fn recoveries_in(dir: &Path) -> Vec<PathBuf> {
+/// 枚举指定目录内的恢复存档（新→旧）；供测试与可移植模式使用。
+pub fn recoveries_in(dir: &Path) -> Vec<PathBuf> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {

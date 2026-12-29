@@ -123,6 +123,11 @@ impl Preview {
             .copied()
             .find(|i| !self.skipped.contains_key(i))
     }
+    /// 「确认应用」按钮启用条件（NG-012）：元数据变化、结构变化（纯删除/重排
+    /// 时 changed 可为空）或仍有未跳过的内容变化。渲染与测试共用此判定。
+    pub(super) fn confirm_enabled(&self) -> bool {
+        self.metadata_changed || self.structure_changed || self.changed.len() > self.skipped.len()
+    }
     fn toggle_skip(&mut self, i: usize, doc: &Document) {
         if self.structural
             || self.version != doc.revision()
@@ -228,7 +233,7 @@ impl AppView {
         self.refresh(cx);
         self.report("预览中 · 确认前不会修改正文", cx);
     }
-    fn accept(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn accept(&mut self, cx: &mut Context<Self>) {
         let Some(mut preview) = self.preview.take() else {
             return;
         };
@@ -361,12 +366,7 @@ impl AppView {
                 ))
             })
             .child(format!("跳过 {} 章 · 结构变更须整体确认", p.skipped.len()))
-            .child(action(
-                cx,
-                "确认应用",
-                p.metadata_changed || p.structure_changed || p.changed.len() > p.skipped.len(),
-                Self::accept,
-            ))
+            .child(action(cx, "确认应用", p.confirm_enabled(), Self::accept))
             .child(secondary_action(cx, "放弃 / 返回", true, Self::discard));
         if let Some(t) = &title_diff {
             col = col.child(
@@ -563,7 +563,7 @@ mod tests {
     fn structural_delete_does_not_mark_shifted_unchanged_chapters() {
         let original =
             OwnedBook::from_text("第1章\n甲\n第2章\n乙\n第3章\n丙\n", "书", None, None).unwrap();
-        let doc = Document::new(original.clone());
+        let mut doc = Document::new(original.clone());
         let mut next = original.clone();
         next.chapters.remove(1); // 删除第2章
         let p = Preview::new(&doc, next, String::new(), vec![], true, 0);
@@ -571,6 +571,14 @@ mod tests {
         // 第3章平移到下标1但内容未变：不应被标为「有变化」（报告 4.2 问题四）。
         assert!(!p.changed_at(1));
         assert!(p.changed.is_empty());
+        // NG-012：纯删除 changed 为空，但结构变化必须允许确认应用。
+        assert!(p.structure_changed);
+        assert!(p.confirm_enabled());
+        assert!(p.apply(&mut doc).unwrap());
+        assert_eq!(doc.book().chapters.len(), 2);
+        assert_eq!(doc.book().chapters[1].body, "丙\n");
+        assert!(doc.undo());
+        assert_eq!(doc.book(), &original);
     }
 
     #[test]
@@ -599,13 +607,65 @@ mod tests {
 
     #[test]
     fn structural_preview_never_restores_by_index() {
-        let doc = Document::new(book());
-        let mut next = book();
+        let mut doc = Document::new(book());
+        // next 派生自同一书稿（章节稳定 ID 一致），仅重排顺序。
+        let mut next = doc.book().clone();
         next.chapters.swap(0, 1);
         let mut p = Preview::new(&doc, next.clone(), String::new(), vec![], true, 0);
         p.toggle_skip(0, &doc);
         assert_eq!(*p.next, next);
         assert!(p.skipped.is_empty());
+        // NG-012：纯重排必须允许确认，且提交后顺序为移动后的序列。
+        assert!(p.structure_changed && p.changed.is_empty());
+        assert!(p.confirm_enabled());
+        assert!(p.apply(&mut doc).unwrap());
+        assert_eq!(doc.book().chapters[0].title, "第2章 承");
+        assert_eq!(doc.book().chapters[1].title, "第1章 起");
+        assert!(doc.undo());
+        assert_eq!(doc.book().chapters[0].title, "第1章 起");
+    }
+
+    /// NG-012 反例：内容变化全部被跳过且无结构/元数据变化时，确认按钮禁用。
+    #[test]
+    fn confirm_disabled_when_all_changes_skipped() {
+        let doc = Document::new(book());
+        let mut next = doc.book().clone();
+        next.chapters[0].body = "改\n".into();
+        let mut p = Preview::new(&doc, next, String::new(), vec![], false, 0);
+        assert!(p.confirm_enabled());
+        p.toggle_skip(0, &doc);
+        assert!(!p.confirm_enabled());
+        // 元数据变化单独即可确认（与内容跳过无关）。
+        let mut meta = doc.book().clone();
+        meta.title = "新书名".into();
+        let p2 = Preview::new(&doc, meta, String::new(), vec![], false, 0);
+        assert!(p2.metadata_changed && p2.confirm_enabled());
+    }
+
+    /// §7.4：预览书稿以 Arc 共享——阅读/切章零拷贝，
+    /// 逐章跳过才写时复制，渲染层旧快照不受影响；确认时无其他持有者则零拷贝提交。
+    #[test]
+    fn preview_book_is_shared_until_copy_on_write() {
+        let mut doc = Document::new(book());
+        let mut next = doc.book().clone();
+        next.chapters[0].body = "改\n".into();
+        next.chapters[1].body = "改2\n".into();
+        let mut p = Preview::new(&doc, next, String::new(), vec![], false, 0);
+        assert_eq!(std::sync::Arc::strong_count(&p.next), 1);
+        let shared = p.next.clone(); // 模拟渲染层持有的只读快照
+        assert_eq!(std::sync::Arc::strong_count(&p.next), 2);
+        let _ = &p.next.chapters[1]; // 切章阅读不触发复制
+        assert_eq!(std::sync::Arc::strong_count(&p.next), 2);
+        p.toggle_skip(0, &doc); // 写时复制
+        assert_eq!(std::sync::Arc::strong_count(&p.next), 1);
+        assert_eq!(shared.chapters[0].body, "改\n");
+        assert_eq!(p.next.chapters[0].body, "甲\n");
+        assert_eq!(p.next.chapters[1].body, "改2\n"); // 未跳过的变化保留
+        drop(shared);
+        // 第 2 章仍有变化：无其他持有者时零拷贝提交成功。
+        assert!(p.apply(&mut doc).unwrap());
+        assert_eq!(doc.book().chapters[0].body, "甲\n");
+        assert_eq!(doc.book().chapters[1].body, "改2\n");
     }
 
     #[test]
