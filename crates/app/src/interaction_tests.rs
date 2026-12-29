@@ -497,6 +497,56 @@ fn batch_session_restored_on_startup(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-038：续跑使用保存的执行配置，运行前须再次确认，不直接执行。
+#[gpui::test]
+fn batch_resume_requires_confirmation_before_running(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    let cfg = core::project::config_dir().expect("临时 HOME 已设置");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let session = core::batch::BatchSession {
+        inputs: vec![PathBuf::from("/tmp/书.txt")],
+        out_dir: PathBuf::from("/tmp/out"),
+        recursive: false,
+        reports: vec![core::batch::BatchReport {
+            file: "/tmp/书.txt".into(),
+            ok: false,
+            message: "失败".into(),
+            chapters: 0,
+        }],
+        config: Some(core::batch::BatchConfig {
+            plan: novel_genius_core::automation::Plan::default(),
+            rules: novel_genius_core::rulelib::RuleLibrary::default(),
+            pairs: vec![],
+            pinyin: vec![],
+            formats: vec![],
+            export_epub: true,
+            retries: 0,
+            options: novel_genius_core::epub::ExportOptions::default(),
+            converter: None,
+            font_path: None,
+        }),
+        books: vec![core::batch::BookProgress {
+            file: "/tmp/书.txt".into(),
+            stage: core::batch::BookStage::Failed,
+            ..Default::default()
+        }],
+        finished: false,
+    };
+    std::fs::write(
+        cfg.join("batch-session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, cx| v.batch_resume(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.batch.confirm_run, "续跑须先确认");
+        assert!(v.idle(), "确认前不得直接运行");
+        assert!(v.batch.resume_config.is_some(), "保留保存的配置待确认");
+    });
+}
+
 /// #14 视图状态恢复：选中章/阅读分页/折叠/滚动偏移；越界选中钳制到末章。
 /// 滚动偏移按 gpui 负值约定存档；用足够长的章节保证首帧布局不会把偏移钳到 0。
 #[gpui::test]
