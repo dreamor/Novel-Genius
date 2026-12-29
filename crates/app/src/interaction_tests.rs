@@ -1013,3 +1013,26 @@ fn organize_export_checks_candidate_not_original(cx: &mut TestAppContext) {
         assert!(v.last_result.as_ref().unwrap().output.is_some());
     });
 }
+
+/// §8.3：编辑态自动存档把草稿覆盖到共享快照（后台克隆），恢复内容含草稿正文。
+#[gpui::test]
+fn edit_state_recovery_captures_draft(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "草稿.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("草稿正文甲\n".into(), cx));
+    view.update(cx, |v, cx| v.save_recovery(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let rec = v.project.recoveries.first().expect("恢复存档已生成");
+        let loaded = Project::load(&rec.path).unwrap();
+        assert_eq!(
+            loaded.book.chapters[v.selected].body,
+            "草稿正文甲\n",
+            "编辑态恢复须含草稿正文"
+        );
+    });
+}

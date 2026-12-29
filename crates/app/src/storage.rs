@@ -562,25 +562,45 @@ impl AppView {
     }
     /// 恢复快照输入（报告 §7.4）：非编辑态直接共享 Document 的 Arc 快照，
     /// 零拷贝；编辑态只克隆一次书稿合并稳定草稿，后台保存不再克隆全书。
+    /// §8.3：把编辑草稿覆盖到共享书稿快照上。仅在确有草稿时克隆一次，
+    /// 供后台保存任务调用，避免 UI 线程克隆整本书。
+    fn apply_draft_overlay(
+        book: std::sync::Arc<OwnedBook>,
+        overlay: Option<(usize, String)>,
+    ) -> std::sync::Arc<OwnedBook> {
+        match overlay {
+            Some((idx, body)) => {
+                let mut b = (*book).clone();
+                if let Some(ch) = b.chapters.get_mut(idx) {
+                    ch.body = body;
+                }
+                std::sync::Arc::new(b)
+            }
+            None => book,
+        }
+    }
     fn recovery_parts(
         &self,
         cx: &App,
-    ) -> Option<(std::sync::Arc<OwnedBook>, project::RecoveryParts)> {
+    ) -> Option<(
+        std::sync::Arc<OwnedBook>,
+        project::RecoveryParts,
+        Option<(usize, String)>,
+    )> {
         let l = self.loaded.as_ref()?;
-        let book = if self.edit_mode {
+        // §8.3：取 O(1) 共享快照，编辑草稿作为独立覆盖数据返回，
+        // 全书克隆推迟到后台保存任务，不在 UI 线程克隆整本书。
+        let book = l.doc.snapshot();
+        let overlay = if self.edit_mode {
             let editor = self.editor.read(cx);
             let stable = if editor.composing() {
                 &self.draft
             } else {
                 editor.value()
             };
-            let mut draft = Document::new(l.doc.book().clone());
-            draft
-                .replace_body(self.selected, &text::normalize_to_lf(stable))
-                .ok()?;
-            std::sync::Arc::new(draft.into_book())
+            Some((self.selected, text::normalize_to_lf(stable)))
         } else {
-            l.doc.snapshot()
+            None
         };
         let parts = project::RecoveryParts {
             source_path: l.source.as_ref().map(|p| p.display().to_string()),
@@ -591,7 +611,7 @@ impl AppView {
             view_state: Some(self.view_state()),
             extras: self.build_extras(cx),
         };
-        Some((book, parts))
+        Some((book, parts, overlay))
     }
     /// 关闭/换书不能依赖下一帧或异步回调。用同一会话的更高序号同步提交，
     /// 即使先前的后台任务迟到，也不能把最终快照覆盖回去。
@@ -607,9 +627,10 @@ impl AppView {
         self.project.edit_timer = None;
         self.project.recovery_pending = true;
         self.project.save_sequence += 1;
-        let (book, parts) = self
+        let (book, parts, overlay) = self
             .recovery_parts(cx)
             .ok_or_else(|| core::Error::Book("无法创建恢复快照".into()))?;
+        let book = Self::apply_draft_overlay(book, overlay);
         l.recovery
             .save_parts(self.project.save_sequence, &book, &parts)?;
         self.project.recovery_pending = false;
@@ -651,14 +672,16 @@ impl AppView {
         let session = l.recovery.clone();
         self.project.recovery_pending = true;
         self.project.save_sequence += 1;
-        let Some((book, parts)) = self.recovery_parts(cx) else {
+        let Some((book, parts, overlay)) = self.recovery_parts(cx) else {
             self.report("自动保存失败：无法创建恢复快照", cx);
             return;
         };
         let seq = self.project.save_sequence;
-        let job = cx
-            .background_executor()
-            .spawn(async move { session.save_parts(seq, &book, &parts) });
+        let job = cx.background_executor().spawn(async move {
+            // §8.3：草稿覆盖与全书克隆都在后台执行，不阻塞 UI 线程。
+            let book = Self::apply_draft_overlay(book, overlay);
+            session.save_parts(seq, &book, &parts)
+        });
         cx.spawn(async move |this, cx| {
             let saved = job.await;
             let _ = this.update(cx, |v, cx| {
