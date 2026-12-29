@@ -32,3 +32,7 @@ Thumbs.db
 # 老工具实物资产（闭源第三方，仅本地兼容基准用，不入库）
 /reference/*
 !/reference/README.md
+
+# 本地助手/索引工具缓存（不入库）
+.codegraph/
+.qoder-input-files/
