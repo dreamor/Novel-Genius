@@ -376,6 +376,7 @@ impl AppView {
                 v.rerun_prompt = None;
                 v.export.check = None;
                 v.pending_organize_export = None;
+                v.export_candidate = None;
                 v.chapter_additional
                     .update(cx, |f, cx| f.set_value(String::new(), cx));
                 v.collapsed.clear();
@@ -1112,6 +1113,7 @@ impl AppView {
             return;
         };
         self.pending_organize_export = None;
+        self.export_candidate = None;
         self.preflight_export(dir, cx);
     }
     /// 只发布当前已确认书稿到指定目录，不重复执行任何整理（导出页与

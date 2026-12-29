@@ -921,3 +921,45 @@ fn replace_current_lands_on_next_match(cx: &mut TestAppContext) {
         assert_eq!(v.search.index, 0);
     });
 }
+
+/// NG-029：整理并导出对**整理后的候选**做制作前检查，确认后发布同一份候选。
+#[gpui::test]
+fn organize_export_checks_candidate_not_original(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "候选.txt", "第1章 起\n甲\n第2章 承\n乙\n");
+    open_book(&view, cx, path);
+    // 删除规则把第1章正文删空：原稿无空章，整理后才出现。
+    view.update(cx, |v, _| {
+        v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            name: "删甲".into(),
+            pattern: "甲".into(),
+            replacement: Some("".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+    });
+    view.update(cx, |v, cx| v.auto_export(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.export_candidate.is_some(), "应持有整理候选待检查");
+        let check = v.export.check.as_ref().expect("候选检查须发现新增空章");
+        assert!(
+            check.lines.iter().any(|(_, t)| t.contains("空章")),
+            "{:?}",
+            check.lines
+        );
+    });
+    view.update(cx, |v, cx| v.confirm_export_check(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.export_candidate.is_none(), "确认后候选已发布");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body.trim(),
+            "",
+            "发布的是整理后的同一份候选"
+        );
+        assert!(v.last_result.as_ref().unwrap().output.is_some());
+    });
+}
