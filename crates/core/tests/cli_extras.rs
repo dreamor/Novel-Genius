@@ -513,3 +513,67 @@ fn save_project_explicit_flags_override_inherited_config() {
     epub::write_epub(Cursor::new(&mut expected), &book.as_book(), &opts).unwrap();
     assert_eq!(fs::read(dir.join("book.epub")).unwrap(), expected);
 }
+
+/// NG-017：首次以相对路径输入 TXT 并另存项目到子目录，源路径须相对调用时
+/// CWD 解析为绝对路径，而非拼到目标项目目录下；跨目录重开仍嵌入正确插图。
+#[test]
+fn save_project_relative_source_resolves_against_cwd_not_archive_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let books = tmp.path().join("books");
+    fs::create_dir_all(&books).unwrap();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(books.join("插图 01.png"), png).unwrap();
+    fs::write(books.join("a.txt"), "第1章 起\n看图![插图](插图 01.png)\n").unwrap();
+
+    // 首次：CWD=tmp，相对输入 books/a.txt，另存到 projects/a.ngproj。
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(tmp.path())
+        .args([
+            "books/a.txt",
+            "export1",
+            "--format",
+            "epub",
+            "--epub3",
+            "--save-project",
+            "projects/a.ngproj",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+
+    let proj_path = tmp.path().join("projects/a.ngproj");
+    let loaded = Project::load(&proj_path).unwrap();
+    let src = loaded.source_path.as_deref().unwrap();
+    assert!(src.ends_with("books/a.txt"), "{src}");
+    assert!(!src.contains("projects"), "源路径被误拼到存档目录：{src}");
+    assert!(Path::new(src).is_absolute(), "{src}");
+
+    // 在错误位置放一张同名但内容不同的图片，验证不会被误嵌。
+    let wrong_dir = tmp.path().join("projects/books");
+    fs::create_dir_all(&wrong_dir).unwrap();
+    fs::write(wrong_dir.join("插图 01.png"), b"WRONG IMAGE BYTES").unwrap();
+
+    // 跨目录重开：CWD=projects，输入 a.ngproj，导出仍用 books/ 下的正确图片。
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(tmp.path().join("projects"))
+        .args(["a.ngproj", "export2", "--format", "epub", "--epub3"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let mut zip = zip::ZipArchive::new(
+        fs::File::open(tmp.path().join("projects/export2/book.epub")).unwrap(),
+    )
+    .unwrap();
+    let mut img = Vec::new();
+    zip.by_name("OEBPS/images/img0.png")
+        .unwrap()
+        .read_to_end(&mut img)
+        .unwrap();
+    assert_eq!(img, png, "跨目录重开嵌入了错误图片");
+}
