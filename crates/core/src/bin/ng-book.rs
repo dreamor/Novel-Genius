@@ -884,7 +884,7 @@ fn run(mut opts: Options) -> Result<()> {
         if is_project { source.parent() } else { None },
     )?;
     // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
-    options.image_base = Some(resource_base);
+    options.image_base = Some(resource_base.clone());
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
     if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");
@@ -1017,6 +1017,16 @@ fn run(mut opts: Options) -> Result<()> {
         }
         if has("--format") || saved_project.is_none() {
             project.extras.kindle_format = Some(kindle_format_label(opts.formats).to_owned());
+        }
+        // NG-046：跨目录另存时把资源基准固定为原资源目录（绝对路径），
+        // 避免可移植项目另存后相对插图漂移到新目录、误用同名图。
+        let orig_base =
+            fs::canonicalize(&resource_base).unwrap_or_else(|_| resource_base.clone());
+        let target_parent = path.parent().unwrap_or(Path::new("."));
+        let target_canon =
+            fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
+        if target_canon != orig_base {
+            project.extras.resource_base = Some(orig_base.display().to_string());
         }
         // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
         let at = std::time::SystemTime::now()

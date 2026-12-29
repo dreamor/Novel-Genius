@@ -1544,6 +1544,9 @@ fn write_package(
         let mut missing = Vec::new();
         let mut rewrites: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // NG-053：已复制目标 → 来源真实路径，用于等价路径复用与冲突判定。
+        let mut copied_targets: std::collections::HashMap<PathBuf, PathBuf> =
+            std::collections::HashMap::new();
         for (idx, (raw, ok)) in inv.iter().enumerate() {
             if !ok {
                 missing.push(raw.clone());
@@ -1571,17 +1574,30 @@ fn write_package(
                 Path::new("assets").join(format!("{idx}-{fname}"))
             };
             let target = dest.join(&rel);
-            if let Some(dir) = target.parent() {
-                fs::create_dir_all(dir)?;
+            let src_key = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+            if let Some(prev_src) = copied_targets.get(&target) {
+                // 同一来源的等价路径（test.png 与 ./test.png）复用已复制资源；
+                // 不同来源指向同一目标才是真冲突。
+                if *prev_src != src_key {
+                    return Err(core::Error::Book(format!(
+                        "不同来源图片指向同一包内路径，冲突：{}",
+                        target.display()
+                    )));
+                }
+            } else {
+                if let Some(dir) = target.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                // 临时目录全新，目标必不存在；防御性拒绝覆盖任何已有文件。
+                if target.exists() {
+                    return Err(core::Error::Book(format!(
+                        "打包目标已存在，拒绝覆盖：{}",
+                        target.display()
+                    )));
+                }
+                fs::copy(&src, &target)?;
+                copied_targets.insert(target.clone(), src_key);
             }
-            // 临时目录全新，目标必不存在；防御性拒绝覆盖任何已有文件。
-            if target.exists() {
-                return Err(core::Error::Book(format!(
-                    "打包目标已存在，拒绝覆盖：{}",
-                    target.display()
-                )));
-            }
-            fs::copy(&src, &target)?;
             // 包内引用一律正斜杠（Markdown/EPUB 路径语法）。
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if rel_str != *raw {
@@ -1974,6 +1990,35 @@ mod tests {
             .join("书.ngproj")
             .is_file());
         assert_eq!(fs::read(existing.join("书.ngproj")).unwrap(), b"SENTINEL");
+    }
+
+    /// NG-053：同一文件的等价路径（test.png 与 ./test.png）复用已复制资源，不报冲突。
+    #[test]
+    fn write_package_reuses_equivalent_image_paths() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let base = src.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("test.png"), b"png-test").unwrap();
+        let text = "第1章 起\n![图一](test.png)\n![图二](./test.png)\n";
+        let book = OwnedBook::from_text(text, "等价书", None, None).unwrap();
+        let p = Project::from_book(
+            book,
+            Default::default(),
+            Default::default(),
+            EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+            Newline::Lf,
+            None,
+        );
+        let summary = write_package(p, dest.path(), Some(&base), None).unwrap();
+        assert!(!summary.contains("冲突"), "{summary}");
+        let pkg = dest.path().join("等价书-可移植项目");
+        assert_eq!(fs::read(pkg.join("test.png")).unwrap(), b"png-test");
+        let loaded = Project::load(&pkg.join("等价书.ngproj")).unwrap();
+        let body = &loaded.book.chapters[0].body;
+        assert!(body.contains("![图一](test.png)"), "{body}");
+        assert!(body.contains("![图二](test.png)"), "{body}");
+        assert!(core::epub::missing_images(&loaded.book.as_book(), Some(&pkg)).is_empty());
     }
 
     #[test]
