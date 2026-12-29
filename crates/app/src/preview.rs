@@ -125,8 +125,13 @@ impl Preview {
     }
     /// 「确认应用」按钮启用条件（NG-012）：元数据变化、结构变化（纯删除/重排
     /// 时 changed 可为空）或仍有未跳过的内容变化。渲染与测试共用此判定。
+    /// NG-031：无变化的整理预览（organize 记录存在且无内容变化）也是有效的
+    /// 「检查完成，未发现需要修改的内容」，允许确认继续制作。
     pub(super) fn confirm_enabled(&self) -> bool {
-        self.metadata_changed || self.structure_changed || self.changed.len() > self.skipped.len()
+        self.metadata_changed
+            || self.structure_changed
+            || self.changed.len() > self.skipped.len()
+            || (self.organize.is_some() && self.changed.is_empty())
     }
     fn toggle_skip(&mut self, i: usize, doc: &Document) {
         if self.structural

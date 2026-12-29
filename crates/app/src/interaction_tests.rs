@@ -805,3 +805,119 @@ fn stale_organize_stamp_not_persisted_after_manual_edit(cx: &mut TestAppContext)
         assert!(!v.matches_last_organize(), "重开后不得误判为已整理");
     });
 }
+
+/// NG-030：打开新书重置整个向导会话，不沿用上一本书的确认状态。
+#[gpui::test]
+fn opening_new_book_resets_wizard_session(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let a = write_book(home.path(), "A.txt", SAMPLE);
+    open_book(&view, cx, a);
+    view.update(cx, |v, cx| {
+        v.start_wizard(cx);
+        v.wizard_skip = true;
+        v.wizard_step = 5;
+        v.wizard_confirmed = true;
+        v.wizard_plan_chosen = true;
+    });
+    let b = write_book(home.path(), "B.txt", SAMPLE);
+    open_book(&view, cx, b);
+    view.update(cx, |v, _| {
+        assert!(!v.wizard_active);
+        assert_eq!(v.wizard_step, 0);
+        assert!(!v.wizard_skip);
+        assert!(!v.wizard_confirmed);
+        assert!(!v.wizard_plan_chosen);
+    });
+}
+
+/// NG-031：无变化的整理预览也是有效完成结果，可确认并用于向导继续制作。
+#[gpui::test]
+fn no_change_organize_preview_is_confirmable(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "规范.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        let l = v.loaded.as_ref().unwrap();
+        let next = l.doc.book().clone(); // 无变化
+        let record = workflow::OrganizeRecord {
+            revision: l.doc.revision(),
+            fingerprint: core::service::organize_fingerprint(
+                &v.plan,
+                &v.rules,
+                &v.authorized_pairs(),
+                &v.authorized_pinyin(),
+            ),
+            at: 0,
+            detail: String::new(),
+        };
+        v.start_preview(next, "自动整理".into(), vec![], false, cx);
+        v.preview.as_mut().unwrap().organize = Some(record);
+        assert!(
+            v.preview.as_ref().unwrap().confirm_enabled(),
+            "无变化整理预览须可确认"
+        );
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.last_organize.is_some());
+        assert!(v.wizard_organize_ok(), "无变化整理后向导可继续");
+    });
+}
+
+/// NG-032：编辑中查找（F3 触发）先提交草稿再按最新正文重新定位。
+#[gpui::test]
+fn f3_during_edit_commits_draft_and_researches(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "编辑查找.txt", "第1章\n甲你好\n");
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "甲");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("甲乙甲\n".into(), cx));
+    // F3 在编辑态调用 find：提交草稿并按最新正文重查。
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(!v.edit_mode, "草稿须已提交");
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲乙甲\n");
+        assert_eq!(v.search.matches.len(), 2, "按最新正文重新定位");
+    });
+}
+
+/// NG-033：替换当前命中后停在合理的下一处，替换末处不回绕到首处。
+#[gpui::test]
+fn replace_current_lands_on_next_match(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "替换.txt", "第1章\n甲甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) = view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert_eq!(v.search.matches.len(), 3));
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "乙甲甲\n");
+        assert_eq!(v.search.matches.len(), 2);
+        assert_eq!(v.search.index, 0, "停在下一处（原第二处）");
+    });
+    // 跳到末处再替换：剩余 1 处，索引钳制到 0，不回绕。
+    view.update(cx, |v, _| v.search.index = 1);
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "乙甲乙\n");
+        assert_eq!(v.search.matches.len(), 1);
+        assert_eq!(v.search.index, 0);
+    });
+}

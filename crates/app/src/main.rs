@@ -1096,12 +1096,22 @@ impl AppView {
                 .focus_handle(cx)
                 .is_focused(window);
             let handled = match (key, modifiers.shift) {
-                ("f3", false) if !self.search.matches.is_empty() => {
-                    self.next_match(cx);
+                ("f3", false) if self.edit_mode || !self.search.matches.is_empty() => {
+                    // NG-032：编辑中按 F3 先提交草稿再重新查找定位（find 内部
+                    // 经 select 落草稿并按最新正文重查）；非编辑态循环下一处。
+                    if self.edit_mode {
+                        self.find(cx);
+                    } else {
+                        self.next_match(cx);
+                    }
                     true
                 }
-                ("f3", true) if !self.search.matches.is_empty() => {
-                    self.prev_match(cx);
+                ("f3", true) if self.edit_mode || !self.search.matches.is_empty() => {
+                    if self.edit_mode {
+                        self.find(cx);
+                    } else {
+                        self.prev_match(cx);
+                    }
                     true
                 }
                 ("escape", _) if self.rerun_prompt.is_some() => {

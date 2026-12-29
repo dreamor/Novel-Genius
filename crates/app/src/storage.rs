@@ -238,6 +238,12 @@ impl AppView {
                 v.edit_mode = false;
                 v.preview = None;
                 v.show_original = false;
+                // NG-030：打开新书重置整个向导会话，最终确认不得沿用上一本书。
+                v.wizard_active = false;
+                v.wizard_step = 0;
+                v.wizard_plan_chosen = false;
+                v.wizard_skip = false;
+                v.wizard_confirmed = false;
                 v.draft.clear();
                 v.editor.update(cx, |e, cx| e.set_value(String::new(), cx));
                 v.project.label = if project_file {
