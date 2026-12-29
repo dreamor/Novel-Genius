@@ -37,8 +37,15 @@ impl AppView {
                     .into_iter()
                     .filter(|h| {
                         let t = h.text.trim();
-                        !v.audit.whitelist.iter().any(|w| whitelist_matches(w, h.label, t))
-                            && !v.audit.global_whitelist.iter().any(|w| whitelist_matches(w, h.label, t))
+                        !v.audit
+                            .whitelist
+                            .iter()
+                            .any(|w| whitelist_matches(w, h.label, t))
+                            && !v
+                                .audit
+                                .global_whitelist
+                                .iter()
+                                .any(|w| whitelist_matches(w, h.label, t))
                     })
                     .collect();
                 v.audit.hit_page = 0;
@@ -46,11 +53,14 @@ impl AppView {
                 let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
                 // NG-050：分别记录待处理与已忽略，统计与清单一致。
                 v.audit.ignored = total.saturating_sub(v.audit.hits.len());
-                v.report(format!(
-                    "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（只读，未改正文）",
-                    v.audit.hits.len(),
-                    v.audit.ignored
-                ), cx);
+                v.report(
+                    format!(
+                        "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（只读，未改正文）",
+                        v.audit.hits.len(),
+                        v.audit.ignored
+                    ),
+                    cx,
+                );
             },
         );
     }

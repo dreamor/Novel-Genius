@@ -435,6 +435,7 @@ struct BookState {
 
 /// 一次尝试：未完成的阶段才执行。读取/解码/整理只做一次；输出目录只分配一次；
 /// TXT/EPUB/各格式按 [`crate::workflow::PublishProgress`] 跳过已完成部分。
+#[allow(clippy::too_many_arguments)]
 fn attempt_one(
     input: &Path,
     job: &BatchJob,
@@ -443,7 +444,7 @@ fn attempt_one(
     options: &ExportOptions,
     state: &mut BookState,
     cancel: &AtomicBool,
-    on_stage: &(dyn Fn(&crate::workflow::PublishSnapshot, Option<&Path>)),
+    on_stage: &dyn Fn(&crate::workflow::PublishSnapshot, Option<&Path>),
 ) -> Result<(usize, String)> {
     if state.outcome.is_none() {
         let flow = workflow.as_ref().map_err(|e| Error::Edit(e.to_string()))?;
@@ -1410,7 +1411,11 @@ mod tests {
             &hooks,
             |i, _, f| seen.push((i, f.to_owned())),
         );
-        assert_eq!(seen, vec![(0, a.display().to_string())], "EPUB 缺失须重处理");
+        assert_eq!(
+            seen,
+            vec![(0, a.display().to_string())],
+            "EPUB 缺失须重处理"
+        );
         assert!(reports[0].ok);
         // 重处理分配新目录并重新生成 EPUB。
         let regenerated = fs::read_dir(&out_dir)

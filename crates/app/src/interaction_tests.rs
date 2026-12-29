@@ -1132,7 +1132,10 @@ fn edit_state_recovery_preserves_chapter_boundary(cx: &mut TestAppContext) {
         let rec = v.project.recoveries.first().expect("恢复存档");
         let loaded = Project::load(&rec.path).unwrap();
         let text = loaded.book.to_text();
-        assert!(text.contains("新草稿\n第2章"), "草稿不得粘连下一章标题：{text}");
+        assert!(
+            text.contains("新草稿\n第2章"),
+            "草稿不得粘连下一章标题：{text}"
+        );
     });
 }
 
@@ -1252,7 +1255,10 @@ fn replace_third_of_four_stays_at_next(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.replace_current(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
-        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲甲乙甲\n");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲乙甲\n"
+        );
         assert_eq!(v.search.matches.len(), 3);
         assert_eq!(v.search.index, 2, "应停在原第四处（现索引 2），不回绕到 0");
     });

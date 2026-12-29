@@ -255,7 +255,9 @@ fn report_detail_lines_breaks_down_changes_and_exceptions() {
 /// NG-054：内置空行规则改名后仍按执行语义提升为结构操作（行为/指纹不受名称影响）。
 #[test]
 fn renamed_builtin_blank_rule_still_promoted() {
-    use novel_genius_core::{automation::Plan, preset::builtin_presets, rulelib::RuleEntry, workflow::Workflow};
+    use novel_genius_core::{
+        automation::Plan, preset::builtin_presets, rulelib::RuleEntry, workflow::Workflow,
+    };
     let preset = builtin_presets().iter().find(|p| p.id == 29).unwrap();
     let mut entry = RuleEntry::from(preset.to_rule());
     entry.name = "我改名的空行规则".into();

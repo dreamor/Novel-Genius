@@ -2006,7 +2006,10 @@ mod tests {
             book,
             Default::default(),
             Default::default(),
-            EncodingMeta { encoding: Encoding::Utf8, has_bom: false },
+            EncodingMeta {
+                encoding: Encoding::Utf8,
+                has_bom: false,
+            },
             Newline::Lf,
             None,
         );

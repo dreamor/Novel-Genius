@@ -512,6 +512,7 @@ impl Outcome {
     /// 首次调用独占创建目录；重试沿用同一目录，TXT/EPUB 已发布则不重写，
     /// 已转换成功的格式不再转换。每次尝试结束都覆盖更新 report.json。
     /// `cancel` 置位后终止当前外部转换并保留已发布产物。
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_staged(
         &self,
         dir: &Path,
@@ -520,7 +521,7 @@ impl Outcome {
         options: &ExportOptions,
         progress: &mut PublishProgress,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-        on_stage: Option<&(dyn Fn(&PublishSnapshot))>,
+        on_stage: Option<&dyn Fn(&PublishSnapshot)>,
     ) -> Result<()> {
         // 续跑时输出目录可能已被用户删除：整体重置进度，重新发布。
         if progress.dir_created && !dir.is_dir() {

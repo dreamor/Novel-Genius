@@ -1005,9 +1005,15 @@ mod tests {
     fn transform_preserves_image_paths_urls_html() {
         let body = "甲出门了。\n![图](插图 01.png)\n访问 https://example.com/图 与 <b>标签</b>";
         let out = transform_preserving_structure(body, crate::convert::to_traditional);
-        assert!(out.contains("![圖](插图 01.png)"), "alt 转换路径保留：{out}");
+        assert!(
+            out.contains("![圖](插图 01.png)"),
+            "alt 转换路径保留：{out}"
+        );
         assert!(out.contains("https://example.com/图"), "URL 保留：{out}");
-        assert!(out.contains("<b>") && out.contains("</b>"), "HTML 标签保留：{out}");
+        assert!(
+            out.contains("<b>") && out.contains("</b>"),
+            "HTML 标签保留：{out}"
+        );
         assert!(out.contains("甲出門了。"), "普通正文转换：{out}");
         assert!(!out.contains("插圖 01.png"), "路径不得被转换：{out}");
     }

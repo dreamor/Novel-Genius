@@ -748,8 +748,7 @@ fn s2t_convert_preserves_chinese_image_filename() {
     assert!(txt.contains("![圖](插图 01.png)"), "{txt}");
     assert!(!txt.contains("插圖 01.png"), "路径不得被转换：{txt}");
     // 嵌入的是原简体文件名的正确图片。
-    let mut zip =
-        zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(out.join("book.epub")).unwrap()).unwrap();
     let mut img = Vec::new();
     zip.by_name("OEBPS/images/img0.png")
         .unwrap()
@@ -845,7 +844,10 @@ fn save_as_cross_dir_pins_resource_base() {
         .unwrap();
     assert!(result.status.success(), "{}", stdout(&result));
     let loaded = Project::load(&dst).unwrap();
-    assert!(loaded.extras.resource_base.is_some(), "跨目录另存须固定资源基准");
+    assert!(
+        loaded.extras.resource_base.is_some(),
+        "跨目录另存须固定资源基准"
+    );
     // 从 copies 重开导出，仍用 projects/ 的正确图。
     let out2 = tmp.path().join("out2");
     let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
@@ -856,8 +858,7 @@ fn save_as_cross_dir_pins_resource_base() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{}", stdout(&result));
-    let mut zip =
-        zip::ZipArchive::new(fs::File::open(out2.join("book.epub")).unwrap()).unwrap();
+    let mut zip = zip::ZipArchive::new(fs::File::open(out2.join("book.epub")).unwrap()).unwrap();
     let mut img = Vec::new();
     zip.by_name("OEBPS/images/img0.png")
         .unwrap()

@@ -1020,8 +1020,7 @@ fn run(mut opts: Options) -> Result<()> {
         }
         // NG-046：跨目录另存时把资源基准固定为原资源目录（绝对路径），
         // 避免可移植项目另存后相对插图漂移到新目录、误用同名图。
-        let orig_base =
-            fs::canonicalize(&resource_base).unwrap_or_else(|_| resource_base.clone());
+        let orig_base = fs::canonicalize(&resource_base).unwrap_or_else(|_| resource_base.clone());
         let target_parent = path.parent().unwrap_or(Path::new("."));
         let target_canon =
             fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
