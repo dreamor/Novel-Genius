@@ -1,0 +1,214 @@
+{
+  "_comment": "Novel-Genius 对 txtFormat 下拉候选逐项核实后补全的预设（报告 §8.1/第四阶段）。仅嵌入事实性正则数据，不搬运反编译代码。默认高亮（非破坏），启用前经预览确认；草案正则按名称语义校准，建议后续以 Windows 黑盒差分进一步校准。编号接续帮助文档预设（2–32），自 33 起。注意：PCRE2 的 \\p{Han} 按 Script_Extensions 匹配，会含 。《》 等 Common 标点；需要纯汉字时用 [^\\P{Han}\\p{P}\\p{S}]。",
+  "presets": [
+    {
+      "id": 33,
+      "name": "查找 云轩阁广告",
+      "category": "ad",
+      "kind": "fixed",
+      "pattern": "云轩阁",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（站点名 literal）",
+      "notes": "站点广告字面定位；高亮供人工确认后删除。"
+    },
+    {
+      "id": 34,
+      "name": "查找 UU书盟广告",
+      "category": "ad",
+      "kind": "fixed",
+      "pattern": "UU书盟",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（站点名 literal）",
+      "notes": "站点广告字面定位。"
+    },
+    {
+      "id": 35,
+      "name": "查找 小说txt天堂广告",
+      "category": "ad",
+      "kind": "fixed",
+      "pattern": "小说txt天堂",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（站点名 literal）",
+      "notes": "站点广告字面定位。"
+    },
+    {
+      "id": 36,
+      "name": "查找 分隔线",
+      "category": "punct",
+      "kind": "fixed",
+      "pattern": "^[ \\t　]*[-—=＝*＊_~～─━═]{3,}[ \\t　]*$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "整行由 3 个以上分隔符组成（含全角/制表符空白）。"
+    },
+    {
+      "id": 37,
+      "name": "查找 超过5行的段落",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "^[^\\n]+(?:\\n[^\\n]+){5,}",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "连续 6 行及以上非空行视为超长段落，供人工拆分。"
+    },
+    {
+      "id": 38,
+      "name": "查找 标点缺失",
+      "category": "punct",
+      "kind": "fixed",
+      "pattern": "[^\\P{Han}\\p{P}\\p{S}]{40,}",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "连续 40 个以上汉字无标点，疑似标点缺失；长句检查同义共用。严格汉字类排除 。《》 等 scx=Han 的标点。"
+    },
+    {
+      "id": 39,
+      "name": "查找 缺少‘章’字的章节名",
+      "category": "chapter",
+      "kind": "fixed",
+      "pattern": "^[ \\t　]*第[一二两三四五六七八九十○零百千0-9０-９]{1,12}[ \\t　]*$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "「第X」后无章节 suffix 的独立行。"
+    },
+    {
+      "id": 40,
+      "name": "查找 缺少‘第’字的章节名",
+      "category": "chapter",
+      "kind": "fixed",
+      "pattern": "^[ \\t　]*[一二两三四五六七八九十○零百千0-9０-９]{1,12}[章节節回集卷部][ \\t　]*$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "「X章」前无「第」的独立行。"
+    },
+    {
+      "id": 41,
+      "name": "查找 叠词",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "([^\\P{Han}\\p{P}\\p{S}]{2})\\1",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "双字词整体重复（如「研究研究」）；高亮供人工判断是否误叠。"
+    },
+    {
+      "id": 42,
+      "name": "查找 无标点的行尾（默认增加句号）",
+      "category": "punct",
+      "kind": "fixed",
+      "pattern": "(?:[^\\P{Han}\\p{P}\\p{S}]|[A-Za-z0-9])$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则，仅高亮）",
+      "notes": "行尾为汉字/字母/数字（无标点）。原工具默认补句号属替换变换，需 Windows 差分确认后再提供。"
+    },
+    {
+      "id": 43,
+      "name": "查找 “的得地”误用",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "[的得地]",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（定位草案）",
+      "notes": "定位全部「的/得/地」供人工复核；自动误用判定需上下文，不在本预设内臆断。"
+    },
+    {
+      "id": 44,
+      "name": "查找 查找段首书名号",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "^[ \\t　]*《[^》\\n]*》",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "段首书名号（名称沿用候选表双「查找」写法）。"
+    },
+    {
+      "id": 45,
+      "name": "查找 叠字",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "([^\\P{Han}\\p{P}\\p{S}])\\1",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "单字重复（如「天天」）；高亮供人工判断。"
+    },
+    {
+      "id": 46,
+      "name": "查找 段首字母串",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "^[ \\t　]*[a-zA-Z]{2,}",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "段首连续 2 个以上半角字母。"
+    },
+    {
+      "id": 47,
+      "name": "查找 重复行",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "^([^\\n]*\\S[^\\n]*)\\n\\1$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "相邻两行内容完全相同（含非空白字符）。"
+    },
+    {
+      "id": 48,
+      "name": "查找 汉字间的点号",
+      "category": "punct",
+      "kind": "fixed",
+      "pattern": "(?<=[^\\P{Han}\\p{P}\\p{S}])[.．](?=[^\\P{Han}\\p{P}\\p{S}])",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "汉字之间的半角/全角点号（疑似间隔符误用）。"
+    },
+    {
+      "id": 49,
+      "name": "查找 生僻字",
+      "category": "find",
+      "kind": "fixed",
+      "pattern": "[\\x{3400}-\\x{4DBF}\\x{20000}-\\x{2A6DF}\\x{30000}-\\x{3134F}]",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "CJK 扩展 A/B/G 区生僻字，供人工确认是否 OCR 误识。"
+    },
+    {
+      "id": 50,
+      "name": "查找 单独行的双省略号",
+      "category": "punct",
+      "kind": "fixed",
+      "pattern": "^[ \\t　]*(?:……|\\.{6})[ \\t　]*$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（草案正则）",
+      "notes": "整行仅为双省略号（…… 或六个半角句点）。"
+    },
+    {
+      "id": 51,
+      "name": "查找 包含串1且不包含串2的行",
+      "category": "template",
+      "kind": "template",
+      "pattern": "^(?=[^\\n]*{})(?![^\\n]*{})[^\\n]*$",
+      "replacement": null,
+      "mode": "highlight",
+      "source": "Novel-Genius 核实补全（模板，需 instantiate 两个字面参数）",
+      "notes": "含串1且不含串2的整行；参数按原文 escape，不做正则解释。"
+    }
+  ]
+}

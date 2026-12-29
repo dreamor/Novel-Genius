@@ -1,349 +1,435 @@
 {
-  "_comment": "txtFormat V2.10 下拉预设名候选（UTF-16LE 提取并过滤，非完整清单）。help_doc 仅表示帮助文档中有同名预设；pending 尚无同名关联。两者均不表示已完成原工具名称、正则与替换的配对。",
+  "_comment": "txtFormat V2.10 下拉预设名候选（UTF-16LE 提取并过滤，非完整清单）。help_doc 仅表示帮助文档中有同名预设；pending 尚无同名关联。verdict 为核实结论（报告 §8.1/第四阶段）：implemented=新增 ng 预设(33–51)；covered=既有预设或 core 能力等价覆盖；deferred=语义未核实暂缓，note 记录原因。三者均不表示与原工具逐字配对。",
   "entries": [
     {
       "name": "繁转简(GBK2GB)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:convert", "note": "core convert 繁转简 + encoding GBK/GB18030 转码等价覆盖；未与原工具逐字核对。" }
     },
     {
       "name": "繁转简(BIG52GB)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:convert", "note": "core convert 繁转简 + encoding BIG5 解码等价覆盖；未与原工具逐字核对。" }
     },
     {
       "name": "简转繁(GB2BIG5)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:convert", "note": "core convert 简转繁（含词组消歧）+ encoding BIG5 编码等价覆盖。" }
     },
     {
       "name": "简转繁(GB2GBK)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:convert", "note": "core convert 简转繁 + encoding GBK 编码等价覆盖。" }
     },
     {
       "name": "查找 常见错别字(自定义)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:review", "note": "core review 校对词对（可自定义增删）等价覆盖检测；替换需人工确认。" }
     },
     {
       "name": "查找 云轩阁广告",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:33", "note": "ng#33 站点名高亮；原工具完整正则未逐字核实。" }
     },
     {
       "name": "查找 UU书盟广告",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:34", "note": "ng#34 站点名高亮；原工具完整正则未逐字核实。" }
     },
     {
       "name": "查找 小说txt天堂广告",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:35", "note": "ng#35 站点名高亮；原工具完整正则未逐字核实。" }
     },
     {
       "name": "OCR 修正之三:常见字",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "字级替换表未核实；需 Windows 黑盒差分与人工校对语料，replace 语义暂缓。" }
     },
     {
       "name": "OCR 修正之二:常见词组",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "词组替换表未核实；需 Windows 黑盒差分，replace 语义暂缓。" }
     },
     {
       "name": "OCR 修正之一:人和入",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "人/入上下文相关替换误报率高；需黑盒差分确认判定条件。" }
     },
     {
       "name": "单引号独用修正组合之四‘’“",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "替换方向与组合顺序未核实；需黑盒差分。review 引号配对待查已覆盖部分检测。" }
     },
     {
       "name": "单引号独用修正组合之三”‘’“",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "替换方向与组合顺序未核实；需黑盒差分。review 引号配对待查已覆盖部分检测。" }
     },
     {
       "name": "单引号独用修正组合之二‘”",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "替换方向与组合顺序未核实；需黑盒差分。review 引号配对待查已覆盖部分检测。" }
     },
     {
       "name": "单引号独用修正组合之一“’",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "替换方向与组合顺序未核实；需黑盒差分。review 引号配对待查已覆盖部分检测。" }
     },
     {
       "name": "查找 分隔线",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:36", "note": "ng#36 整行重复分隔符高亮；字符集为核实归纳，非原工具逐字正则。" }
     },
     {
       "name": "查找 章末广告(需要先格式处理)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "依赖原工具“先格式处理”的预处理语义，复合规则无法忠实还原；需黑盒差分。" }
     },
     {
       "name": "将4个半角空格或两个全角空格转换成换行",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:28", "note": "帮助文档同名预设（replace）；未与原工具逐字核实。" }
     },
     {
       "name": "以句号为段落标记，强制分段",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:32", "note": "帮助文档同名预设（replace，含引号保护）；未与原工具逐字核实。" }
     },
     {
       "name": "查找 引号引住的多行硬回车的处理(五行)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:21", "note": "preset#21 引号/括号不匹配 + review 引号配对定位同类问题；按行数分档的原正则未核实。" }
     },
     {
       "name": "查找 引号引住的多行硬回车的处理(四行)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:21", "note": "preset#21 引号/括号不匹配 + review 引号配对定位同类问题；按行数分档的原正则未核实。" }
     },
     {
       "name": "查找 引号引住的多行硬回车的处理(三行)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:21", "note": "preset#21 引号/括号不匹配 + review 引号配对定位同类问题；按行数分档的原正则未核实。" }
     },
     {
       "name": "查找 引号引住的多行硬回车的处理(双行)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:21", "note": "preset#21 引号/括号不匹配 + review 引号配对定位同类问题；按行数分档的原正则未核实。" }
     },
     {
       "name": "查找 超过5行的段落",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:37", "note": "ng#37 连续 6 行及以上段落高亮。" }
     },
     {
       "name": "查找 干扰符",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:18", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 各种括号括起来的内容",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:11", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 标点缺失",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:38", "note": "ng#38 连续 40+ 汉字无标点长串高亮（保守阈值）。" }
     },
     {
       "name": "查找 长句(用于检查标点缺失)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:38", "note": "与“标点缺失”同一检测目标，由 ng#38 覆盖。" }
     },
     {
       "name": "查找 纯序号章节名（默认添加“第章”）",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:heading", "note": "core heading 章节识别/规范化覆盖纯序号章名检测；添加“第章”的 replace 语义见 deferred 条目。" }
     },
     {
       "name": "查找 缺少‘章’字的章节名",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:39", "note": "ng#39 整行“第X”缺单位字高亮。" }
     },
     {
       "name": "查找 缺少‘第’字的章节名",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:40", "note": "ng#40 整行“X章/节/回…”缺“第”高亮。" }
     },
     {
       "name": "将纯数字章名替换为第X章",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "replace 语义与数字形式（阿拉伯/汉字）映射未核实；检测已由 core:heading 覆盖。" }
     },
     {
       "name": "章节标题顶格",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "依赖原工具章节判定与排版规则；core heading 规范化部分覆盖，完整语义需黑盒差分。" }
     },
     {
       "name": "查找 章节名",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:14", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 叠词",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:41", "note": "ng#41 ABAB 式叠词高亮（含正常叠词，供人工复查）。" }
     },
     {
       "name": "按排版规范处理章节标题(须先删除空白行)",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "复合规则且依赖“先删除空白行”预处理；需黑盒差分确认排版规范细节。" }
     },
     {
       "name": "删除空白行",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:29", "note": "帮助文档同名预设（delete）；未与原工具逐字核实。" }
     },
     {
       "name": "查找 无标点的行尾（默认增加句号）",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:42", "note": "ng#42 行尾无标点高亮（只查不改；补句号需人工确认）。" }
     },
     {
       "name": "查找 行尾右引号前缺少标点（默认为增加叹号）",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "默认补叹号的 replace 语义与引号上下文未核实；需黑盒差分。" }
     },
     {
       "name": "查找 “的得地”误用",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:43", "note": "ng#43 定位全部“的/得/地”供人工复查（无法自动判定误用）。" }
     },
     {
       "name": "查找 常见错别字",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "core:review", "note": "core review 校对词对等价覆盖检测；替换需人工确认。" }
     },
     {
       "name": "查找 拼音",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:8", "note": "拼音以字母串形式出现，preset#8 字母串高亮覆盖定位；原工具拼音音节表未核实。" }
     },
     {
       "name": "查找 硬回车",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:5", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 空白行中的空格（默认删除空格，保留空行）",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:30", "note": "preset#30 删除空白行中的空格（空行保留）等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 中文间的空格",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:19", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 查找段首书名号",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:44", "note": "ng#44 段首《…》高亮（名称沿用原下拉的双“查找”写法）。" }
     },
     {
       "name": "查找 叠字",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:45", "note": "ng#45 AA 式叠字高亮（含正常叠字，供人工复查）。" }
     },
     {
       "name": "查找 不规则的标点符号",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:22", "note": "preset#22 不规则标点（新增）等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 不常见的特殊字符",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:18", "note": "preset#18 干扰符覆盖常见特殊字符定位；生僻汉字另由 ng#49 覆盖。" }
     },
     {
       "name": "查找 数字串",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:6", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 字母串",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:8", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 半角标点符号",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:4", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 防和谐间隔符",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "间隔符字符集与上下文判定未核实；需黑盒差分，避免误伤正常标点。" }
     },
     {
       "name": "查找 屏蔽字",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "屏蔽字词表未核实且涉内容审查边界，不内置猜测词表。" }
     },
     {
       "name": "查找 单引号独用",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "完整判定依赖引号配对状态机；review 引号配对已覆盖部分检测，原语义需黑盒差分。" }
     },
     {
       "name": "查找 嵌套的双引号",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "嵌套深度与跨行语义未核实；需黑盒差分。" }
     },
     {
       "name": "查找 含有 ps 的行",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:10", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 字数:xxxx",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:3", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 更新时间…本章字数 及 字数:xxxx",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:2", "note": "preset#2 更新时间…本章字数 + preset#3 字数:xxxx 组合覆盖；未逐字核实。" }
     },
     {
       "name": "查找 广告及其它问题……",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "原工具复合巨型规则（约 1.2 万字符），无法忠实还原；站点广告已由 ng#33–35 分项覆盖。" }
     },
     {
       "name": "查找 段首字母串",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:46", "note": "ng#46 段首 2+ 字母高亮。" }
     },
     {
       "name": "查找 不规则重复章节名",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:20", "note": "preset#20 重复的章节名等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 同行重复章节名",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:20", "note": "preset#20 重复的章节名等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 重复行",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:47", "note": "ng#47 相邻重复行高亮。" }
     },
     {
       "name": "查找 章节名数字间的空格",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "章节判定上下文未核实；需黑盒差分确认与 core heading 的边界。" }
     },
     {
       "name": "查找 章节名数字间的小数点",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "章节判定上下文未核实；需黑盒差分确认与 core heading 的边界。" }
     },
     {
       "name": "查找 章节标题文本中的小数点",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "章节判定上下文未核实；需黑盒差分确认与 core heading 的边界。" }
     },
     {
       "name": "查找 章节标题广告",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "复合“章节名+广告”判定未核实；需黑盒差分。" }
     },
     {
       "name": "查找 汉字间的点号",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:48", "note": "ng#48 汉字间半角/全角点号高亮（环视保证只命中汉字之间）。" }
     },
     {
       "name": "查找 生僻字",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:49", "note": "ng#49 CJK 扩展 A/B/G 区码位高亮。" }
     },
     {
       "name": "查找 不规范的章节名",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "“不规范”的定义未核实；需黑盒差分。core heading 已覆盖常见章名识别。" }
     },
     {
       "name": "查找 包含串1且不包含串2的行",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:51", "note": "ng#51 模板预设：instantiate(串1, 串2)，参数按原文 escape。" }
     },
     {
       "name": "查找 从指定字符串开始到行尾的行",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:24", "note": "preset#24 从指定字符(串)到行尾的行等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 以指定字符串开始的行",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:25", "note": "preset#25 以指定字符(串)开始的行等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 包含指定字符串的行",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:23", "note": "preset#23 包含指定字符(串)的行等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 从指定字符串开始到下一个空行的内容",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:27", "note": "preset#27 从指定字符(串)开始到下一个空行的内容等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 同时包含串1和串2的行",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "covered", "maps_to": "preset:26", "note": "preset#26 同时含有串1和串2的行等价覆盖；未逐字核实。" }
     },
     {
       "name": "查找 以指定字符(串)开始的行",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:25", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 日期时间",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:16", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 网络地址",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:9", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 单独行的双省略号",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "implemented", "maps_to": "preset:50", "note": "ng#50 整行“……”或 6 连点高亮。" }
     },
     {
       "name": "查找 硬回车处理1",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "合并/替换语义未核实（帮助文档仅有“查找 硬回车”）；需黑盒差分。" }
     },
     {
       "name": "查找 硬回车处理2",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "合并/替换语义未核实（帮助文档仅有“查找 硬回车”）；需黑盒差分。" }
     },
     {
       "name": "将 chapter X 替换为第X章",
-      "status": "pending"
+      "status": "pending",
+      "verdict": { "class": "deferred", "maps_to": null, "note": "replace 语义与数字映射（罗马/阿拉伯/英文数词）未核实；需黑盒差分。" }
     },
     {
       "name": "查找 【】括起来的内容",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:13", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     },
     {
       "name": "查找 HTML 标识",
-      "status": "help_doc"
+      "status": "help_doc",
+      "verdict": { "class": "covered", "maps_to": "preset:15", "note": "帮助文档同名预设；未与原工具逐字核实。" }
     }
   ]
 }
