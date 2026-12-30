@@ -190,7 +190,6 @@ cargo test --workspace --locked
 - 简繁转换以字级映射和保守词组消歧为主，不承诺达到 OpenCC 的语境处理能力。
 - EPUB 回读与 Kindle 容器检查不能替代 EPUBCheck 或设备阅读验收。
 - macOS 分发仍需 Developer ID 签名与公证；Windows NSIS 安装器需要本机安装 `makensis` 后验证。
-- `reference/` 中的私人书稿、老工具与实物对照资料仅保留在本机，不提交、不上传。
 
 ## 贡献
 
