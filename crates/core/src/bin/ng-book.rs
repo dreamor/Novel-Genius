@@ -1062,11 +1062,18 @@ fn run(mut opts: Options) -> Result<()> {
             fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
         if target_canon != orig_base {
             project.extras.resource_base = Some(orig_base.display().to_string());
-            // NG-067：相对字体路径一并固定为绝对（基于原资源目录），
-            // 跨目录另存后成品字体不丢失，与桌面同语义。
+            // NG-099：相对字体路径固定为绝对时基于**原项目目录**（非图片资源目录），
+            // 与桌面 NG-086 同语义——字体与插图基准可能不同目录，跨目录另存后
+            // 成品字体不丢失、不漂移到资源目录。无项目目录（TXT 直接成书）退回目标目录。
             if let Some(fp) = project.extras.font_path.clone() {
                 if Path::new(&fp).is_relative() {
-                    project.extras.font_path = Some(orig_base.join(&fp).display().to_string());
+                    let font_base = if is_project {
+                        source.parent().map(Path::to_path_buf)
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| target_parent.to_path_buf());
+                    project.extras.font_path = Some(font_base.join(&fp).display().to_string());
                 }
             }
         }

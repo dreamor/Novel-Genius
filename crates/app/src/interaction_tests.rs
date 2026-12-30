@@ -1348,6 +1348,52 @@ fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
     );
 }
 
+/// NG-098：桌面相对资源基准按**项目文件目录**解析，绝不依赖进程当前目录，
+/// 也不漂移到源 TXT 目录——与核心 `Project::resource_base` 同一解析。
+#[gpui::test]
+fn desktop_relative_resource_base_resolves_against_project_dir(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 项目目录 P 下有 assets/；源 TXT 在另一目录 books/。
+    let proj_dir = home.path().join("P");
+    let assets = proj_dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("x.png"), b"png").unwrap();
+    let books = home.path().join("books");
+    std::fs::create_dir_all(&books).unwrap();
+    let src = write_book(&books, "书.txt", "第1章\n![图](x.png)\n");
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        Some(src.as_path()),
+    );
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    // 手动设置相对资源基准 "assets"：须解析到项目目录 P/assets。
+    view.update(cx, |v, _| {
+        v.export.resource_base = Some(std::path::PathBuf::from("assets"));
+        let base = v.image_base().expect("相对基准须可解析");
+        assert_eq!(
+            std::fs::canonicalize(&base).unwrap(),
+            std::fs::canonicalize(&assets).unwrap(),
+            "相对资源基准须按项目目录解析（NG-098），得到 {base:?}"
+        );
+        assert_ne!(
+            std::fs::canonicalize(&base).unwrap(),
+            std::fs::canonicalize(&books).unwrap(),
+            "不得漂移到源 TXT 目录"
+        );
+    });
+}
+
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
 #[gpui::test]
 fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {

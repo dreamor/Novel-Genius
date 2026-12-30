@@ -248,6 +248,49 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
+/// 资源基准目录的统一解析（桌面、CLI、批处理共用，NG-098）：
+/// 1. 手动重新定位优先——相对路径以**项目文件所在目录**解析（绝不依赖进程 CWD），
+///    目录仍存在才生效，失效回退自动定位；
+/// 2. 否则用存档记录的源 TXT 所在目录（相对源路径同样按项目目录解析，仍存在时）；
+/// 3. 否则退回项目文件所在目录。
+///
+/// [`Project::resource_base`] 与桌面 `image_base` 均委托本函数，避免同一项目在
+/// 不同入口因相对路径基准不同而得到不同插图结果。
+pub fn resolve_resource_base(
+    project_path: &Path,
+    manual: Option<&Path>,
+    source: Option<&Path>,
+) -> PathBuf {
+    let project_dir = project_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(dir) = manual {
+        let dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            lexical_clean(&project_dir.join(dir))
+        };
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    if let Some(src) = source {
+        let src = if src.is_absolute() {
+            src.to_path_buf()
+        } else {
+            project_dir.join(src)
+        };
+        if let Some(dir) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if dir.is_dir() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    project_dir
+}
+
 /// 首次创建项目时把相对源路径解析为基于调用时工作目录的绝对路径（NG-017）。
 /// 用户输入的相对 TXT 路径相对于进程 CWD，而非目标存档目录；解析为绝对后
 /// 落盘，resource_base() 再按绝对源路径定位插图，跨目录另存不漂移、不误嵌同名图。
@@ -437,35 +480,11 @@ impl Project {
     /// 相对源路径以项目文件所在目录解析，绝不依赖进程当前目录（P0-05）。
     /// 桌面、CLI 与批处理共用本方法，避免同一项目在不同入口得到不同插图结果。
     pub fn resource_base(&self, project_path: &Path) -> PathBuf {
-        let project_dir = project_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        // 手动重新定位优先（报告 Phase 2）：目录仍存在才生效，失效回退自动定位。
-        if let Some(dir) = self.extras.resource_base.as_deref().map(Path::new) {
-            let dir = if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                lexical_clean(&project_dir.join(dir))
-            };
-            if dir.is_dir() {
-                return dir;
-            }
-        }
-        if let Some(src) = self.source_path.as_deref().map(Path::new) {
-            let src = if src.is_absolute() {
-                src.to_path_buf()
-            } else {
-                project_dir.join(src)
-            };
-            if let Some(dir) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if dir.is_dir() {
-                    return dir.to_path_buf();
-                }
-            }
-        }
-        project_dir
+        resolve_resource_base(
+            project_path,
+            self.extras.resource_base.as_deref().map(Path::new),
+            self.source_path.as_deref().map(Path::new),
+        )
     }
 
     /// 拼接书籍文本并按存档记录的源换行还原（LF 规范文本 → 源风格）。
