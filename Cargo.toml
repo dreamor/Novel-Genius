@@ -17,8 +17,9 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/dreamor/Novel-Genius"
-# 锁定的 encoding_rs 与 zopfli 都要求 Rust 1.88 或更新。
-rust-version = "1.88"
+# 锁定依赖的最低 Rust 版本：zip 9.10.1 要求 1.89，rfd 0.18.0 要求 1.92，
+# 故 workspace MSRV 取两者上限 1.92（建议使用最新 stable）。
+rust-version = "1.92"
 
 [workspace.dependencies]
 regex = "1.13.2"

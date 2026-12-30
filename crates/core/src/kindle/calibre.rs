@@ -142,6 +142,17 @@ pub fn convert_epub_controlled(
                 exe.display()
             ))
         })?;
+    // 并发排空 stderr：若父进程等到子进程退出才读，诊断输出填满管道缓冲区时
+    // 子进程会阻塞写 stderr 而永不退出，转换卡到超时。后台线程持续读取避免死锁。
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            use std::io::Read;
+            let _ = pipe.read_to_string(&mut s);
+        }
+        s
+    });
     let start = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -171,12 +182,8 @@ pub fn convert_epub_controlled(
             }
         }
     };
+    let stderr = stderr_handle.join().unwrap_or_default();
     if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            use std::io::Read;
-            let _ = pipe.read_to_string(&mut stderr);
-        }
         let tail: String = stderr
             .chars()
             .rev()

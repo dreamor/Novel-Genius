@@ -9,7 +9,9 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$Bin = "target/release/novel-genius.exe"
+# 二进制取自实际 Cargo 产物目录（尊重 CARGO_TARGET_DIR），避免误复制默认目录旧二进制。
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$Bin = "$TargetDir/release/novel-genius.exe"
 $Icon = "crates/app/resources/novel-genius.ico"
 $Dir = "target/NovelGenius-windows"
 

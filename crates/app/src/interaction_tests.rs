@@ -1701,3 +1701,196 @@ fn audit_category_counts_share_total_unit(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// R10：词典导出拒绝覆盖当前源 TXT（源稿只读承诺），另选路径正常导出。
+#[gpui::test]
+fn dictionary_export_refuses_source_overwrite(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "源稿.txt", "第1章\n甲你好\n");
+    open_book(&view, cx, path.clone());
+    let original = std::fs::read(&path).unwrap();
+    let other = home.path().join("导出词表.txt");
+    view.update(cx, |v, _| {
+        v.processing.review_terms = vec!["词A".into(), "词B".into()];
+        assert!(
+            v.write_dict_export(&path, "词A\n词B\n").is_err(),
+            "导出须拒绝覆盖当前源 TXT"
+        );
+        assert!(
+            v.write_dict_export(&other, "词A\n词B\n").is_ok(),
+            "另选路径须正常导出"
+        );
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), original, "源 TXT 字节须不变");
+    assert_eq!(std::fs::read(&other).unwrap(), "词A\n词B\n".as_bytes());
+}
+
+/// R10：规则卡片命中数与正式执行同口径（含物理标题），标题独有词不再显示 0。
+#[gpui::test]
+fn rule_hits_count_includes_heading(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 「甲」只出现在物理标题，正文无甲。
+    let path = write_book(home.path(), "标题词.txt", "第1章 甲\n正文乙\n");
+    open_book(&view, cx, path);
+    let idx = view.update(cx, |v, _| {
+        v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            name: "改甲".into(),
+            pattern: "甲".into(),
+            replacement: Some("X".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+        v.rules.rules.len() - 1
+    });
+    view.update(cx, |v, cx| v.rule_hits_on_book(idx, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.sandbox_out.contains("命中 1 处"),
+            "标题独有词须计入命中（与执行同口径）：{}",
+            v.sandbox_out
+        );
+    });
+}
+
+/// R10：严格字数拆章预览文本 == 提交文本（边界换行在预览即展示）。
+#[gpui::test]
+fn strict_split_preview_equals_commit(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "拆章.txt", "第1章\n甲乙丙丁\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| {
+        v.split_size_mode = 3; // Strict
+        v.split_size.update(cx, |f, cx| f.set_value("2".into(), cx));
+    });
+    view.update(cx, |v, cx| v.resplit_length(cx));
+    cx.run_until_parked();
+    let preview_text = view.update(cx, |v, _| {
+        v.preview.as_ref().expect("应有预览").next.to_text()
+    });
+    view.update(cx, |v, _| {
+        assert!(
+            v.preview.as_ref().unwrap().next.chapters.len() > 1,
+            "严格拆章须产生多章"
+        );
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let committed = v.loaded.as_ref().unwrap().doc.book().to_text();
+        assert_eq!(committed, preview_text, "预览文本须等于提交文本");
+    });
+}
+
+/// R10：可移植项目恢复快照把相对资源/字体/源路径固定为绝对——恢复副本写进配置
+/// 目录后仍读到原图/原字体（正式另存做了路径修正，恢复路径同样需要）。
+#[gpui::test]
+fn recovery_snapshot_absolutizes_resource_paths(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("pkg");
+    let assets = proj_dir.join("illustrations");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("x.png"), b"png").unwrap();
+    std::fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    std::fs::write(proj_dir.join("fonts/f.ttf"), b"font").unwrap();
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.resource_base = Some("illustrations".into());
+    p.extras.font_path = Some("fonts/f.ttf".into());
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    let parts = view.update(cx, |v, cx| v.recovery_parts(cx).expect("恢复快照").1);
+    let rb = parts.extras.resource_base.expect("恢复须带资源基准");
+    assert!(
+        std::path::Path::new(&rb).is_absolute(),
+        "恢复 resource_base 须为绝对：{rb}"
+    );
+    assert!(
+        std::path::Path::new(&rb).join("x.png").is_file(),
+        "恢复基准须仍指向原图：{rb}"
+    );
+    let fp = parts.extras.font_path.expect("恢复须带字体路径");
+    assert!(
+        std::path::Path::new(&fp).is_absolute(),
+        "恢复字体须绝对：{fp}"
+    );
+    assert!(
+        std::path::Path::new(&fp).is_file(),
+        "恢复字体须仍可读：{fp}"
+    );
+}
+
+/// R10：图片封面切回文字封面须标脏并触发恢复（不再编辑便关闭也不丢改动）。
+#[gpui::test]
+fn switching_to_text_cover_marks_dirty(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "封面.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.export.cover = Cover::Image {
+            bytes: vec![0x89, 0x50, 0x4e, 0x47],
+            mime: "image/png".into(),
+        };
+        v.project.dirty = false;
+        v.project.recovery_pending = false;
+    });
+    view.update(cx, |v, cx| v.set_text_cover(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(matches!(v.export.cover, Cover::Text));
+        assert!(v.project.dirty, "切文字封面须标脏");
+        assert!(v.project.recovery_pending, "切文字封面须触发恢复");
+    });
+}
+
+/// R10：CLI 保存的 MOBI7 单格式项目，桌面打开须映射 MOBI7（而非「全部」），
+/// 再保存不把错误选择写回。
+#[gpui::test]
+fn cli_mobi7_project_loads_as_mobi7_not_all(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.kindle_format = Some("mobi7".into());
+    let proj = home.path().join("m.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.export.format,
+            Format::Mobi7,
+            "CLI mobi7 须映射 MOBI7 而非全部"
+        );
+        assert_eq!(
+            v.export.format.kinds(),
+            &[novel_genius_core::kindle::KindleFormat::Mobi7]
+        );
+    });
+}

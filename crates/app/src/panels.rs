@@ -608,6 +608,15 @@ impl AppView {
             )
     }
 
+    /// 切换为文字封面：标脏并触发恢复。封面变更属可持久化改动，不再编辑便关闭
+    /// 也不得丢失（此前仅刷新界面，不标脏不触发恢复）。
+    pub(super) fn set_text_cover(&mut self, cx: &mut Context<Self>) {
+        self.export.cover = Cover::Text;
+        self.export.cover_label = "文字封面".into();
+        self.export.cover_thumb = None;
+        self.settings_changed(cx);
+    }
+
     fn book_panel(&self, cx: &Context<Self>) -> gpui::Div {
         column()
             .child(heading("书籍信息"))
@@ -628,12 +637,7 @@ impl AppView {
                         cx,
                         "文字封面",
                         matches!(self.export.cover, Cover::Text),
-                        |v, cx| {
-                            v.export.cover = Cover::Text;
-                            v.export.cover_label = "文字封面".into();
-                            v.export.cover_thumb = None;
-                            cx.notify();
-                        },
+                        |v, cx| v.set_text_cover(cx),
                     ))
                     .child(button(cx, "选择图片", true, Self::pick_cover)),
             )

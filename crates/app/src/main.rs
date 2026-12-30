@@ -1537,8 +1537,10 @@ impl AppView {
                                                     let from = drag.0;
                                                     if from != i {
                                                         // 整棵子树移动：节/子节随章一起走。
+                                                        // 落点 i 是移除前行号，由核心换算为
+                                                        // 移除后插入下标，避免无关章节错挂。
                                                         v.chapter_op(
-                                                            move |b| b.move_subtree(from, i),
+                                                            move |b| b.move_subtree_to_row(from, i),
                                                             cx,
                                                         );
                                                     }

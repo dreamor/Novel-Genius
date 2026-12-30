@@ -48,7 +48,7 @@
 
 ### 环境要求
 
-- Rust 1.88 或更新版本，建议使用最新 stable。
+- Rust 1.92 或更新版本（锁定依赖 rfd 0.18 要求 1.92），建议使用最新 stable。
 - macOS：Xcode Command Line Tools；Windows：MSVC Build Tools。
 - 生成 MOBI / AZW3 时另需 [Calibre](https://calibre-ebook.com/download)。
 

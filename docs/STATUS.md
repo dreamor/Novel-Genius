@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 268 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵与第九轮组合场景；桌面 76 通过：43 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 269 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵与 `epub_render.rs` 独立成品断言；桌面 82 通过：49 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -267,15 +267,48 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 
 **仍为 🟡 的架构方向（非本轮发布阻断项，诚实记录待续）**：
 - PublicationIdentity → 完整 PublicationManifest：已实现验证即时绑定/原子落盘/全格式内容摘要；独立任务/批次 ID、整理/导出配置版本、插图/字体资源版本指纹、Kindle 来源 EPUB 版本等字段尚未完整对象化（NG-074/NG-095 剩余）。当前以整产物内容摘要绑定保证同源，资源版本指纹待续。
-- 结构保护区域模型：已区分内容变换（alt 可字符转换）与结构变换（图片引用整段禁插换行）；用户**正则规则**管线（NG-040）仍对全文作用，未逐规则跳过保护区间——但 `verify::epub` 在发布前逐行校验 img/链接，破坏结构的成品会被阻断发布。逐规则保护与全区域模型待续。
+- 结构保护区域模型：已区分内容变换（alt 可字符转换）与结构变换（图片引用/成对标签整段禁插换行）。**注意保障边界**：`verify::epub` 与导出器复用同一行内解析器，回读绿证明的是「产物符合当前解析结果」，不等于「原稿的图/强调/链接都保住」；解析器自身的误判会同时骗过导出与回读（第十轮已修正嵌套插图/标签内分句/大小写 URL/卷首导航四类误判，并以独立解包成品测试断言）。用户**正则规则**管线（NG-040）仍对全文作用，未逐规则跳过保护区间；若正则**整段删除**图片引用，期望按改后书稿重算，回读不会拦截——逐规则保护与「原稿结构完整性」独立检查待续。
 - 全部结构性变换（硬回车续行/段落拆分/空行整理）的统一区域权限模型待续；本轮已闭合可复现的分句破坏图片场景。
+
+## 4h. 第十轮复核修复（用户承诺与成品结构，2026-12-30）
+
+第十轮审查基于 main e312f0c，聚焦三项用户可直接感受的承诺（源稿不被覆盖、确认后
+正文与预览一致、成书报告成功意味着内容正确）与成品结构。逐项核实并修复：
+
+| 问题 | 当前状态 | 涉及模块 | 修复内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| 词典导出覆盖源 TXT | ✅ | app `dictionary.rs` | 三个导出入口拒绝覆盖当前源 TXT/项目文件（源稿只读），另选路径正常导出 | `dictionary_export_refuses_source_overwrite` |
+| 恢复副本丢失插图/字体 | ✅ | app `storage.rs` | 恢复快照把相对源/资源基准/字体路径固定为绝对，恢复副本写进配置目录后仍读到原图/原字体 | `recovery_snapshot_absolutizes_resource_paths` |
+| 严格拆章预览≠提交 | ✅ | app `workflow.rs` | 章节调整预览候选先做边界保护，预览文本==提交文本 | `strict_split_preview_equals_commit` |
+| 拖动带子节章错挂 | ✅ | core `model.rs`/app `main.rs` | `move_subtree_to_row` 把移除前行号换算为移除后下标，拖到自身子树无操作 | `move_subtree_to_row_converts_pre_removal_target` |
+| 规则卡片命中 0 仍改标题 | ✅ | app `workflow.rs` | 命中数按含标题全文计（与执行同口径） | `rule_hits_count_includes_heading` |
+| em 内插图不渲染 | ✅ | core `epub.rs`/`verify.rs` | 行内解析递归解析强调标签内层，嵌套插图渲染为 `<img>`；回读递归比对 | `image_inside_emphasis_renders_as_img` |
+| 标签内分句破坏强调 | ✅ | core `preset/format.rs`/`epub.rs` | `paired_tag_ranges` 禁止在成对标签内部断行 | `split_sentences_keeps_emphasis_intact` |
+| 大写 HTTPS:// 路径被转换 | ✅ | core `epub.rs` | PROTECTED_SPAN URL 协议大小写不敏感 | `uppercase_url_protocol_path_is_protected` |
+| 卷首正文目录错指 | ✅ | core `epub.rs`/`verify.rs` | 卷有卷首正文时目录指向自身（toc_target 与回读 navigation 同口径） | `volume_with_intro_body_toc_points_to_itself` |
+| 封面切文字不标脏 | ✅ | app `panels.rs` | `set_text_cover` 标脏并触发恢复 | `switching_to_text_cover_marks_dirty` |
+| macOS Cmd+Z 不生效 | ✅ | app `editor.rs` | 键位谓词 `macos`→`os=macos`（GPUI 上下文为 os=macos） | 代码路径覆盖（真机待验收） |
+| CLI MOBI7 桌面映射成全部 | ✅ | app `state.rs` | Format 枚举增 Mobi7，from_kinds 精确映射 | `cli_mobi7_project_loads_as_mobi7_not_all` |
+| 批处理字体按 CWD 重读静默失败 | ✅ | app `batch.rs` | 字体相对路径按项目目录解析为绝对，读取失败明确告警 | 代码路径覆盖（resolve_project_path 已测） |
+| Calibre stderr 管道死锁 | ✅ | core `kindle/calibre.rs` | 后台线程并发排空 stderr，避免填满管道致转换卡到超时 | 代码路径覆盖（Calibre 门控测试） |
+| MSRV 1.88 不成立 | ✅ | `Cargo.toml`/`README.md` | 提升至 1.92（rfd 0.18 要求 1.92，zip 9.10 要求 1.89） | 锁定依赖元数据核实 |
+| 打包脚本固定 target/release | ✅ | `scripts/bundle-*.{sh,ps1}` | 尊重 CARGO_TARGET_DIR，避免自定义产物目录时复制旧二进制 | 代码路径覆盖 |
+
+**独立成品回归测试**（`crates/core/tests/epub_render.rs`）：不再只断言内部函数返回
+成功，而是直接解包成品断言——每处预期插图都有 `<img>`（含强调内嵌套）、强调不被分句
+拆散、大小写 URL 路径都保护、卷首目录指向自身正文。
+
+**保障边界（诚实记录）**：导出器与回读器复用同一行内解析器，回读绿证明「产物符合当前
+解析结果」；本轮修正了解析器四类误判并补独立成品断言，但用户正则整段删除结构仍须
+逐规则保护与「原稿结构完整性」独立检查（NG-040 剩余）。macOS 键位、Calibre 死锁、
+打包脚本为代码路径修复，真机/压测待外部验收。
 
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 76 项无头测试（43 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 82 项无头测试（49 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |
@@ -294,7 +327,7 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 规则引擎：PCRE2（.NET 平衡组等方言不支持）；EasyPub/txtFormat 的 .NET 正则只列候选，须人工确认。
 - ng 预设 33–51 全部为 highlight（定位）模式，不自动改书；catalog deferred 25 条待黑盒差分。
 - 自动恢复存档零克隆（含编辑态：草稿覆盖与全书克隆均在后台）；阅读分页；严禁 UI 线程跑全本正则。
-- 分支基线说明：第三/四/五/六/七/八轮已合并入 main（PR #5/#6/#7/#8/#9/#10），开源文档整理 PR #11 亦已合并；第九轮 `fix/analysis-round9` 在其上重开 NG-090…NG-105 未闭环项，闭合成品归属保守原则/验证即时内容绑定/分句图片保护/零宽替换停止/统计口径统一。
+- 分支基线说明：第三/四/五/六/七/八/九轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十轮 `fix/analysis-round10` 基于 e312f0c 修复用户承诺（源稿只读/恢复素材/预览=提交）与成品结构（嵌套插图/标签内分句/大小写 URL/卷首导航）及交互/构建问题。
 
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 

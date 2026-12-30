@@ -358,6 +358,30 @@ impl OwnedBook {
         Ok(())
     }
 
+    /// 拖放重排：`to_row` 是**移除前**列表中的落点行号（界面坐标）。内部换算为
+    /// [`move_subtree`] 约定的移除后插入下标——落点在自身子树内则无操作；在子树
+    /// 之前下标不变；在子树之后左移子树长度。避免把移除前行号直接当移除后下标
+    /// 解释，导致无关章节错挂到移动章之下。
+    pub fn move_subtree_to_row(&mut self, from: usize, to_row: usize) -> Result<()> {
+        let len = self.chapters.len();
+        if from >= len || to_row >= len {
+            return Err(Error::Book("章节索引越界".into()));
+        }
+        let level = self.chapters[from].level;
+        let mut end = from + 1;
+        while end < len && self.chapters[end].level > level {
+            end += 1;
+        }
+        let to = if to_row <= from {
+            to_row
+        } else if to_row >= end {
+            to_row - (end - from)
+        } else {
+            return Ok(());
+        };
+        self.move_subtree(from, to)
+    }
+
     /// 提交前结构校验：层级合法（0–2），节（2）之前必须存在章/卷（0/1），
     /// 且已分配的稳定 ID 不得重复（P0-03）。只读检查，不修改书籍。
     pub fn validate_structure(&self) -> Result<()> {
@@ -728,6 +752,35 @@ mod tests {
         let mut orphan = OwnedBook::from_text("第1节\n甲\n", "书", None, None).unwrap();
         orphan.chapters[0].level = 2;
         assert!(orphan.validate_structure().is_err());
+    }
+
+    /// 拖放落点是移除前行号：拖到自身子树内无操作；拖到他章之前正确换算，
+    /// 无关章节不因此错挂（审查 repro：A章/A节/B章/B节）。
+    #[test]
+    fn move_subtree_to_row_converts_pre_removal_target() {
+        let mut b = OwnedBook::from_text(
+            "第1章\n甲\n第1节\n乙\n第2章\n丙\n第2节\n丁\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["第1章", "第1节", "第2章", "第2节"]);
+        // 把第1章拖到自己的第1节（落点行1，在自身子树内）→ 无操作，结构不变。
+        b.move_subtree_to_row(0, 1).unwrap();
+        let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["第1章", "第1节", "第2章", "第2节"],
+            "拖到自身子节须无操作"
+        );
+        b.validate_structure().unwrap();
+        // 把第2章拖到第1章之前（落点行0）→ 第2章整棵子树移到最前，第2节仍属第2章。
+        b.move_subtree_to_row(2, 0).unwrap();
+        let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["第2章", "第2节", "第1章", "第1节"]);
+        b.validate_structure().unwrap();
     }
 
     #[test]
