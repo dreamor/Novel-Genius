@@ -614,7 +614,7 @@ impl AppView {
             None => book,
         }
     }
-    fn recovery_parts(&self, cx: &App) -> Option<RecoverySnapshot> {
+    pub(super) fn recovery_parts(&self, cx: &App) -> Option<RecoverySnapshot> {
         let l = self.loaded.as_ref()?;
         // §8.3：取 O(1) 共享快照，编辑草稿作为独立覆盖数据返回，
         // 全书克隆推迟到后台保存任务，不在 UI 线程克隆整本书。
@@ -630,14 +630,38 @@ impl AppView {
         } else {
             None
         };
+        // 恢复副本写进配置目录：相对源/资源/字体路径须固定为绝对（基于当前项目
+        // 目录），否则从恢复副本打开会按配置目录解析而找错插图/字体。正式「另存为」
+        // 做了路径修正，恢复路径同样需要——保证恢复后仍读到原图/原字体。
+        let project_dir = Path::new(&self.project.label)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let absolutize = |p: &Path| -> PathBuf {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                project_dir
+                    .as_ref()
+                    .map(|d| d.join(p))
+                    .unwrap_or_else(|| p.to_path_buf())
+            }
+        };
+        let mut extras = self.build_extras(cx);
+        if let Some(base) = self.image_base() {
+            extras.resource_base = Some(absolutize(&base).display().to_string());
+        }
+        if let Some(fp) = extras.font_path.as_deref() {
+            extras.font_path = Some(absolutize(Path::new(fp)).display().to_string());
+        }
         let parts = project::RecoveryParts {
-            source_path: l.source.as_ref().map(|p| p.display().to_string()),
+            source_path: l.source.as_ref().map(|p| absolutize(p).display().to_string()),
             encoding: project::encoding_label(l.meta).to_owned(),
             newline: project::newline_label(l.newline).to_owned(),
             rules: self.rules.clone(),
             plan: self.plan.clone(),
             view_state: Some(self.view_state()),
-            extras: self.build_extras(cx),
+            extras,
         };
         Some((book, parts, overlay))
     }

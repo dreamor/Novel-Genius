@@ -2,6 +2,7 @@
 //! （报告 §6.2 / §7.1 模块拆分）。词表内容变化即收回执行授权（P0-04）。
 use super::*;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 /// 删除第 i 条后修正原位编辑下标：被删条目取消编辑（返回 true），其后条目下标前移。
 fn shift_edit_index(edit: &mut Option<usize>, removed: usize) -> bool {
@@ -303,6 +304,39 @@ impl AppView {
         }
         cx.notify();
     }
+    /// 导出词表到所选路径（源稿只读承诺）：拒绝覆盖当前加载的源 TXT 或项目文件，
+    /// 避免误选正在编辑的小说并确认系统覆盖提示后，磁盘小说被词表替换而界面仍显示原稿。
+    pub(super) fn write_dict_export(&self, path: &Path, content: &str) -> core::Result<()> {
+        // 目标可能尚不存在：规范化「父目录 + 文件名」以便与已存在的源文件比较。
+        let norm = |p: &Path| -> PathBuf {
+            if let Ok(c) = fs::canonicalize(p) {
+                return c;
+            }
+            match (p.parent(), p.file_name()) {
+                (Some(par), Some(name)) => fs::canonicalize(par)
+                    .map(|c| c.join(name))
+                    .unwrap_or_else(|_| p.to_path_buf()),
+                _ => p.to_path_buf(),
+            }
+        };
+        let target = norm(path);
+        let hits = |p: &Path| norm(p) == target;
+        if let Some(src) = self.loaded.as_ref().and_then(|l| l.source.as_deref()) {
+            if hits(src) {
+                return Err(core::Error::Book(
+                    "拒绝覆盖当前源 TXT（源稿只读）；请另选导出路径".into(),
+                ));
+            }
+        }
+        if !self.project.label.is_empty() && hits(Path::new(&self.project.label)) {
+            return Err(core::Error::Book(
+                "拒绝覆盖当前项目文件；请另选导出路径".into(),
+            ));
+        }
+        fs::write(path, content)?;
+        Ok(())
+    }
+
     /// 导出审阅词典（每行一词，可直接再导入；报告 §6.2 词典可迁移）。
     pub(super) fn export_review_terms(&mut self, cx: &mut Context<Self>) {
         let terms = self.processing.review_terms.clone();
@@ -318,7 +352,7 @@ impl AppView {
                 .set_file_name("review-terms.txt"),
             true,
             cx,
-            move |v, path, cx| match fs::write(&path, &content) {
+            move |v, path, cx| match v.write_dict_export(&path, &content) {
                 Ok(()) => v.report(format!("已导出 {n} 条审阅词"), cx),
                 Err(e) => v.report(format!("导出失败：{e}"), cx),
             },
@@ -344,7 +378,7 @@ impl AppView {
                 .set_file_name("review-pairs.txt"),
             true,
             cx,
-            move |v, path, cx| match fs::write(&path, &content) {
+            move |v, path, cx| match v.write_dict_export(&path, &content) {
                 Ok(()) => v.report(format!("已导出 {n} 对替换"), cx),
                 Err(e) => v.report(format!("导出失败：{e}"), cx),
             },
@@ -370,7 +404,7 @@ impl AppView {
                 .set_file_name("pinyin-pairs.txt"),
             true,
             cx,
-            move |v, path, cx| match fs::write(&path, &content) {
+            move |v, path, cx| match v.write_dict_export(&path, &content) {
                 Ok(()) => v.report(format!("已导出 {n} 对拼音词"), cx),
                 Err(e) => v.report(format!("导出失败：{e}"), cx),
             },

@@ -347,6 +347,10 @@ impl AppView {
             move || {
                 let mut next = (*snapshot).clone();
                 op(&mut next)?;
+                // 预览与提交同一份最终书稿：提交（Document::commit）会统一补非末章
+                // 边界换行，预览候选先做同样的边界保护，避免「预览甲乙/丙丁、提交
+                // 甲乙\n丙丁」的不一致（严格字数拆章等场景）。protect_boundaries 幂等。
+                next.protect_boundaries();
                 next.validate_structure()?;
                 Ok(next)
             },
@@ -841,8 +845,20 @@ impl AppView {
             cx,
             move || {
                 let rule = entry.to_rule().compile()?;
-                let matches = core::search::find(&book, &rule)?;
-                Ok((matches.len(), matches.first().map(|m| m.excerpt.clone())))
+                // 与正式执行同一口径：规则作用于含物理标题的全文（to_text），命中
+                // 统计也按全文计——避免「本书命中 0 处」的规则执行时仍改标题，用户
+                // 无法凭该数字判断启用规则的影响。
+                let text = book.to_text();
+                let ranges = rule.find_ranges(&text)?;
+                let first = ranges.first().map(|r| {
+                    let ls = text[..r.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                    let le = text[r.end..]
+                        .find('\n')
+                        .map(|p| r.end + p)
+                        .unwrap_or(text.len());
+                    text[ls..le].trim().to_owned()
+                });
+                Ok((ranges.len(), first))
             },
             move |v, (n, first), cx| {
                 v.sandbox_out = format!(
