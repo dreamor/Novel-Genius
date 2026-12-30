@@ -181,6 +181,7 @@ cargo test --workspace --locked
 | [老工具功能规格](docs/reference/txtformat-easypub.md) | txtFormat V2.10 与 EasyPub v1.50 的事实性规格与兼容线索 |
 | [贡献指南](CONTRIBUTING.md) | 开发流程、命令与检查、代码/提交/文档约定、PR 清单 |
 | [安全策略](SECURITY.md) | 支持版本、漏洞报告渠道与已知安全注意 |
+| [无障碍声明](ACCESSIBILITY.md) | 无障碍承诺、支持环境、已知限制与障碍反馈渠道 |
 | [更新日志](CHANGELOG.md) | 变更记录（Keep a Changelog） |
 | [第三方声明](THIRD_PARTY_NOTICES.md) | GPUI 补丁、上游依赖与外部工具的许可证边界 |
 
