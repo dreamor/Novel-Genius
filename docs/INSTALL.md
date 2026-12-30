@@ -19,7 +19,7 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| Rust | 1.88 或更新版本（`Cargo.toml` 的 `rust-version`）；建议最新 stable，GPUI 补丁可能要求更高版本 |
+| Rust | 1.92 或更新版本（`Cargo.toml` 的 `rust-version`，锁定依赖 rfd 0.18 要求 1.92）；建议最新 stable，GPUI 补丁可能要求更高版本 |
 | macOS | Xcode Command Line Tools 与可用 Metal 工具链 |
 | Windows | MSVC Build Tools |
 | Linux | 仅核心库（`crates/core`）支持构建与测试，没有 Linux 桌面目标 |

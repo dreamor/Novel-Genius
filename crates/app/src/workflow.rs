@@ -844,21 +844,24 @@ impl AppView {
             "统计规则命中…",
             cx,
             move || {
-                let rule = entry.to_rule().compile()?;
-                // 与正式执行同一口径：规则作用于含物理标题的全文（to_text），命中
-                // 统计也按全文计——避免「本书命中 0 处」的规则执行时仍改标题，用户
-                // 无法凭该数字判断启用规则的影响。
+                // 与正式执行同一口径：普通规则按含标题全文正则匹配计；内置结构预设
+                // （删除空白行/空行整理）按实际执行语义计，避免卡片 0 命中却被执行。
+                let n = core::workflow::rule_execution_hits(&book, &entry)?;
                 let text = book.to_text();
-                let ranges = rule.find_ranges(&text)?;
-                let first = ranges.first().map(|r| {
-                    let ls = text[..r.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                    let le = text[r.end..]
-                        .find('\n')
-                        .map(|p| r.end + p)
-                        .unwrap_or(text.len());
-                    text[ls..le].trim().to_owned()
-                });
-                Ok((ranges.len(), first))
+                let first = entry
+                    .to_rule()
+                    .compile()?
+                    .find_ranges(&text)?
+                    .first()
+                    .map(|r| {
+                        let ls = text[..r.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                        let le = text[r.end..]
+                            .find('\n')
+                            .map(|p| r.end + p)
+                            .unwrap_or(text.len());
+                        text[ls..le].trim().to_owned()
+                    });
+                Ok((n, first))
             },
             move |v, (n, first), cx| {
                 v.sandbox_out = format!(
@@ -1663,6 +1666,10 @@ impl AppView {
                     v.report("文档已变化，未提交旧快照", cx);
                     return;
                 }
+                // 预览/导出/提交同一份最终书稿：提交（Document::commit）会补非末章
+                // 边界换行，候选先做同样保护，避免无变换候选预览≠提交（changed=true）。
+                let mut result = result;
+                result.book.protect_boundaries();
                 if preview {
                     let structural = result.report.formatting.moved != 0;
                     v.start_preview(result.book, summary, result.examples, structural, cx);

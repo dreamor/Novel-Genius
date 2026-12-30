@@ -217,7 +217,7 @@ static PROTECTED_SPAN: LazyLock<Regex> = LazyLock::new(|| {
     // 引用或正文，也不误改中文 URL 本身。图片引用优先匹配。
     // NG-100：URL 还须止于 `<`，避免把紧邻的 HTML 标签（如 `…com<a>`）吞进 URL。
     Regex::new(
-        r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|(?i:https?://)[^\s!\[\]\(\)）。，、；：！？「」『』<]+",
+        r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|(?i:https?://)[^\s!\[\]（）。，、；：！？「」『』<]+",
     )
     .unwrap()
 });
@@ -395,6 +395,9 @@ pub(crate) enum ExpectedChild {
     },
     Tag {
         name: String,
+        /// 标签内期望的全文（含嵌套文本，插图剔除）。仅比元素树会放过「同文字、
+        /// 不同强调范围」：<em>甲</em>乙 与 <em>甲乙</em> 元素树相同但强调范围不同。
+        inner_text: String,
         inner: Vec<ExpectedChild>,
     },
     Br,
@@ -417,6 +420,7 @@ fn segments_expectation(segs: &[Segment]) -> (String, Vec<ExpectedChild>) {
                 text.push_str(&inner_text);
                 children.push(ExpectedChild::Tag {
                     name: name.clone(),
+                    inner_text,
                     inner: inner_children,
                 });
             }

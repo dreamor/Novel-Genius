@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 269 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵与 `epub_render.rs` 独立成品断言；桌面 82 通过：49 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 271 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵与 `epub_render.rs` 独立成品断言；桌面 88 通过：55 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -303,12 +303,38 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 逐规则保护与「原稿结构完整性」独立检查（NG-040 剩余）。macOS 键位、Calibre 死锁、
 打包脚本为代码路径修复，真机/压测待外部验收。
 
+## 4i. 第十一轮复核修复（含第十轮引入的启动回归，2026-12-30）
+
+第十一轮审查基于 e312f0c→457dc49，发现**第十轮引入的桌面启动回归**及若干未闭环项，
+逐项核实并修复。
+
+| 问题 | 当前状态 | 涉及模块 | 修复内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **桌面启动崩溃（发布阻断）** | ✅ | app `editor.rs` | 键位条件 `os=macos`→`os==macos`（GPUI 用 `==`，单 `=` 解析失败在 `KeyBinding::new` unwrap 处 SIGABRT，窗口打开前崩溃） | `keybindings_register_at_startup_without_panic`、`macos_undo_keybinding_predicate_matches`、`editor_undo_redo_via_focused_editor` |
+| 回读放过错误强调范围 | ✅ | core `epub.rs`/`verify.rs` | `ExpectedChild::Tag` 携带内层期望全文，回读校验标签内文字（同文字不同强调范围须失败） | `verify_rejects_same_text_different_emphasis_range` |
+| 源稿保护按 CWD 比较 | ✅ | app `dictionary.rs` | 相对 source_path 按项目目录解释，项目目录与 CWD 不同仍识别真实源稿 | `dictionary_export_refuses_relative_source_via_project_dir` |
+| 恢复路径相对启动仍相对 | ✅ | app `storage.rs` | image_base 已解析基准直接 canonicalize（避免重复拼接），字体/源路径真正绝对化 | `recovery_absolutizes_under_relative_launch` |
+| 整理预览≠提交 | ✅ | app `workflow.rs` | 整理（规则）候选先做边界保护，预览文本==提交文本 | `organize_preview_equals_commit_with_boundary_protection` |
+| 批处理字体失败只写终端 | ✅ | app `batch.rs` | 读取失败告警进入界面结果（self.report） | 代码路径覆盖 |
+| 拖放拆散目标子树 | ✅ | core `model.rs` | 目标为节/子节时落到其根子树之后，目标子树受保护不错挂 | `move_subtree_to_row_preserves_target_subtree` |
+| 规则卡片非执行计数 | ✅ | core `workflow.rs`/app | 新增 `rule_execution_hits`，结构预设按执行语义计（删除空白行含不间断空格） | `rule_execution_hits_counts_nbsp_blank_line` |
+| URL 括号内数字被全角化 | ✅ | core `epub.rs` | URL 保护允许 ASCII 括号，数字全角转换不改 `x(42)` | `digit_fullwidth_conversion_preserves_url_parens` |
+| INSTALL.md MSRV 仍 1.88 | ✅ | `docs/INSTALL.md` | 同步至 1.92 | 文档 |
+| 打包脚本产物定位 | ✅ | `scripts/bundle-*` | 解析 cargo 构建产物 JSON 取真实可执行路径（尊重 CARGO_TARGET_DIR/config target-dir/--target triple），--no-build 回退 cargo metadata | 脚本语法+解析校验 |
+
+**保障边界（诚实记录）**：
+- 真机 Cmd+Z/Cmd+Shift+Z 按键投递属外部验收——headless 键位映射上下文有限制，本轮以
+  启动注册不 panic + 谓词解析匹配 + 焦点投递 Undo/Redo 动作覆盖；macOS 真机手测待验收。
+- Calibre stderr 已改后台并发排空消除死锁；读线程保留全部日志、超时循环外等待 EOF 为
+  已知限制，真实 Calibre 压测未算通过。
+- 打包脚本真机安装/升级/卸载、签名公证仍待外部验收。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 82 项无头测试（49 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 88 项无头测试（55 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |
@@ -327,7 +353,7 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 规则引擎：PCRE2（.NET 平衡组等方言不支持）；EasyPub/txtFormat 的 .NET 正则只列候选，须人工确认。
 - ng 预设 33–51 全部为 highlight（定位）模式，不自动改书；catalog deferred 25 条待黑盒差分。
 - 自动恢复存档零克隆（含编辑态：草稿覆盖与全书克隆均在后台）；阅读分页；严禁 UI 线程跑全本正则。
-- 分支基线说明：第三/四/五/六/七/八/九轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十轮 `fix/analysis-round10` 基于 e312f0c 修复用户承诺（源稿只读/恢复素材/预览=提交）与成品结构（嵌套插图/标签内分句/大小写 URL/卷首导航）及交互/构建问题。
+- 分支基线说明：第三/四/五/六/七/八/九/十轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16/#18），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十一轮 `fix/analysis-round11` 修复第十轮引入的桌面启动键位崩溃（发布阻断）及回读强调范围/源稿保护/恢复路径/整理预览/拖放目标子树/规则执行计数/URL 括号等未闭环项。
 
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 

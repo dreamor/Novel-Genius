@@ -1894,3 +1894,189 @@ fn cli_mobi7_project_loads_as_mobi7_not_all(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// R11 发布阻断：正式启动的键位注册不得 panic。键位条件用 `==`（GPUI 语法），
+/// 单 `=` 会解析失败并在 `KeyBinding::new` 的 unwrap 处 SIGABRT（窗口打开前崩溃）。
+/// 此测试走真实 bind_keys 路径，而非仅创建 AppView。
+#[gpui::test]
+fn keybindings_register_at_startup_without_panic(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+}
+
+/// R11：键位条件谓词须用 `==`（GPUI 语法）。单 `=` 解析失败正是启动崩溃根因；
+/// `os==macos` 须解析成功并匹配 macOS 编辑器上下文，非 macOS 不匹配（由 ctrl-z 覆盖）。
+#[gpui::test]
+fn macos_undo_keybinding_predicate_matches(_cx: &mut TestAppContext) {
+    use gpui::{KeyBindingContextPredicate, KeyContext, OperatingSystem};
+    assert!(
+        KeyBindingContextPredicate::parse("NovelEditor && os=macos").is_err(),
+        "单 = 写法须解析失败（启动崩溃根因）"
+    );
+    let pred = KeyBindingContextPredicate::parse("NovelEditor && os==macos").unwrap();
+    let mut mac = KeyContext::new_with_defaults(OperatingSystem::Mac);
+    mac.add("NovelEditor");
+    assert!(
+        pred.depth_of(&[mac]).is_some(),
+        "macOS 编辑器上下文须匹配撤销键条件"
+    );
+    let mut linux = KeyContext::new_with_defaults(OperatingSystem::Linux);
+    linux.add("NovelEditor");
+    assert!(
+        pred.depth_of(&[linux]).is_none(),
+        "非 macOS 不匹配 os==macos 条件"
+    );
+}
+
+/// R11：正文编辑器经真实点击取得焦点后，撤销/重做动作须还原文本。键位注册走正式
+/// 启动路径（bind_keys）；Cmd+Z→Undo 的键位映射由上一谓词测试覆盖，真机按键投递
+/// 属外部验收。此处经焦点投递 Undo/Redo 动作验证本地撤销/重做生效。
+#[gpui::test]
+fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
+    let (editor, cx) = cx.add_window_view(|_window, cx| editor::MultiEditor::new("甲".into(), cx));
+    cx.run_until_parked();
+    // 走正式启动的键位注册路径（单 = 会在此解析失败 panic）。
+    cx.update(|_window, cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+    // 点击编辑器经真实事件路径取得焦点（焦点节点进入动作投递路径）。
+    cx.simulate_click(
+        gpui::point(gpui::px(50.), gpui::px(50.)),
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    // 聚焦后强制重绘一帧，使焦点节点在投递树中注册到编辑器（而非根节点）。
+    cx.update(|window, cx| {
+        editor.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // 输入一个字符产生撤销快照。
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "字符须输入"));
+    cx.dispatch_action(editor::Undo);
+    cx.run_until_parked();
+    editor.update(cx, |e, _| assert_eq!(e.value(), "甲", "撤销键须还原文本"));
+    cx.dispatch_action(editor::Redo);
+    cx.run_until_parked();
+    editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "重做键须恢复文本"));
+}
+
+/// R11：整理（规则）预览文本 == 提交文本，含非末章边界换行保护。
+#[gpui::test]
+fn organize_preview_equals_commit_with_boundary_protection(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let mut book = OwnedBook::from_text("第1章\n甲乙\n第2章\n丙丁\n", "书", None, None).unwrap();
+    book.chapters[0].body = "甲乙".into(); // 非末章无尾换行，触发边界保护
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    let proj = home.path().join("边界.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, cx| v.rule_preview(cx));
+    cx.run_until_parked();
+    let preview_text = view.update(cx, |v, _| {
+        v.preview.as_ref().expect("应有预览").next.to_text()
+    });
+    assert!(
+        preview_text.contains("甲乙\n"),
+        "预览须已补边界换行：{preview_text:?}"
+    );
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let committed = v.loaded.as_ref().unwrap().doc.book().to_text();
+        assert_eq!(committed, preview_text, "整理预览文本须等于提交文本");
+    });
+}
+
+/// R11：相对 source_path 按项目目录解析后，导出须拒绝覆盖真实源稿（CWD 不同）。
+#[gpui::test]
+fn dictionary_export_refuses_relative_source_via_project_dir(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let src = proj_dir.join("源.txt");
+    std::fs::write(&src, "第1章\n甲\n").unwrap();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.source_path = Some("源.txt".into()); // 项目记录相对源路径（可移植项目）
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    let original = std::fs::read(&src).unwrap();
+    view.update(cx, |v, _| {
+        v.processing.review_terms = vec!["词".into()];
+        assert!(
+            v.write_dict_export(&src, "词\n").is_err(),
+            "相对源稿按项目目录解析后须拒绝覆盖"
+        );
+    });
+    assert_eq!(std::fs::read(&src).unwrap(), original, "源 TXT 字节须不变");
+}
+
+/// R11：相对参数启动（CWD 下 书包/p.ngproj）时，恢复快照路径须真正绝对化，
+/// 而非仅拼接相对目录；恢复副本写进配置目录后仍读到原图。
+#[gpui::test]
+fn recovery_absolutizes_under_relative_launch(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("pkg");
+    let assets = proj_dir.join("illustrations");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("x.png"), b"png").unwrap();
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.resource_base = Some("illustrations".into());
+    p.save(&proj_dir.join("p.ngproj")).unwrap();
+    // 相对参数启动：CWD=home，项目路径相对。
+    let old_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(home.path()).unwrap();
+    open_book(&view, cx, std::path::PathBuf::from("pkg/p.ngproj"));
+    let parts = view.update(cx, |v, cx| v.recovery_parts(cx).expect("恢复快照").1);
+    std::env::set_current_dir(old_cwd).unwrap();
+    let rb = parts.extras.resource_base.expect("恢复须带资源基准");
+    assert!(
+        std::path::Path::new(&rb).is_absolute(),
+        "相对启动下恢复基准须真正绝对：{rb}"
+    );
+    assert!(
+        std::path::Path::new(&rb).join("x.png").is_file(),
+        "恢复基准须仍指向原图：{rb}"
+    );
+}

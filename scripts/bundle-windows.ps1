@@ -9,9 +9,9 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-# 二进制取自实际 Cargo 产物目录（尊重 CARGO_TARGET_DIR），避免误复制默认目录旧二进制。
-$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
-$Bin = "$TargetDir/release/novel-genius.exe"
+# 直接从 cargo 构建产物 JSON 取可执行文件真实路径——同时尊重 CARGO_TARGET_DIR、
+# .cargo/config 的 build.target-dir 与 --target triple，避免误复制默认目录旧二进制。
+$Bin = $null
 $Icon = "crates/app/resources/novel-genius.ico"
 $Dir = "target/NovelGenius-windows"
 
@@ -21,8 +21,18 @@ if (-not (Test-Path $Icon)) {
 
 if (-not $NoBuild) {
     Write-Host "==> 构建 release（novel-genius-app）…"
-    cargo build --release -p novel-genius-app
+    $artifact = cargo build --release -p novel-genius-app --message-format=json-render-diagnostics |
+        ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
+        Where-Object { $_.reason -eq "compiler-artifact" -and $_.executable -and $_.target.name -eq "novel-genius" } |
+        Select-Object -Last 1
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
+    if ($artifact) { $Bin = $artifact.executable }
+}
+
+# -NoBuild 回退：用 cargo metadata 解析真实产物目录（尊重 config 与环境变量）。
+if (-not $Bin) {
+    $meta = cargo metadata --no-deps --format-version=1 | ConvertFrom-Json
+    $Bin = Join-Path $meta.target_directory "release/novel-genius.exe"
 }
 
 if (-not (Test-Path $Bin)) {

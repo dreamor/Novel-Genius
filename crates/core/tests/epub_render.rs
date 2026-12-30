@@ -134,3 +134,54 @@ fn volume_with_intro_body_toc_points_to_itself() {
         "卷首正文须写入 chapter0：{html0}"
     );
 }
+
+/// R11 反向测试：同样文字、不同强调范围必须校验失败。
+/// <em>甲</em>乙 的成品按 <em>甲乙</em> 的书稿回读须 Err（元素树相同但强调范围不同）。
+#[test]
+fn verify_rejects_same_text_different_emphasis_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let book_a = OwnedBook::from_text("第1章\n<em>甲</em>乙\n", "书", None, None).unwrap();
+    let out_a = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book_a)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    out_a
+        .publish(&dir, &[], None, &ExportOptions::default())
+        .unwrap();
+    let epub = dir.join("book.epub");
+    // 同文字「甲乙」、但全部落在 em 内的书稿：强调范围不同，须失败。
+    let book_b = OwnedBook::from_text("第1章\n<em>甲乙</em>\n", "书", None, None).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&epub, &book_b, &ExportOptions::default()).is_err(),
+        "同文字不同强调范围须校验失败"
+    );
+    // 正向对照：原书稿（甲在 em 内、乙在外）校验通过。
+    let book_a2 = OwnedBook::from_text("第1章\n<em>甲</em>乙\n", "书", None, None).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&epub, &book_a2, &ExportOptions::default()).is_ok(),
+        "原书稿强调范围一致须通过"
+    );
+}
+
+/// R11：数字全角转换不得改写 URL 内的 ASCII 括号与数字（保护区含括号）。
+#[test]
+fn digit_fullwidth_conversion_preserves_url_parens() {
+    use novel_genius_core::preset::format::Punctuation;
+    let book =
+        OwnedBook::from_text("第1章\n看9HTTPS://e.test/x(42)乙\n", "书", None, None).unwrap();
+    let plan = Plan {
+        digits: Punctuation::Chinese,
+        ..Plan::default()
+    };
+    let out = Workflow::new(&plan, &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    let text = out.book.to_text();
+    assert!(
+        text.contains("HTTPS://e.test/x(42)"),
+        "URL 含括号与数字须逐字保护：{text}"
+    );
+    assert!(text.contains('９'), "URL 外的数字须照常全角化：{text}");
+}

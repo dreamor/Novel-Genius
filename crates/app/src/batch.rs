@@ -99,6 +99,7 @@ impl AppView {
         let pinyin = config.pinyin.clone();
         let retry = config.retries;
         let mut options = config.options.clone();
+        let mut font_warn = None;
         if options
             .embed_font
             .as_ref()
@@ -108,13 +109,18 @@ impl AppView {
             options.embed_font = config.font_path.as_ref().and_then(|p| match fs::read(p) {
                 Ok(bytes) => Some(bytes),
                 Err(e) => {
-                    eprintln!(
-                        "注意：批处理已启用字体内嵌但读取字体失败（{}）：{e}；本次不嵌入字体。",
+                    font_warn = Some(format!(
+                        "批处理已启用字体内嵌但读取字体失败（{}）：{e}；本次不嵌入字体。",
                         p.display()
-                    );
+                    ));
                     None
                 }
             });
+        }
+        if let Some(w) = font_warn {
+            eprintln!("注意：{w}");
+            // 告警进入界面结果，不只写终端。
+            self.report(w, cx);
         }
         // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
         let converter = config.converter.clone().or_else(|| self.converter_path(cx));
