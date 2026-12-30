@@ -117,9 +117,11 @@ impl AppView {
                 }
             });
         }
+        // 告警持久展示在批处理面板：self.report 的状态会被随后的「正在批量处理…」
+        // 运行状态覆盖，故同时存入 font_warning 字段供面板持续展示。
+        self.batch.font_warning = font_warn.clone();
         if let Some(w) = font_warn {
             eprintln!("注意：{w}");
-            // 告警进入界面结果，不只写终端。
             self.report(w, cx);
         }
         // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
@@ -481,6 +483,9 @@ impl AppView {
                     )
                 },
             )
+            .when_some(self.batch.font_warning.as_ref(), |d, w| {
+                d.child(note(format!("⚠ {w}")).text_color(rgb(0xa34a17)))
+            })
             .child(note("失败重试次数（0 表示不重试）："))
             .child(self.batch.retry_field.clone())
             .when_some(self.plan.validate().err(), |d, e| {

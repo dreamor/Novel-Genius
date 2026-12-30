@@ -2080,3 +2080,36 @@ fn recovery_absolutizes_under_relative_launch(cx: &mut TestAppContext) {
         "恢复基准须仍指向原图：{rb}"
     );
 }
+
+/// R11：批处理启用字体内嵌但字体读取失败时，告警须进入界面状态（不只写终端），
+/// 且本次不嵌入字体。告警在 batch_run 同步设置，先于后台批处理完成。
+#[gpui::test]
+fn batch_font_read_failure_warns_in_ui(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let input = write_book(home.path(), "批处理书.txt", "第1章\n甲\n");
+    let out = home.path().join("out");
+    view.update(cx, |v, _| {
+        v.batch.inputs = vec![input];
+        v.batch.out = Some(out);
+        v.export.embed_font = true;
+        v.export.font_bytes = Some(vec![0x00, 0x01]);
+        // 绝对不存在路径：无论 CWD 为何，读取必失败。
+        v.export.font_path = Some("/nonexistent/缺失字体.ttf".into());
+    });
+    view.update(cx, |v, cx| v.batch_run(cx));
+    // 告警持久存入面板字段（运行状态会覆盖 status，故以字段为准）。
+    view.update(cx, |v, _| {
+        let w = v.batch.font_warning.as_deref().expect("字体告警须持久展示");
+        assert!(w.contains("读取字体失败"), "告警须说明读取失败：{w}");
+        assert!(w.contains("不嵌入字体"), "告警须说明本次不嵌入：{w}");
+    });
+    // 后台批处理照常完成（本次不嵌入字体），告警仍在面板。
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(v.batch.finished, "批处理须完成");
+        assert!(v.batch.font_warning.is_some(), "完成后告警仍须可见");
+        // 面板渲染含告警（不 panic）。
+        let _ = v.batch_panel(cx);
+    });
+}

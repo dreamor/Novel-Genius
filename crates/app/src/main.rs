@@ -329,6 +329,7 @@ impl AppView {
                 resume_config: None,
                 resume_books: Vec::new(),
                 session_save_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                font_warning: None,
             },
             input_encoding: None,
             pending_open: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
