@@ -12,6 +12,29 @@ fn mismatch(part: &str) -> Error {
     Error::Book(format!("EPUB 回读不一致：{part}"))
 }
 
+/// 递归校验 XHTML 子元素与期望一致：插图 src/alt、`<br>`、成对强调标签
+/// （标签内可嵌套插图/`<br>`，逐层比对子元素）。文本总量另由全文 descendants 校验。
+fn matches_child(n: Node<'_, '_>, child: &crate::epub::ExpectedChild) -> bool {
+    use crate::epub::ExpectedChild::*;
+    match child {
+        Img { href, alt } => {
+            n.has_tag_name("img")
+                && n.attribute("src") == Some(href.as_str())
+                && n.attribute("alt") == Some(alt.as_str())
+                && n.first_element_child().is_none()
+        }
+        Br => n.has_tag_name("br") && n.first_element_child().is_none(),
+        Tag { name, inner } => {
+            if !n.has_tag_name(name.as_str()) {
+                return false;
+            }
+            let elems: Vec<_> = n.children().filter(Node::is_element).collect();
+            elems.len() == inner.len()
+                && elems.iter().zip(inner).all(|(c, ec)| matches_child(*c, ec))
+        }
+    }
+}
+
 // 一次只解压、解析一个 XML 条目。错误只含固定文件名和位置，不带原文或解析器片段。
 fn check_xml(
     zip: &mut ZipArchive<File>,
@@ -119,8 +142,11 @@ fn navigation(root: Node<'_, '_>, book: &OwnedBook, ncx: bool, front: bool) -> b
             levels.pop();
         }
         levels.push(c.level);
+        // 与 epub::toc_target 同口径：卷无 heading 且**无卷首正文**才指向下一章；
+        // 有卷首正文时指向自身（卷首正文可达）。
         let virtual_volume = c.level == 0
             && c.heading.is_none()
+            && c.body.trim().is_empty()
             && book.chapters.get(i + 1).is_some_and(|next| next.level > 0);
         let target = format!("chapter{}.html", i + usize::from(virtual_volume));
         if links.next() != Some(Some((levels.len(), c.title.as_str(), target.as_str()))) {
@@ -214,23 +240,10 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()
                 }
                 let elems: Vec<_> = p.children().filter(Node::is_element).collect();
                 elems.len() == expected_children.len()
-                    && elems.iter().zip(&expected_children).all(|(n, child)| {
-                        use crate::epub::ExpectedChild::*;
-                        match child {
-                            Img { href, alt } => {
-                                n.has_tag_name("img")
-                                    && n.attribute("src") == Some(href.as_str())
-                                    && n.attribute("alt") == Some(alt.as_str())
-                                    && n.first_element_child().is_none()
-                            }
-                            Tag { name, inner } => {
-                                n.has_tag_name(name.as_str())
-                                    && n.first_element_child().is_none()
-                                    && n.text().unwrap_or_default() == inner
-                            }
-                            Br => n.has_tag_name("br") && n.first_element_child().is_none(),
-                        }
-                    })
+                    && elems
+                        .iter()
+                        .zip(&expected_children)
+                        .all(|(n, child)| matches_child(*n, child))
             });
             lines_ok && nodes.next().is_none()
         })?;

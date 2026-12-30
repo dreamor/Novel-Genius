@@ -1,0 +1,127 @@
+//! R10 EPUB 成品结构实测：导出器与回读器复用同一行内解析器，回读绿不代表原稿
+//! 结构保住。这里直接解包成品 XHTML/NCX 断言：每处预期插图都渲染为 <img>、
+//! 强调标签不被分句拆散、大小写 URL 协议都受保护、卷首正文目录指向自身。
+use novel_genius_core::{
+    automation::Plan,
+    epub::ExportOptions,
+    model::{OwnedBook, OwnedChapter},
+    rulelib::RuleLibrary,
+    workflow::Workflow,
+};
+use std::io::Read;
+
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+    0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+    0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+fn read_part(dir: &std::path::Path, name: &str) -> String {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
+    let mut s = String::new();
+    zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+    s
+}
+
+/// 2a：同一张图引用两次（普通 + <em> 内），两处都须渲染为 <img>，而非字面。
+#[test]
+fn image_inside_emphasis_renders_as_img() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("map.svg"), PNG).unwrap();
+    let text = "第1章\n![图](map.svg)\n<em>![图](map.svg)</em>\n";
+    let b = OwnedBook::from_text(text, "书", None, None).unwrap();
+    let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    out.publish(&dir, &[], None, &opts).unwrap();
+    let html = read_part(&dir, "OEBPS/chapter0.html");
+    assert_eq!(html.matches("<img").count(), 2, "两处引用都须渲染：{html}");
+    assert!(!html.contains("![图]"), "不得残留字面图片引用：{html}");
+    assert!(html.contains("<em><img"), "强调内插图须嵌套渲染：{html}");
+}
+
+/// 2b：对 <em>甲。乙</em> 开启句号分段，强调不得被拆散成字面标签。
+#[test]
+fn split_sentences_keeps_emphasis_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let b = OwnedBook::from_text("第1章\n<em>甲。乙</em>\n", "书", None, None).unwrap();
+    let plan = Plan {
+        split_sentences: true,
+        ..Plan::default()
+    };
+    let out = Workflow::new(&plan, &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let text = out.book.to_text();
+    assert!(text.contains("<em>甲。乙</em>"), "标签内不得被分句断行：{text}");
+    let dir = tmp.path().join("out");
+    out.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+    let html = read_part(&dir, "OEBPS/chapter0.html");
+    assert!(html.contains("<em>甲。乙</em>"), "成品强调须保留：{html}");
+    assert!(!html.contains("&lt;em&gt;"), "强调不得被转义为字面：{html}");
+}
+
+/// 2c：大写 HTTPS:// 与小写 https:// 的中文路径都受保护，简繁不改实际地址。
+#[test]
+fn uppercase_url_protocol_path_is_protected() {
+    use novel_genius_core::epub::transform_preserving_structure;
+    let body = "汉HTTPS://例.com/汉字和https://例.com/汉字";
+    let out = transform_preserving_structure(body, |s| s.replace("汉", "漢"));
+    assert_eq!(
+        out, "漢HTTPS://例.com/汉字和https://例.com/汉字",
+        "大小写协议 URL 路径都须保护，普通正文照常转换：{out}"
+    );
+}
+
+/// 2d：有卷首正文、无物理标题的卷，目录须指向自身章节文件（卷首正文可达）。
+#[test]
+fn volume_with_intro_body_toc_points_to_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    b.chapters.insert(
+        0,
+        OwnedChapter {
+            id: 900,
+            title: "卷首".into(),
+            heading: None,
+            body: "卷首正文\n".into(),
+            level: 0,
+        },
+    );
+    let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    out.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+    let ncx = read_part(&dir, "OEBPS/toc.ncx");
+    let volume_line = ncx
+        .lines()
+        .find(|l| l.contains("<text>卷首</text>"))
+        .expect("目录须有卷首项");
+    assert!(
+        volume_line.contains("src=\"chapter0.html\""),
+        "卷首目录须指向自身 chapter0：{volume_line}"
+    );
+    let chapter_line = ncx
+        .lines()
+        .find(|l| l.contains("<text>第1章</text>"))
+        .expect("目录须有第1章项");
+    assert!(
+        chapter_line.contains("src=\"chapter1.html\""),
+        "第1章目录须指向 chapter1：{chapter_line}"
+    );
+    let html0 = read_part(&dir, "OEBPS/chapter0.html");
+    assert!(html0.contains("卷首正文"), "卷首正文须写入 chapter0：{html0}");
+}

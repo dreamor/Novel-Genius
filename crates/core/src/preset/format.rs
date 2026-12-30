@@ -417,9 +417,11 @@ impl FormatOptions<'_> {
         }
         // NG-096/101：与审核/词典修复同一结构保护口径（图片路径/HTML/URL）。
         let protected = crate::epub::protected_path_ranges(body);
-        // §8.2：图片引用整段禁止结构性变换（分句插换行/拆段）。alt 可字符转换，
-        // 但在其内部插换行会切断 `![…](…)` 语法致图片失效（NG-096/097）。
-        let structure_locked = crate::epub::image_ref_ranges(body);
+        // §8.2：图片引用与成对强调标签整段禁止结构性变换（分句插换行/拆段）。
+        // alt/标签内文本可字符转换，但在其内部插换行会切断 `![…](…)` 语法致图片
+        // 失效，或把开/闭标签拆到两行致强调消失（NG-096/097）。
+        let mut structure_locked = crate::epub::image_ref_ranges(body);
+        structure_locked.extend(crate::epub::paired_tag_ranges(body));
         let in_structure = |pos: usize| {
             structure_locked
                 .iter()

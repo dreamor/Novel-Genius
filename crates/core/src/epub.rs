@@ -217,7 +217,7 @@ static PROTECTED_SPAN: LazyLock<Regex> = LazyLock::new(|| {
     // 引用或正文，也不误改中文 URL 本身。图片引用优先匹配。
     // NG-100：URL 还须止于 `<`，避免把紧邻的 HTML 标签（如 `…com<a>`）吞进 URL。
     Regex::new(
-        r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|https?://[^\s!\[\]\(\)）。，、；：！？「」『』<]+",
+        r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|(?i:https?://)[^\s!\[\]\(\)）。，、；：！？「」『』<]+",
     )
     .unwrap()
 });
@@ -287,13 +287,31 @@ pub fn image_ref_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// NG-096（§8.2）：白名单成对强调标签的**整体**字节区间（`<em>…</em>` 全段）。
+/// 标签内文本允许字符转换，但整段禁止结构性换行——分句若在标签对内部断行，
+/// 导出器按行识别配对标签会把开/闭标签拆到两行各自转义为字面，强调消失。
+pub fn paired_tag_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    for m in INLINE.captures_iter(body) {
+        if let (Some(open), Some(close)) = (m.get(3), m.get(5)) {
+            if open.as_str() == close.as_str() && HTML_TAGS.contains(&open.as_str()) {
+                let whole = m.get(0).expect("必有整体匹配");
+                out.push(whole.start()..whole.end());
+            }
+        }
+    }
+    out
+}
+
 /// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
 /// 未解析的引用保留字面（转义后），绝不丢字。
 /// 行内解析段：文本（待转义）、已解析插图、白名单成对标签、换行。
 pub(crate) enum Segment {
     Text(String),
     Img { href: String, alt: String },
-    Tag { name: String, inner: String },
+    /// 成对强调标签：内层递归解析（可含插图/`<br>`/文本），使 `<em>![图](p)</em>`
+    /// 内的插图也渲染为 `<img>`，而非整段转义为字面。
+    Tag { name: String, inner: Vec<Segment> },
     Br,
 }
 
@@ -324,7 +342,7 @@ pub(crate) fn line_segments(line: &str, images: &Images) -> Vec<Segment> {
             if open.as_str() == close && HTML_TAGS.contains(&open.as_str()) {
                 segs.push(Segment::Tag {
                     name: open.as_str().to_owned(),
-                    inner: inner.to_owned(),
+                    inner: line_segments(inner, images),
                 });
             } else {
                 segs.push(Segment::Text(m.as_str().to_owned()));
@@ -342,20 +360,20 @@ pub(crate) fn line_segments(line: &str, images: &Images) -> Vec<Segment> {
 
 /// 把一行正文渲染为 XHTML 片段：文本 XML 转义，插图→`<img>`，白名单标签透传
 /// （内层转义），`<br>`→`<br/>`。未解析/非法标签保留字面，绝不丢字。
-fn line_html(line: &str, images: &Images) -> String {
+fn render_segments(segs: &[Segment]) -> String {
     let mut out = String::new();
-    for seg in line_segments(line, images) {
+    for seg in segs {
         match seg {
-            Segment::Text(t) => out.push_str(&Xml(&t).to_string()),
+            Segment::Text(t) => out.push_str(&Xml(t).to_string()),
             Segment::Img { href, alt } => {
                 out.push_str(&format!(
                     r#"<img src="{}" alt="{}"/>"#,
-                    Xml(&href),
-                    Xml(&alt)
+                    Xml(href),
+                    Xml(alt)
                 ));
             }
             Segment::Tag { name, inner } => {
-                out.push_str(&format!("<{}>{}</{}>", name, Xml(&inner), name));
+                out.push_str(&format!("<{}>{}</{}>", name, render_segments(inner), name));
             }
             Segment::Br => out.push_str("<br/>"),
         }
@@ -363,30 +381,45 @@ fn line_html(line: &str, images: &Images) -> String {
     out
 }
 
+fn line_html(line: &str, images: &Images) -> String {
+    render_segments(&line_segments(line, images))
+}
+
 /// 回读校验用的期望子元素（与 [`line_html`] 同一解析逻辑）。
 pub(crate) enum ExpectedChild {
     Img { href: String, alt: String },
-    Tag { name: String, inner: String },
+    Tag { name: String, inner: Vec<ExpectedChild> },
     Br,
 }
 
 /// 回读校验用：一行正文的期望纯文本（插图剔除、标签内层计入、未解析保留字面）
 /// 与按序的期望子元素列表。
-pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<ExpectedChild>) {
+fn segments_expectation(segs: &[Segment]) -> (String, Vec<ExpectedChild>) {
     let mut text = String::new();
     let mut children = Vec::new();
-    for seg in line_segments(line, images) {
+    for seg in segs {
         match seg {
-            Segment::Text(t) => text.push_str(&t),
-            Segment::Img { href, alt } => children.push(ExpectedChild::Img { href, alt }),
+            Segment::Text(t) => text.push_str(t),
+            Segment::Img { href, alt } => children.push(ExpectedChild::Img {
+                href: href.clone(),
+                alt: alt.clone(),
+            }),
             Segment::Tag { name, inner } => {
-                text.push_str(&inner);
-                children.push(ExpectedChild::Tag { name, inner });
+                let (inner_text, inner_children) = segments_expectation(inner);
+                text.push_str(&inner_text);
+                children.push(ExpectedChild::Tag {
+                    name: name.clone(),
+                    inner: inner_children,
+                });
             }
             Segment::Br => children.push(ExpectedChild::Br),
         }
     }
     (text, children)
+}
+
+pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<ExpectedChild>) {
+    segments_expectation(&line_segments(line, images))
 }
 
 /// EPUB 包版本。
@@ -878,7 +911,11 @@ fn toc_depth(nodes: &[TocNode]) -> usize {
 /// 节点链接目标：卷若无自身 heading 则指向其下第一个章，否则（含无子节点
 /// 兜底）指向自身；章/节恒指向自身章节文件。
 fn toc_target(book: &Book<'_>, node: &TocNode) -> String {
-    let target = if node.level == 0 && book.chapters[node.chapter].heading.is_none() {
+    let chapter = &book.chapters[node.chapter];
+    // 卷若无自身 heading 且**无卷首正文**，才指向其下第一个章；有卷首正文时
+    // 指向自身章节文件，否则从卷名导航会跳过卷首正文（错指 chapter1）。
+    let has_own_body = !chapter.body.trim().is_empty();
+    let target = if node.level == 0 && chapter.heading.is_none() && !has_own_body {
         node.children.first().map_or(node.chapter, |c| c.chapter)
     } else {
         node.chapter
