@@ -400,6 +400,9 @@ impl AppView {
             && !self.batch.inputs.is_empty()
             && self.plan.validate().is_ok();
         let books = self.batch.books_slot.lock().unwrap().clone();
+        // NG-072：续跑确认期间锁定输入/输出配置，避免产物分散到不同目录；
+        // 需修改则返回修改（清除续跑状态）转为新批处理。
+        let resume_locked = self.batch.confirm_run && self.batch.resume_config.is_some();
         let resumable = idle
             && (self.batch.reports.iter().any(|r| !r.ok)
                 || (!self.batch.finished
@@ -411,9 +414,9 @@ impl AppView {
             .child(note(format!("任务状态：{}", self.batch_phase())))
             .child(
                 row()
-                    .child(button(cx, "选择输入文件", idle, Self::batch_pick_inputs))
-                    .child(button(cx, "选择目录", idle, Self::batch_pick_dir))
-                    .child(button(cx, "选择输出目录", idle, Self::batch_pick_out)),
+                    .child(button(cx, "选择输入文件", idle && !resume_locked, Self::batch_pick_inputs))
+                    .child(button(cx, "选择目录", idle && !resume_locked, Self::batch_pick_dir))
+                    .child(button(cx, "选择输出目录", idle && !resume_locked, Self::batch_pick_out)),
             )
             .child(toggle(cx, "递归子目录", self.batch.recursive, |v| {
                 v.batch.recursive = !v.batch.recursive;
@@ -431,7 +434,7 @@ impl AppView {
                     .unwrap_or_else(|| p.display().to_string());
                 row()
                     .child(note(format!("{}. {name}", i + 1)).flex_1().min_w_0())
-                    .child(button(cx, "移除", idle, move |v, cx| {
+                    .child(button(cx, "移除", idle && !resume_locked, move |v, cx| {
                         v.batch_remove_input(i, cx)
                     }))
             }))

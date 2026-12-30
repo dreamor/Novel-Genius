@@ -1285,6 +1285,40 @@ fn audit_fix_kind_preserves_image_extension(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-065：桌面跨目录另存可移植项目固定资源基准，重开副本仍用原图目录。
+#[gpui::test]
+fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let a_dir = home.path().join("A");
+    std::fs::create_dir_all(&a_dir).unwrap();
+    std::fs::write(a_dir.join("x.png"), b"png-A").unwrap();
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta { encoding: text::Encoding::Utf8, has_bom: false },
+        text::Newline::Lf,
+        None,
+    );
+    let a_proj = a_dir.join("a.ngproj");
+    p.save(&a_proj).unwrap();
+    open_book(&view, cx, a_proj);
+    let b_dir = home.path().join("B");
+    std::fs::create_dir_all(&b_dir).unwrap();
+    let b_proj = b_dir.join("b.ngproj");
+    view.update(cx, |v, cx| v.save_project_to(b_proj.clone(), cx));
+    cx.run_until_parked();
+    let loaded = Project::load(&b_proj).unwrap();
+    let rb = loaded.extras.resource_base.expect("跨目录另存须固定资源基准");
+    assert_eq!(
+        std::fs::canonicalize(&rb).unwrap(),
+        std::fs::canonicalize(&a_dir).unwrap(),
+        "资源基准须指向原目录 A"
+    );
+}
+
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
 #[gpui::test]
 fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {

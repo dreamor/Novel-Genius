@@ -1026,6 +1026,13 @@ fn run(mut opts: Options) -> Result<()> {
             fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
         if target_canon != orig_base {
             project.extras.resource_base = Some(orig_base.display().to_string());
+            // NG-067：相对字体路径一并固定为绝对（基于原资源目录），
+            // 跨目录另存后成品字体不丢失，与桌面同语义。
+            if let Some(fp) = project.extras.font_path.clone() {
+                if Path::new(&fp).is_relative() {
+                    project.extras.font_path = Some(orig_base.join(&fp).display().to_string());
+                }
+            }
         }
         // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
         let at = std::time::SystemTime::now()
