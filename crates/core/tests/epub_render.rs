@@ -134,3 +134,32 @@ fn volume_with_intro_body_toc_points_to_itself() {
         "卷首正文须写入 chapter0：{html0}"
     );
 }
+
+/// R11 反向测试：同样文字、不同强调范围必须校验失败。
+/// <em>甲</em>乙 的成品按 <em>甲乙</em> 的书稿回读须 Err（元素树相同但强调范围不同）。
+#[test]
+fn verify_rejects_same_text_different_emphasis_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let book_a = OwnedBook::from_text("第1章\n<em>甲</em>乙\n", "书", None, None).unwrap();
+    let out_a = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book_a)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    out_a
+        .publish(&dir, &[], None, &ExportOptions::default())
+        .unwrap();
+    let epub = dir.join("book.epub");
+    // 同文字「甲乙」、但全部落在 em 内的书稿：强调范围不同，须失败。
+    let book_b = OwnedBook::from_text("第1章\n<em>甲乙</em>\n", "书", None, None).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&epub, &book_b, &ExportOptions::default()).is_err(),
+        "同文字不同强调范围须校验失败"
+    );
+    // 正向对照：原书稿（甲在 em 内、乙在外）校验通过。
+    let book_a2 = OwnedBook::from_text("第1章\n<em>甲</em>乙\n", "书", None, None).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&epub, &book_a2, &ExportOptions::default()).is_ok(),
+        "原书稿强调范围一致须通过"
+    );
+}

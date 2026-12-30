@@ -24,8 +24,21 @@ fn matches_child(n: Node<'_, '_>, child: &crate::epub::ExpectedChild) -> bool {
                 && n.first_element_child().is_none()
         }
         Br => n.has_tag_name("br") && n.first_element_child().is_none(),
-        Tag { name, inner } => {
+        Tag {
+            name,
+            inner_text,
+            inner,
+        } => {
             if !n.has_tag_name(name.as_str()) {
+                return false;
+            }
+            // 强调范围校验：标签内全文须与期望一致（同文字不同强调范围须失败）。
+            let tag_text: String = n
+                .descendants()
+                .filter(|d| d.is_text())
+                .filter_map(|d| d.text())
+                .collect();
+            if tag_text != *inner_text {
                 return false;
             }
             let elems: Vec<_> = n.children().filter(Node::is_element).collect();
