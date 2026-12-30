@@ -450,7 +450,7 @@ W3C EPUBCheck v5.4.0（Java 27，`/opt/homebrew/opt/openjdk/bin/java`）。`scri
 
 ### 5.7 第六轮（GUI 实机冒烟 + 自审 + CI + 插图嵌入，2026-12-28）
 
-- **GUI 实机冒烟（macOS）**：`bundle-macos.sh` 打包 ad-hoc 签名 .app，`open --args 自造样本` 启动加载成功；窗口截图（`docs/assets/gui-smoke-presets.png`）确认三主按钮、章节 ??? 告警、方案预设四按钮、输入编码选择渲染无重叠无崩溃。动作触发面板与 tab 切换的交互手测仍需人工点击（远程环境无法自动点击）。
+- **GUI 实机冒烟（macOS）**：`bundle-macos.sh` 打包 ad-hoc 签名 .app，`open --args 自造样本` 启动加载成功；窗口截图（已随历史文档清理）确认三主按钮、章节 ??? 告警、方案预设四按钮、输入编码选择渲染无重叠无崩溃。动作触发面板与 tab 切换的交互手测仍需人工点击（远程环境无法自动点击）。
 - **Part2 自审修复**：`collect_dir` 符号链接环防护（canonical 访问集合，含测试）；`apply_audit_fix` Plan 补丁触发自动保存。
 - **CI 工作流**：`.github/workflows/ci.yml`——macOS 全量 fmt/clippy/test/bundle；ubuntu/windows 核心交叉；Windows 桌面实验性（continue-on-error）。app 补 Windows 后端依赖 `gpui-pre-windows`（target 限定，实机待验证）。
 - **P2-9 正文插图嵌入**：`![描述](路径)` 约定，`image_base` 以源文件目录解析（CLI/批处理/桌面）；核心图片类型（png/jpeg/gif/svg）存在才嵌入，去重写入 `images/`+OPF manifest+插图 CSS；缺失/不支持/无基准引用保留字面不丢字；回读校验器计入 `<img>`（`epub::line_expectation`）。插图 EPUB3 实测 EPUBCheck 零错误。任意行内 HTML 仍默认 XML 转义（保 EPUB 合规）。

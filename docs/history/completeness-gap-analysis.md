@@ -165,7 +165,7 @@ grep -c '???' target/auto-list.tsv    # 11
 ### 4.1 本轮验证
 - `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace` 全绿（约 308 默认测试，app 9）。
 - 门控 ignored（实书 `perf`/`local_reference`/`heading::reference_diagnostics`、Calibre `book_export`×2/`workflow`、`epubcheck`）提供实物与工具后全通过。
-- **GUI 实机冒烟（macOS）**：`scripts/bundle-macos.sh` 打包 ad-hoc 签名 .app，`open --args 自造样本.txt` 启动加载成功；窗口截图（`docs/assets/gui-smoke-presets.png`，自造样本无 copyrighted）确认顶栏三主按钮、左侧章节 ??? 告警、中央正文、右侧「方案预设·一键日常」四预设按钮、输入编码选择渲染无重叠、无崩溃。**动作触发面板（结果报告/审核修复）与 tab 切换的交互手测仍需人工点击确认（远程环境无法自动点击）**。
+- **GUI 实机冒烟（macOS）**：`scripts/bundle-macos.sh` 打包 ad-hoc 签名 .app，`open --args 自造样本.txt` 启动加载成功；窗口截图（已随历史文档清理，自造样本无 copyrighted）确认顶栏三主按钮、左侧章节 ??? 告警、中央正文、右侧「方案预设·一键日常」四预设按钮、输入编码选择渲染无重叠、无崩溃。**动作触发面板（结果报告/审核修复）与 tab 切换的交互手测仍需人工点击确认（远程环境无法自动点击）**。
 - **CI 流水线（GitHub Actions）**：本仓库为 **SHA-256 对象格式**，`actions/checkout` 默认 sha1 init 致算法不匹配；改用手动 `git clone`（协商 sha256）修复。实测 `core-cross (ubuntu-latest)`✓、`core-cross (windows-latest)`✓、`desktop-windows`✓（gpui Windows 后端 app 构建成功）；`desktop-macos` 因 macOS runner 排队未跑（macOS 已本机 fmt/clippy/test + GUI 冒烟验证）。
 - **Windows 侧补充（2026-12-28）**：`calibre::locate` 增加 Windows 常见安装位置（`ProgramFiles`/`ProgramFiles(x86)`/`LOCALAPPDATA` 下的 `Calibre2\ebook-convert.exe`）与 PATH 探测，桌面导出面板新增「Calibre 转换器路径」输入框与「选择程序」按钮并传给两处 `publish`，GUI 实测状态提示正确；`scripts/bundle-windows.ps1` 实机跑通，生成 5.88 MB 便携 zip（NSIS 安装器需安装 `makensis` 后实测）；CI 将 `desktop-macos` 改为仅手动触发（arm64 公共 runner 排队超时），`desktop-windows` 转为正式必过项。
 - **仍开放**：P2-5 组合标点完整语义、P2-7 屏蔽码完整语义、P2-8 设备字体完整应用（均待老工具/EasyPub 差分 🔴）；任意/嵌套 HTML 透传（有限子集已做）；Windows NSIS 安装器实测；以及 §5 全部外部验收门槛。
