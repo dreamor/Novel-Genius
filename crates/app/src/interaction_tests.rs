@@ -1323,6 +1323,25 @@ fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
         std::fs::canonicalize(&a_dir).unwrap(),
         "资源基准须指向原目录 A"
     );
+    // NG-080：当前工作区资源状态须同步（不止写盘），后续直接导出/再保存仍用 A。
+    view.update(cx, |v, _| {
+        let mem_base = v.export.resource_base.as_ref().expect("工作区资源基准已同步");
+        assert_eq!(
+            std::fs::canonicalize(mem_base).unwrap(),
+            std::fs::canonicalize(&a_dir).unwrap(),
+            "另存后工作区资源基准须仍指向 A"
+        );
+    });
+    // 不关闭直接再次保存（当前 label 已是 B），资源基准不得漂移到 B。
+    view.update(cx, |v, cx| v.save_project(cx));
+    cx.run_until_parked();
+    let reopened = Project::load(&b_proj).unwrap();
+    let rb2 = reopened.extras.resource_base.expect("再保存仍固定资源基准");
+    assert_eq!(
+        std::fs::canonicalize(&rb2).unwrap(),
+        std::fs::canonicalize(&a_dir).unwrap(),
+        "再次保存后资源基准仍须指向 A"
+    );
 }
 
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
