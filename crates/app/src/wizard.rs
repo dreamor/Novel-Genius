@@ -67,8 +67,14 @@ impl AppView {
                     cx,
                     "输出格式",
                     self.export.format,
-                    [Format::Epub, Format::Mobi, Format::Mobi7, Format::Azw3, Format::All]
-                        .map(|f| (f.label(), f)),
+                    [
+                        Format::Epub,
+                        Format::Mobi,
+                        Format::Mobi7,
+                        Format::Azw3,
+                        Format::All,
+                    ]
+                    .map(|f| (f.label(), f)),
                     |v, f| v.export.format = f,
                 ))
                 .child(row().child(button(cx, "选择输出位置", true, Self::pick_output))),

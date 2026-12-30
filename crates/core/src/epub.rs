@@ -308,10 +308,16 @@ pub fn paired_tag_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
 /// 行内解析段：文本（待转义）、已解析插图、白名单成对标签、换行。
 pub(crate) enum Segment {
     Text(String),
-    Img { href: String, alt: String },
+    Img {
+        href: String,
+        alt: String,
+    },
     /// 成对强调标签：内层递归解析（可含插图/`<br>`/文本），使 `<em>![图](p)</em>`
     /// 内的插图也渲染为 `<img>`，而非整段转义为字面。
-    Tag { name: String, inner: Vec<Segment> },
+    Tag {
+        name: String,
+        inner: Vec<Segment>,
+    },
     Br,
 }
 
@@ -366,11 +372,7 @@ fn render_segments(segs: &[Segment]) -> String {
         match seg {
             Segment::Text(t) => out.push_str(&Xml(t).to_string()),
             Segment::Img { href, alt } => {
-                out.push_str(&format!(
-                    r#"<img src="{}" alt="{}"/>"#,
-                    Xml(href),
-                    Xml(alt)
-                ));
+                out.push_str(&format!(r#"<img src="{}" alt="{}"/>"#, Xml(href), Xml(alt)));
             }
             Segment::Tag { name, inner } => {
                 out.push_str(&format!("<{}>{}</{}>", name, render_segments(inner), name));
@@ -387,8 +389,14 @@ fn line_html(line: &str, images: &Images) -> String {
 
 /// 回读校验用的期望子元素（与 [`line_html`] 同一解析逻辑）。
 pub(crate) enum ExpectedChild {
-    Img { href: String, alt: String },
-    Tag { name: String, inner: Vec<ExpectedChild> },
+    Img {
+        href: String,
+        alt: String,
+    },
+    Tag {
+        name: String,
+        inner: Vec<ExpectedChild>,
+    },
     Br,
 }
 

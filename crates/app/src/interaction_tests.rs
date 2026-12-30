@@ -1769,8 +1769,9 @@ fn strict_split_preview_equals_commit(cx: &mut TestAppContext) {
     });
     view.update(cx, |v, cx| v.resplit_length(cx));
     cx.run_until_parked();
-    let preview_text =
-        view.update(cx, |v, _| v.preview.as_ref().expect("应有预览").next.to_text());
+    let preview_text = view.update(cx, |v, _| {
+        v.preview.as_ref().expect("应有预览").next.to_text()
+    });
     view.update(cx, |v, _| {
         assert!(
             v.preview.as_ref().unwrap().next.chapters.len() > 1,
@@ -1825,8 +1826,14 @@ fn recovery_snapshot_absolutizes_resource_paths(cx: &mut TestAppContext) {
         "恢复基准须仍指向原图：{rb}"
     );
     let fp = parts.extras.font_path.expect("恢复须带字体路径");
-    assert!(std::path::Path::new(&fp).is_absolute(), "恢复字体须绝对：{fp}");
-    assert!(std::path::Path::new(&fp).is_file(), "恢复字体须仍可读：{fp}");
+    assert!(
+        std::path::Path::new(&fp).is_absolute(),
+        "恢复字体须绝对：{fp}"
+    );
+    assert!(
+        std::path::Path::new(&fp).is_file(),
+        "恢复字体须仍可读：{fp}"
+    );
 }
 
 /// R10：图片封面切回文字封面须标脏并触发恢复（不再编辑便关闭也不丢改动）。
@@ -1876,7 +1883,11 @@ fn cli_mobi7_project_loads_as_mobi7_not_all(cx: &mut TestAppContext) {
     p.save(&proj).unwrap();
     open_book(&view, cx, proj);
     view.update(cx, |v, _| {
-        assert_eq!(v.export.format, Format::Mobi7, "CLI mobi7 须映射 MOBI7 而非全部");
+        assert_eq!(
+            v.export.format,
+            Format::Mobi7,
+            "CLI mobi7 须映射 MOBI7 而非全部"
+        );
         assert_eq!(
             v.export.format.kinds(),
             &[novel_genius_core::kindle::KindleFormat::Mobi7]

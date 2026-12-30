@@ -655,7 +655,10 @@ impl AppView {
             extras.font_path = Some(absolutize(Path::new(fp)).display().to_string());
         }
         let parts = project::RecoveryParts {
-            source_path: l.source.as_ref().map(|p| absolutize(p).display().to_string()),
+            source_path: l
+                .source
+                .as_ref()
+                .map(|p| absolutize(p).display().to_string()),
             encoding: project::encoding_label(l.meta).to_owned(),
             newline: project::newline_label(l.newline).to_owned(),
             rules: self.rules.clone(),

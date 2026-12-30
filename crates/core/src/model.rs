@@ -758,15 +758,23 @@ mod tests {
     /// 无关章节不因此错挂（审查 repro：A章/A节/B章/B节）。
     #[test]
     fn move_subtree_to_row_converts_pre_removal_target() {
-        let mut b =
-            OwnedBook::from_text("第1章\n甲\n第1节\n乙\n第2章\n丙\n第2节\n丁\n", "书", None, None)
-                .unwrap();
+        let mut b = OwnedBook::from_text(
+            "第1章\n甲\n第1节\n乙\n第2章\n丙\n第2节\n丁\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
         let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, ["第1章", "第1节", "第2章", "第2节"]);
         // 把第1章拖到自己的第1节（落点行1，在自身子树内）→ 无操作，结构不变。
         b.move_subtree_to_row(0, 1).unwrap();
         let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
-        assert_eq!(titles, ["第1章", "第1节", "第2章", "第2节"], "拖到自身子节须无操作");
+        assert_eq!(
+            titles,
+            ["第1章", "第1节", "第2章", "第2节"],
+            "拖到自身子节须无操作"
+        );
         b.validate_structure().unwrap();
         // 把第2章拖到第1章之前（落点行0）→ 第2章整棵子树移到最前，第2节仍属第2章。
         b.move_subtree_to_row(2, 0).unwrap();
