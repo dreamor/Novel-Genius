@@ -836,7 +836,9 @@ fn artifacts_valid(d: &Path, formats: &[KindleFormat]) -> bool {
     if !report_ok {
         return false;
     }
-    formats.iter().all(|f| nonempty(d.join(publication::filename(*f))))
+    formats
+        .iter()
+        .all(|f| nonempty(d.join(publication::filename(*f))))
 }
 
 pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {
@@ -1633,7 +1635,8 @@ mod tests {
         let txt = fs::read_to_string(fake_dir.join("book.txt")).unwrap();
         assert!(txt.contains("第二本"), "{txt}");
         assert!(!txt.contains("第一本"), "{txt}");
-        let mut zip = zip::ZipArchive::new(fs::File::open(fake_dir.join("book.epub")).unwrap()).unwrap();
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(fake_dir.join("book.epub")).unwrap()).unwrap();
         let mut html = String::new();
         {
             use std::io::Read;
@@ -1700,13 +1703,21 @@ mod tests {
             &hooks,
             |i, _, f| seen.push((i, f.to_owned())),
         );
-        assert_eq!(seen, vec![(0, a.display().to_string())], "0 字节 EPUB 须重做");
+        assert_eq!(
+            seen,
+            vec![(0, a.display().to_string())],
+            "0 字节 EPUB 须重做"
+        );
         assert!(reports[0].ok);
         // 重做分配新目录，扫描找到非空 EPUB。
         let regenerated = fs::read_dir(&out_dir)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .any(|d| fs::metadata(d.join("book.epub")).map(|m| m.len() > 0).unwrap_or(false));
+            .any(|d| {
+                fs::metadata(d.join("book.epub"))
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            });
         assert!(regenerated, "须重新生成非空 EPUB");
     }
 

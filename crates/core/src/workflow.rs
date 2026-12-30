@@ -548,6 +548,7 @@ impl Outcome {
     /// - TXT 内容与当前书稿逐字一致才接管；
     /// - EPUB 通过 `verify::epub` 内容回读才接管，损坏/不符/他书隔离后重做；
     /// - Kindle 逐格式容器有效且版本相符才接管，无效隔离。
+    ///
     /// 隔离（改名备份）而非删除，既不覆盖不确定来源文件，也避免 File exists。
     pub fn reconcile_progress(
         &self,

@@ -543,21 +543,19 @@ fn export_options(
         // 继承存档内嵌开关：按记录路径重载字体。NG-028：相对字体路径以项目
         // 目录解析（与桌面一致），而非进程 CWD。NG-088：读取失败明确告警，
         // 不再静默吞错变成不嵌入。
-        extras
-            .and_then(|e| e.font_path.as_ref())
-            .and_then(|p| {
-                let resolved = novel_genius_core::project::resolve_project_path(p, project_dir);
-                match fs::read(&resolved) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) => {
-                        eprintln!(
-                            "注意：已启用字体内嵌但读取字体失败（{}）：{e}；本次不嵌入字体。",
-                            resolved.display()
-                        );
-                        None
-                    }
+        extras.and_then(|e| e.font_path.as_ref()).and_then(|p| {
+            let resolved = novel_genius_core::project::resolve_project_path(p, project_dir);
+            match fs::read(&resolved) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    eprintln!(
+                        "注意：已启用字体内嵌但读取字体失败（{}）：{e}；本次不嵌入字体。",
+                        resolved.display()
+                    );
+                    None
                 }
-            })
+            }
+        })
     } else {
         None
     };

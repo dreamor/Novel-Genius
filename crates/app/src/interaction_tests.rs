@@ -1325,7 +1325,11 @@ fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
     );
     // NG-080：当前工作区资源状态须同步（不止写盘），后续直接导出/再保存仍用 A。
     view.update(cx, |v, _| {
-        let mem_base = v.export.resource_base.as_ref().expect("工作区资源基准已同步");
+        let mem_base = v
+            .export
+            .resource_base
+            .as_ref()
+            .expect("工作区资源基准已同步");
         assert_eq!(
             std::fs::canonicalize(mem_base).unwrap(),
             std::fs::canonicalize(&a_dir).unwrap(),
@@ -1424,7 +1428,10 @@ fn regex_capture_replace_advances_by_actual_inserted(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.replace_current(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
-        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲乙甲乙和甲乙。\n");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲乙甲乙和甲乙。\n"
+        );
     });
     // 再次替换应作用于原第二处「甲乙」，而非刚插入的第二个「甲乙」。
     view.update(cx, |v, cx| v.replace_current(cx));

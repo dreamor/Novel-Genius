@@ -1527,13 +1527,9 @@ mod tests {
     /// NG-079：图片引用整体语法保护——紧邻中文的感叹号 `!` 不被当作半角标点修复。
     #[test]
     fn audit_protects_image_markup_bang() {
-        let book = crate::model::OwnedBook::from_text(
-            "第1章\n见图![示意](插图.png)\n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let book =
+            crate::model::OwnedBook::from_text("第1章\n见图![示意](插图.png)\n", "书", None, None)
+                .unwrap();
         let hits: Vec<_> = audit_hits(&book)
             .into_iter()
             .filter(|h| h.label == "半角标点符号")
