@@ -443,7 +443,7 @@ fn normalize_epub3_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).unwrap();
-        let name = f.name().to_owned();
+        let name = f.name().unwrap().into_owned();
         let mut data = Vec::new();
         f.read_to_end(&mut data).unwrap();
         if name.ends_with("content.opf") {
@@ -476,7 +476,7 @@ fn normalize_epub3_entries_ignores_timestamp_but_keeps_content() {
             let mut w = zip::ZipWriter::new(&mut out);
             for i in 0..zip.len() {
                 let mut f = zip.by_index(i).unwrap();
-                let name = f.name().to_owned();
+                let name = f.name().unwrap().into_owned();
                 let method = if name == "mimetype" {
                     zip::CompressionMethod::Stored
                 } else {
