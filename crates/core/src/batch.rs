@@ -257,17 +257,24 @@ pub fn run_controlled_with_hooks(
                 let b = books.borrow();
                 (b[i].dir.clone(), b[i].input_hash, b[i].epub_hash)
             };
-            let artifacts_ok = dir
-                .as_ref()
-                .map(|d| {
-                    // 仅校对（无导出）不产文件，视为有效。
-                    if !job.export_epub && job.formats.is_empty() {
-                        return true;
-                    }
-                    // NG-090：Done 与其他状态同一内容标准——绑定身份与产物摘要。
-                    done_artifacts_bound(d, &job.formats, &file, input_hash, epub_hash)
-                })
-                .unwrap_or(false);
+            // NG-090：Done 续跑须重新确认输入版本——排队/处理期间原始小说被修改
+            // 即重做，不能仅凭上次记录的摘要沿用（输入哈希为 0 的旧会话也重做）。
+            let input_unchanged = input_hash != 0
+                && fs::read(input)
+                    .map(|bytes| fnv1a(&bytes) == input_hash)
+                    .unwrap_or(false);
+            let artifacts_ok = input_unchanged
+                && dir
+                    .as_ref()
+                    .map(|d| {
+                        // 仅校对（无导出）不产文件，视为有效。
+                        if !job.export_epub && job.formats.is_empty() {
+                            return true;
+                        }
+                        // NG-090：Done 与其他状态同一内容标准——绑定身份与产物摘要。
+                        done_artifacts_bound(d, &job.formats, &file, input_hash, epub_hash)
+                    })
+                    .unwrap_or(false);
             if artifacts_ok {
                 let b = books.borrow();
                 reports.push(BatchReport {
@@ -280,7 +287,7 @@ pub fn run_controlled_with_hooks(
             }
             books.borrow_mut()[i] = BookProgress {
                 file: file.clone(),
-                message: "已完成产物缺失，将重新处理".into(),
+                message: "已完成产物缺失或输入已变化，将重新处理".into(),
                 ..BookProgress::default()
             };
         }
@@ -369,6 +376,7 @@ pub fn run_controlled_with_hooks(
             if state.input_hash != 0 {
                 b[i].input_hash = state.input_hash;
                 b[i].input_size = state.input_size;
+                b[i].input_mtime = state.input_mtime;
             }
         }
         persist(&books.borrow());
@@ -397,18 +405,16 @@ pub fn run_controlled_with_hooks(
                 if state.input_hash != 0 {
                     b[i].input_hash = state.input_hash;
                     b[i].input_size = state.input_size;
+                    b[i].input_mtime = state.input_mtime;
                 }
             }
             persist(&books.borrow());
         }
         match result {
             Ok((chapters, message)) => {
-                // NG-090：记录已验证 EPUB 内容摘要，Done 续跑据此绑定内容。
-                let epub_hash = state
-                    .dir
-                    .as_ref()
-                    .and_then(|d| content_hash(&d.join("book.epub")))
-                    .unwrap_or(0);
+                // NG-090/095：记录验证时绑定的 EPUB 内容摘要（非事后重读磁盘），
+                // Done 续跑据此绑定内容，制作期间被替换的 EPUB 不会被认证为正确。
+                let epub_hash = state.publish.verified_hash("book.epub").unwrap_or(0);
                 {
                     let mut b = books.borrow_mut();
                     b[i].stage = BookStage::Done;
@@ -475,6 +481,8 @@ struct BookState {
     /// 供调用方落盘，确保备用读取路径也有版本依据。
     input_hash: u64,
     input_size: u64,
+    /// NG-094：备用读取路径同步记录修改时间，三项输入版本元数据完整。
+    input_mtime: u64,
 }
 
 /// 一次尝试：未完成的阶段才执行。读取/解码/整理只做一次；输出目录只分配一次；
@@ -508,6 +516,13 @@ fn attempt_one(
         // 供调用方落盘——备用读取路径同样有版本依据，续跑可校验输入是否变化。
         state.input_hash = fnv1a(&bytes);
         state.input_size = bytes.len() as u64;
+        // NG-094：备用读取路径也同步记录修改时间，三项输入版本元数据完整。
+        state.input_mtime = fs::metadata(input)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
         let normalized = text::normalize_to_lf(&decoded);
         let stem = input
@@ -678,10 +693,14 @@ pub fn write_publication_identity(
         "input_hash": input_hash,
         "files": files,
     });
-    fs::write(
-        dir.join(PUBLICATION_MARKER),
-        serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?,
-    )?;
+    let bytes = serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?;
+    // NG-095：原子落盘（同目录临时文件 + 改名），中途失败不留半份身份标记，
+    // 避免恢复时读到损坏身份而退回弱校验。
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&bytes)?;
+    tmp.persist(dir.join(PUBLICATION_MARKER))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -710,6 +729,12 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
 pub fn content_hash(path: &Path) -> Option<u64> {
     let bytes = fs::read(path).ok()?;
     Some(fnv1a(&bytes))
+}
+
+/// 字节内容 FNV-1a 摘要（NG-095）：在**验证那一刻**对实际回读内容计算摘要并
+/// 绑定，而非发布结束后重读磁盘——避免制作期间被替换的文件被事后认证为正确。
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    fnv1a(bytes)
 }
 
 /// 与 [`collect_inputs`] 相同，但排除当前输出目录及其全部子目录。
@@ -959,6 +984,10 @@ fn done_artifacts_bound(
     input_hash: u64,
     epub_hash: u64,
 ) -> bool {
+    // NG-093：Done 与其他状态同一归属门禁——无本工具输出标记的目录不接管。
+    if !d.join(OUTPUT_MARKER).is_file() {
+        return false;
+    }
     if !artifacts_valid(d, formats) {
         return false;
     }
@@ -2087,7 +2116,13 @@ mod tests {
     /// 另配新目录；原目录不被写入标记。
     #[test]
     fn resume_unmarked_dir_all_states() {
-        for stage in [BookStage::Failed, BookStage::Running, BookStage::Cancelled] {
+        // NG-093：Done 与其他状态同一归属门禁，无标记目录都不接管。
+        for stage in [
+            BookStage::Done,
+            BookStage::Failed,
+            BookStage::Running,
+            BookStage::Cancelled,
+        ] {
             let (reports, out_dir, orig, _tmp) = resume_after_mutation(stage, |d| {
                 fs::remove_file(d.join(OUTPUT_MARKER)).unwrap();
             });
@@ -2160,6 +2195,15 @@ mod tests {
         // 版本与直接读取字节一致。
         let bytes = fs::read(&a).unwrap();
         assert_eq!(state.input_hash, fnv1a(&bytes));
+        // NG-094：备用读取也同步记录修改时间，三项输入版本元数据完整。
+        let expected_mtime = fs::metadata(&a)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(state.input_mtime, expected_mtime, "备用读取须记录修改时间");
     }
 
     #[test]
