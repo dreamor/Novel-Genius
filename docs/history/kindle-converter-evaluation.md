@@ -1,8 +1,10 @@
-# 04 - Kindle 转换器替代评估（Epub3-Kindle 及开源替代清单）
+# Kindle 转换器替代评估（历史档案）
+
+> **📜 已归档**：评估写入 2026-12-28，结论供当时决策引用；当前状态见 [STATUS](../STATUS.md)。
 
 - **日期**：2026-12-28
 - **性质**：纯评估，未改任何代码。结论供后续决策与验收引用。
-- **认知状态分级**（沿用 [02-工程分析与后续规划](02-工程分析与后续规划.md) 的纪律）：
+- **认知状态分级**（沿用 [history/engineering-plan](engineering-plan.md) 的纪律）：
   - **已核实**：本项目代码/文档实物，或对方仓库源码、README、审计文档原文；
   - **推断**：由已核实事实推出，未经本机实测；
   - **待验证**：需实测、真机或外部平台才能确认。
@@ -20,9 +22,9 @@
 | 转换后强制容器结构复查，格式不符即拒绝发布 | `crates/core/src/kindle.rs` `inspect()`；`calibre.rs` `convert_epub()` |
 | 导出管线：先 `book.epub`，再按 formats 转 `book.mobi`（Dual）/`book-legacy.mobi`（Mobi7）/`book.azw3`（Kf8） | `crates/core/src/publication.rs` |
 | CLI 暴露 `--format mobi(默认双格式)/epub/mobi7/azw3/all` 与 `--converter` | `crates/core/src/bin/ng-book.rs` |
-| kindlegen_v2.9.exe 为 Windows PE，macOS 不能运行（Rosetta 2 也不行） | `docs/01-架构文档.md` §4.2、`docs/02` 开篇、`docs/03` §16 |
-| kindlegen 高级选项（strip/sync/periodical/ASIN）为延后项，「以 Calibre 替代」 | `docs/02` §2.2、§6.3 |
-| Calibre 由用户自备，不随仓库分发；无 Calibre 时优雅失败保留 EPUB | `THIRD_PARTY_NOTICES.md` §4、`docs/02` §2.2 |
+| kindlegen_v2.9.exe 为 Windows PE，macOS 不能运行（Rosetta 2 也不行） | `docs/DESIGN.md` §4.2、`docs/history/engineering-plan.md` 开篇、`docs/reference/txtformat-easypub.md` §16 |
+| kindlegen 高级选项（strip/sync/periodical/ASIN）为延后项，「以 Calibre 替代」 | `docs/history/engineering-plan.md` §2.2、§6.3 |
+| Calibre 由用户自备，不随仓库分发；无 Calibre 时优雅失败保留 EPUB | `THIRD_PARTY_NOTICES.md` §4、`docs/history/engineering-plan.md` §2.2 |
 
 **因此真正的问题是：Epub3-Kindle 能否替换 Calibre 桥接层**（即现在 kindlegen 的替代者），而不是替换一个本项目从未调用的 kindlegen。Epub3-Kindle README 中「改名成 kindlegen.exe 顶替老脚本」的玩法对本项目无意义。
 
@@ -30,13 +32,13 @@
 
 **是。** EasyPub（Windows 版）的 MOBI 输出走其随附 kindlegen v2.9：
 
-- `config.xml`：`kindlegenexe = kindlegen_v2.9.exe`、`kindlegencompress = 1`、`kindlegenoption` 空（`docs/03` §12 配置对照表）；
-- 随附 `bin/kindlegen_v2.9.exe`（7.9 MB，Windows PE）（`docs/03` §16）；
-- 两份 MOBI 样本 EXTH 204/205/206 = 200/2/9，与 kindlegen v2.9 生成器元数据吻合（`docs/03` §14.2）。
+- `config.xml`：`kindlegenexe = kindlegen_v2.9.exe`、`kindlegencompress = 1`、`kindlegenoption` 空（`docs/reference/txtformat-easypub.md` §12 配置对照表）；
+- 随附 `bin/kindlegen_v2.9.exe`（7.9 MB，Windows PE）（`docs/reference/txtformat-easypub.md` §16）；
+- 两份 MOBI 样本 EXTH 204/205/206 = 200/2/9，与 kindlegen v2.9 生成器元数据吻合（`docs/reference/txtformat-easypub.md` §14.2）。
 
 **分工**：EasyPub 自己做 EPUB2 打包（DotNetZip 推断），kindlegen 只承担 EPUB→MOBI 一步。这也解释了本项目的对齐策略：EPUB2 打包对齐 EasyPub，MOBI 桥接另选原生方案。
 
-**证据边界**（`docs/03` §16 原文）：未捕获 EasyPub 实际调用 kindlegen 的进程命令行；`mobistrip/mobisync/mobiperiodical` 不能直接翻译成 `-strip/-sync/-periodical`；压缩开关映射与 `kindlegenoption` 透传方式均未证实。
+**证据边界**（`docs/reference/txtformat-easypub.md` §16 原文）：未捕获 EasyPub 实际调用 kindlegen 的进程命令行；`mobistrip/mobisync/mobiperiodical` 不能直接翻译成 `-strip/-sync/-periodical`；压缩开关映射与 `kindlegenoption` 透传方式均未证实。
 
 ---
 
@@ -112,7 +114,7 @@ Epub3-Kindle 源码核对（已核实）：
 2. `--output-profile kindle_pw3` 主要影响图片缩放/压缩，对纯文本小说几乎无感；EPUB→Kindle 真正关键的是 `--mobi-file-type`（项目已在用）；
 3. 「格式还原度最高、多数电子书工具的底层引擎」表述过头：Calibre 会大幅重写 HTML/CSS；Epub3-Kindle 的设计目标恰是 kindlegen 级保真并逐条审计。
 
-项目已用 Calibre 9.21.0 实测三格式 + 回转 EPUB（`docs/02` §4.3，2026-12-27），成熟度无需再证。**定位：保留为可选回退（mobi7）与差分对照基线。**
+项目已用 Calibre 9.21.0 实测三格式 + 回转 EPUB（`docs/history/engineering-plan.md` §4.3，2026-12-27），成熟度无需再证。**定位：保留为可选回退（mobi7）与差分对照基线。**
 
 ### 3.2 epub3-kindle（原清单第 2）
 
@@ -143,7 +145,7 @@ Epub3-Kindle 源码核对（已核实）：
 | --- | --- |
 | KindleUnpack | 正确：反向（MOBI/AZW3→EPUB）解包，可作校验补充；本项目已有 `kindle::inspect()` 容器复查，非必需 |
 | pandoc | **输出不了 MOBI/AZW3**，对 Kindle 管线无关；项目已自研 EPUB 写出，亦不需要 pandoc 产 EPUB |
-| epubcheck | 与本项目待办「EPUBCheck 零 error」验收项对应（`docs/02` §2.3，需 Java），值得留用 |
+| epubcheck | 与本项目待办「EPUBCheck 零 error」验收项对应（`docs/history/engineering-plan.md` §2.3，需 Java），值得留用 |
 | Kindle Previewer 内置 kindlegen | 「可以合法使用」表述过宽，见下 |
 
 **Kindle Previewer 的准确边界**：
@@ -173,7 +175,7 @@ Epub3-Kindle 源码核对（已核实）：
 
 1. **零代码冒烟验证**（见 §5）：先用官方 CLI/release 二进制实测，不动仓库代码；
 2. 验证通过后，把 `kindle/calibre.rs` 抽象为转换器接口：epub3-kindle 为默认实现，Calibre 保留为 mobi7 回退（或按决策移除 mobi7 选项）；`inspect()` 复查、临时文件、不覆盖、格式一致才发布的流程不变；
-3. 文档同步：`docs/02` 能力对照表中「以 Calibre 替代」表述更新；「KF7 stub、老设备不支持」写入差分对照边界；`THIRD_PARTY_NOTICES.md` 补 MIT 声明；
+3. 文档同步：`docs/history/engineering-plan.md` 能力对照表中「以 Calibre 替代」表述更新；「KF7 stub、老设备不支持」写入差分对照边界；`THIRD_PARTY_NOTICES.md` 补 MIT 声明；
 4. 若 EPUB2 实测不过：Kindle 管线改喂 EPUB3（`epub3_default`），EPUB2 导出保持不变（对齐 EasyPub 的验收不受影响）。
 
 ---
@@ -208,7 +210,7 @@ Epub3-Kindle 源码核对（已核实）：
 - `crates/core/src/publication.rs`（导出管线与文件名）、`crates/core/src/bin/ng-book.rs`（--format/--converter）
 - `crates/core/src/epub.rs`（epub2_default / epub3_default）
 - `Cargo.toml`（workspace：Apache-2.0、rust-version 1.88、zip 2.4.2、thiserror 2）
-- `docs/01-架构文档.md` §4.2、`docs/02-工程分析与后续规划.md`（开篇边界、§2.2、§2.3、§4.3、§6.3）、`docs/03-两款软件功能文档.md`（§12、§14.2、§16、§17）
+- `docs/DESIGN.md` §4.2、`docs/history/engineering-plan.md`（开篇边界、§2.2、§2.3、§4.3、§6.3）、`docs/reference/txtformat-easypub.md`（§12、§14.2、§16、§17）
 - `THIRD_PARTY_NOTICES.md` §4（Calibre/kindlegen 分发边界）
 
 ### 6.3 待验证汇总（本文所有未闭环项）

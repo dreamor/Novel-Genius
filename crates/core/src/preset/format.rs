@@ -38,7 +38,7 @@ pub struct FormatOptions<'s> {
     /// 单引号还需外侧至少一侧邻接汉字。已是弯引号不重复处理，幂等。
     pub normalize_quotes: bool,
     /// 保守归一连续重复的全角终止标点（。。。→。、！！！→！），仅汉字邻接处；
-    /// 默认关闭、预览确认。语义须老工具差分裁定（docs/05），可能改变强调语气。
+    /// 默认关闭、预览确认。语义须老工具差分裁定（docs/history/completeness-gap-analysis.md），可能改变强调语气。
     pub normalize_punct_runs: bool,
     /// None 保持原样，Some("") 顶格，其他值仅允许半角、全角空格或 Tab。
     pub indent: Option<&'s str>,

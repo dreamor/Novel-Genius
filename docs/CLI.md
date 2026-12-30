@@ -1,6 +1,6 @@
 # CLI 参考
 
-[文档中心](README.md) · `ng-book` · [源文件：`crates/core/src/bin/ng-book.rs`](../crates/core/src/bin/ng-book.rs)
+[项目首页](../README.md) · [安装与运行](INSTALL.md) · `ng-book` · [源文件：`crates/core/src/bin/ng-book.rs`](../crates/core/src/bin/ng-book.rs)
 
 `ng-book` 将单个 TXT / `.ngproj` 或多个 TXT 转换为电子书。源文件只读，单本输出目录和批处理每本书的子目录均要求尚不存在。命令行选项的权威定义是源码中的 `USAGE` 和参数解析逻辑。
 
@@ -157,7 +157,7 @@ Kindle 格式还会按选择生成 MOBI7、双格式 MOBI 或 AZW3。转换失�
 ## 安全边界
 
 - 使用书稿副本进行首次验证，逐项核对预览、章节和报告；不要把 `???` 告警消除等同于已正确。
-- 需要 Calibre 时，安装 [Calibre](https://calibre-ebook.com/download) 或用 `--converter` 指定本机 `ebook-convert`。EPUBCheck 是独立验证步骤，运行方法见 [运行维护手册](RUNBOOK.md#测试与外部工具)。
+- 需要 Calibre 时，安装 [Calibre](https://calibre-ebook.com/download) 或用 `--converter` 指定本机 `ebook-convert`。EPUBCheck 是独立验证步骤，运行方法见 [运行维护手册](RUNBOOK.md#测试与外部工具)，常见问题见 [故障排查 §6](TROUBLESHOOTING.md#6-epub-与-epubcheck)。
 - `--convert-phrases` 只是部分覆盖，不是 OpenCC 级语境消歧；未覆盖的繁简歧义仍须人工核对。
 - 正文 `![描述](路径)` 插图引用使用源文件目录解析相对路径；核心图片类型为 PNG、JPEG、GIF、SVG。缺失、不可读、空文件、格式不支持或无基准目录的引用保留字面文本不丢字，但会在制作前检查阶段阻断成书并列出缺失清单，修正引用或补齐图片后重试。
 - 不将私人书稿、词典或第三方旧工具传入公开示例、测试附件或提交。

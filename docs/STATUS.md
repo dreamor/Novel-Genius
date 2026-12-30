@@ -1,7 +1,7 @@
-# 06 当前完成度与开发待办
+# 当前完成度与开发待办（STATUS）
 
 > **统一维护的当前状态清单**（报告 §9.2 要求）。每项记录：当前状态 / 涉及模块 / 验收要求 / 已有测试 / 尚未验证的环境 / 修复版本。
-> **基线**：`fix/analysis-round7` 分支（第三/四/五/六轮已合并入 main，2026-12-30 更新）。[05-完成度实证差距分析](05-完成度实证差距分析.md) 为历史基线，不再作为待办清单。
+> **基线**：`fix/analysis-round7` 分支（第三/四/五/六轮已合并入 main，2026-12-30 更新）。[history/completeness-gap-analysis.md](history/completeness-gap-analysis.md) 为历史基线，不再作为待办清单。
 > 状态定义：✅ 已完成（本机自动化测试验证）；🟡 部分完成（有明确剩余项）；🔵 待外部验收（本机不能闭合，不计为通过）。
 > 修复版本为短提交哈希；`c3c09c4`/`905217e` 为分支基线已含的前序修复，其余为本分支提交。
 
@@ -83,7 +83,7 @@
 | Kindle 真机验收 | 🔵 | core `kindle.rs` | MOBI7/AZW3 真机阅读排版/目录/封面 | Calibre 三格式门控测试（本机已过） | **Kindle 真机** | 待验收 |
 | Windows 安装器验证 | 🔵 | `scripts/bundle-windows.ps1` | 安装/卸载/升级行为 | 便携 zip/NSIS 构建 | **Windows 实机安装卸载升级** | 待验收 |
 | macOS 签名与公证 | 🔵 | `scripts/bundle-macos.sh` | Developer ID 签名 + 公证 + Gatekeeper | 打包脚本 | **需开发者账号** | 待完成 |
-| 文档更新 | ✅ | README、docs/CLI、docs/RUNBOOK、docs/01、docs/05、本文 | 快捷键表/新 CLI 选项/Windows CI 桌面测试/服务层与状态结构/历史基线标注 | 人工核对 | README 截图未更新（简洁模式/向导）🟡 | 本轮 |
+| 文档更新 | ✅ | README、docs/CLI、docs/RUNBOOK、docs/DESIGN、docs/history、本文 | 快捷键表/新 CLI 选项/Windows CI 桌面测试/服务层与状态结构/历史基线标注 | 人工核对 | README 截图未更新（简洁模式/向导）🟡 | 本轮 |
 | 首个稳定版本发布验收 | 🔵 | 全部 | 上述外部验收项闭合后发布 | — | 全部 🔵 项 | 待验收 |
 
 ## 4b. 第四轮分析修复（NG-016…NG-039，2026-12-29）

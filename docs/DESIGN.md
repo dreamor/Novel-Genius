@@ -1,6 +1,6 @@
-# 01 架构文档
+# 架构设计（DESIGN）
 
-> 本文档由原《01-技术选型与调研报告》《02-GPUI中文输入法接入指南》《03-架构设计与开发规划》《04-macOS跨平台可行性验证》四份文档合并重写而成，是 Novel-Genius 的单一架构参考：记录技术选型依据、实测性能基线、渲染与跨平台方案、中文 IME 接入、工作区与模块架构、统一文档模型与事务、编辑器策略、持久化格式以及许可证边界。文中描述以当前代码现状为准（核心模块一览见 `crates/core/src/lib.rs`）；所有性能数字均为探针实测，**探针基线不等于产品性能承诺**。里程碑、验收清单、风险与后续规划见 [02-工程分析与后续规划.md](02-工程分析与后续规划.md)；老工具（txtFormat V2.10 / EasyPub）的行为规格细节与兼容证据见 [03-两款软件功能文档.md](03-两款软件功能文档.md)。
+> 本文档由原《01-技术选型与调研报告》《02-GPUI中文输入法接入指南》《03-架构设计与开发规划》《04-macOS跨平台可行性验证》四份文档合并重写而成，是 Novel-Genius 的单一架构参考：记录技术选型依据、实测性能基线、渲染与跨平台方案、中文 IME 接入、工作区与模块架构、统一文档模型与事务、编辑器策略、持久化格式以及许可证边界。文中描述以当前代码现状为准（核心模块一览见 `crates/core/src/lib.rs`）；所有性能数字均为探针实测，**探针基线不等于产品性能承诺**。当前完成度与待办见 [STATUS.md](STATUS.md)；工程迭代记录、验收证据与后续规划见 [history/engineering-plan.md](history/engineering-plan.md)；老工具（txtFormat V2.10 / EasyPub）的行为规格与兼容证据见 [reference/txtformat-easypub.md](reference/txtformat-easypub.md)。
 
 ## 目录
 
@@ -23,7 +23,7 @@ Novel-Genius 把两款老牌小说工具——txtFormat 文本校对 V2.10（201
 
 **选型结论（调研日期 2026-12-26）：Rust + GPUI（`gpui-pre =0.3.14` + Arke 补丁，Apache-2.0），放弃 Tauri / WebView2 hybrid 方案。** 平台策略为核心与 UI 从第一天起跨平台：Windows 首发是范围决策而非技术限制，macOS 可行性已实测验证（§2.2）。
 
-老工具的技术画像（EasyPub 为 .NET 4.0 + SmartAssembly 混淆，txtFormat 为 UPX 加壳的 Win32 + AkelEdit 控件）决定了迁移策略：**不做整包反编译移植**，而采用「行为规格重建 + 现成配置/规则迁移 + 定点逆向取证」。业务规则大量以明文配置存在（`config.xml` 分章正则、`remove.txt`/`custreg.txt` 规则库，实测 GB18030/GBK 编码），可直接经导入器迁移；行为对齐靠自研脏文本样本与老工具的黑盒差分。规格细节见 [03-两款软件功能文档.md](03-两款软件功能文档.md)，法律边界见 §8。
+老工具的技术画像（EasyPub 为 .NET 4.0 + SmartAssembly 混淆，txtFormat 为 UPX 加壳的 Win32 + AkelEdit 控件）决定了迁移策略：**不做整包反编译移植**，而采用「行为规格重建 + 现成配置/规则迁移 + 定点逆向取证」。业务规则大量以明文配置存在（`config.xml` 分章正则、`remove.txt`/`custreg.txt` 规则库，实测 GB18030/GBK 编码），可直接经导入器迁移；行为对齐靠自研脏文本样本与老工具的黑盒差分。规格细节见 [reference/txtformat-easypub.md](reference/txtformat-easypub.md)，法律边界见 §8。
 
 ### 1.2 GUI 路线对比：Tauri 2 vs GPUI
 
@@ -309,4 +309,4 @@ app 层 `workflow.rs` 的 `Preview` 携带创建时的 `version`、独立的结�
 
 ---
 
-里程碑、能力验收、风险应对与后续规划统一见 [02-工程分析与后续规划.md](02-工程分析与后续规划.md)；老工具行为规格与兼容证据细节见 [03-两款软件功能文档.md](03-两款软件功能文档.md)。
+里程碑、能力验收、风险应对与后续规划统一见 [history/engineering-plan.md](history/engineering-plan.md)；老工具行为规格与兼容证据细节见 [reference/txtformat-easypub.md](reference/txtformat-easypub.md)。

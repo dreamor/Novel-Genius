@@ -1,7 +1,7 @@
 //! 性能验收回归：仅在提供实书样本后显式运行（release 下计时最有意义）。
 //! cargo test --release -p novel-genius-core --test perf -- --ignored --nocapture
 //! 环境变量 NOVEL_GENIUS_REFERENCE_TXT 指向本地 UTF-8/可解码书稿；只读，不写文件、不输出原文。
-//! 上限刻意宽松（debug 亦可通过）；release 实测远小于此（见 docs/02 §4.5）。
+//! 上限刻意宽松（debug 亦可通过）；release 实测远小于此（见 docs/history/engineering-plan.md §4.5）。
 
 use novel_genius_core::{
     automation, convert, heading,

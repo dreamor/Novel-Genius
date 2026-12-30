@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题 / Security vulnerabilities
+    url: https://github.com/dreamor/Novel-Genius/security/advisories/new
+    about: 请勿通过公开 Issue 报告安全问题，详见 SECURITY.md

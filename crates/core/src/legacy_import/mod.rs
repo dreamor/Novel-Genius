@@ -1,4 +1,4 @@
-//! 老工具配置导入器（规格见 docs/03-两款软件功能文档.md）。
+//! 老工具配置导入器（规格见 docs/reference/txtformat-easypub.md）。
 //!
 //! - [`txtformat`]：custreg.txt（21 条自定义正则，严格三行一组）、remove.txt（字面广告词典）、
 //!   custerr.txt / replace.txt（错字/替换词对，推断格式，预览确认后替换）。

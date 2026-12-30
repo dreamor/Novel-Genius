@@ -4,7 +4,7 @@
 use novel_genius_core::convert::traditional_char_count;
 use novel_genius_core::review::{quick_audit, AuditFinding};
 
-/// 与 docs/03 §5.3 一致的 18 个类别名。
+/// 与 docs/reference/txtformat-easypub.md §5.3 一致的 18 个类别名。
 const LABELS: [&str; 18] = [
     "防和谐间隔符",
     "半角标点符号",
