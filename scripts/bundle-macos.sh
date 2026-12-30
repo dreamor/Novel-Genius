@@ -8,14 +8,33 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 APP="target/NovelGenius.app"
-# 二进制取自实际 Cargo 产物目录（尊重 CARGO_TARGET_DIR），避免自定义产物目录时
-# 误从默认 target/release 复制旧二进制装进新包。
-TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-BIN="$TARGET_DIR/release/novel-genius"
+BIN=""
 
+# 直接从 cargo 构建产物 JSON 取可执行文件真实路径——同时尊重 CARGO_TARGET_DIR、
+# .cargo/config 的 build.target-dir 与 --target triple，避免从默认 target/release
+# 误复制旧二进制装进新包。
 if [[ "${1:-}" != "--no-build" ]]; then
   echo "==> 构建 release（novel-genius-app）…"
-  cargo build --release -p novel-genius-app
+  BIN="$(cargo build --release -p novel-genius-app --message-format=json-render-diagnostics \
+    | python3 -c 'import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    if d.get("reason") == "compiler-artifact" and d.get("executable") \
+            and d.get("target", {}).get("name") == "novel-genius":
+        print(d["executable"])' | tail -1)"
+fi
+
+# --no-build 回退：用 cargo metadata 解析真实产物目录（尊重 config 与环境变量）。
+if [[ -z "$BIN" ]]; then
+  TARGET_DIR="$(cargo metadata --no-deps --format-version=1 \
+    | python3 -c 'import sys, json; print(json.load(sys.stdin)["target_directory"])')"
+  BIN="$TARGET_DIR/release/novel-genius"
 fi
 
 if [[ ! -x "$BIN" ]]; then

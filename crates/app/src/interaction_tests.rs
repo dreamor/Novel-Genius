@@ -1918,10 +1918,16 @@ fn macos_undo_keybinding_predicate_matches(_cx: &mut TestAppContext) {
     let pred = KeyBindingContextPredicate::parse("NovelEditor && os==macos").unwrap();
     let mut mac = KeyContext::new_with_defaults(OperatingSystem::Mac);
     mac.add("NovelEditor");
-    assert!(pred.depth_of(&[mac]).is_some(), "macOS 编辑器上下文须匹配撤销键条件");
+    assert!(
+        pred.depth_of(&[mac]).is_some(),
+        "macOS 编辑器上下文须匹配撤销键条件"
+    );
     let mut linux = KeyContext::new_with_defaults(OperatingSystem::Linux);
     linux.add("NovelEditor");
-    assert!(pred.depth_of(&[linux]).is_none(), "非 macOS 不匹配 os==macos 条件");
+    assert!(
+        pred.depth_of(&[linux]).is_none(),
+        "非 macOS 不匹配 os==macos 条件"
+    );
 }
 
 /// R11：正文编辑器经真实点击取得焦点后，撤销/重做动作须还原文本。键位注册走正式
@@ -1937,7 +1943,10 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
         field::bind_keys(cx);
     });
     // 点击编辑器经真实事件路径取得焦点（焦点节点进入动作投递路径）。
-    cx.simulate_click(gpui::point(gpui::px(50.), gpui::px(50.)), gpui::Modifiers::none());
+    cx.simulate_click(
+        gpui::point(gpui::px(50.), gpui::px(50.)),
+        gpui::Modifiers::none(),
+    );
     cx.run_until_parked();
     // 聚焦后强制重绘一帧，使焦点节点在投递树中注册到编辑器（而非根节点）。
     cx.update(|window, cx| {
@@ -1962,8 +1971,7 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
 fn organize_preview_equals_commit_with_boundary_protection(cx: &mut TestAppContext) {
     let (_g, home) = lock_env();
     let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
-    let mut book =
-        OwnedBook::from_text("第1章\n甲乙\n第2章\n丙丁\n", "书", None, None).unwrap();
+    let mut book = OwnedBook::from_text("第1章\n甲乙\n第2章\n丙丁\n", "书", None, None).unwrap();
     book.chapters[0].body = "甲乙".into(); // 非末章无尾换行，触发边界保护
     let p = Project::from_book(
         book,
@@ -1981,9 +1989,13 @@ fn organize_preview_equals_commit_with_boundary_protection(cx: &mut TestAppConte
     open_book(&view, cx, proj);
     view.update(cx, |v, cx| v.rule_preview(cx));
     cx.run_until_parked();
-    let preview_text =
-        view.update(cx, |v, _| v.preview.as_ref().expect("应有预览").next.to_text());
-    assert!(preview_text.contains("甲乙\n"), "预览须已补边界换行：{preview_text:?}");
+    let preview_text = view.update(cx, |v, _| {
+        v.preview.as_ref().expect("应有预览").next.to_text()
+    });
+    assert!(
+        preview_text.contains("甲乙\n"),
+        "预览须已补边界换行：{preview_text:?}"
+    );
     view.update(cx, |v, cx| v.accept(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {

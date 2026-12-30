@@ -1588,8 +1588,7 @@ mod tests {
         let preset = builtin_presets().iter().find(|p| p.id == 29).unwrap();
         let entry = RuleEntry::from(preset.to_rule());
         // 含不间断空格（U+00A0）的行：执行 trim().is_empty() 视为空白。
-        let book =
-            OwnedBook::from_text("第1章\n正文\n\u{00A0}\n甲\n", "书", None, None).unwrap();
+        let book = OwnedBook::from_text("第1章\n正文\n\u{00A0}\n甲\n", "书", None, None).unwrap();
         let exec = rule_execution_hits(&book, &entry).unwrap();
         assert!(exec >= 1, "不间断空格空白行须计入执行命中：{exec}");
         let regex = entry
@@ -1599,6 +1598,9 @@ mod tests {
             .find_ranges(&book.to_text())
             .unwrap()
             .len();
-        assert!(exec >= regex, "执行命中须不少于正则原始匹配（exec={exec}, regex={regex}）");
+        assert!(
+            exec >= regex,
+            "执行命中须不少于正则原始匹配（exec={exec}, regex={regex}）"
+        );
     }
 }

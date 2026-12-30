@@ -848,14 +848,19 @@ impl AppView {
                 // （删除空白行/空行整理）按实际执行语义计，避免卡片 0 命中却被执行。
                 let n = core::workflow::rule_execution_hits(&book, &entry)?;
                 let text = book.to_text();
-                let first = entry.to_rule().compile()?.find_ranges(&text)?.first().map(|r| {
-                    let ls = text[..r.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                    let le = text[r.end..]
-                        .find('\n')
-                        .map(|p| r.end + p)
-                        .unwrap_or(text.len());
-                    text[ls..le].trim().to_owned()
-                });
+                let first = entry
+                    .to_rule()
+                    .compile()?
+                    .find_ranges(&text)?
+                    .first()
+                    .map(|r| {
+                        let ls = text[..r.start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                        let le = text[r.end..]
+                            .find('\n')
+                            .map(|p| r.end + p)
+                            .unwrap_or(text.len());
+                        text[ls..le].trim().to_owned()
+                    });
                 Ok((n, first))
             },
             move |v, (n, first), cx| {

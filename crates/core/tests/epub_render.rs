@@ -168,7 +168,8 @@ fn verify_rejects_same_text_different_emphasis_range() {
 #[test]
 fn digit_fullwidth_conversion_preserves_url_parens() {
     use novel_genius_core::preset::format::Punctuation;
-    let book = OwnedBook::from_text("第1章\n看9HTTPS://e.test/x(42)乙\n", "书", None, None).unwrap();
+    let book =
+        OwnedBook::from_text("第1章\n看9HTTPS://e.test/x(42)乙\n", "书", None, None).unwrap();
     let plan = Plan {
         digits: Punctuation::Chinese,
         ..Plan::default()

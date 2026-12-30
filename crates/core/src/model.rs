@@ -802,9 +802,13 @@ mod tests {
     /// R11：拖章到另一章的节上，目标子树不被拆散——无关章节不因此错挂。
     #[test]
     fn move_subtree_to_row_preserves_target_subtree() {
-        let mut b =
-            OwnedBook::from_text("第1章\n甲\n第1节\n乙\n第2章\n丙\n第2节\n丁\n", "书", None, None)
-                .unwrap();
+        let mut b = OwnedBook::from_text(
+            "第1章\n甲\n第1节\n乙\n第2章\n丙\n第2节\n丁\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
         // 第1章(0) 第1节(1) 第2章(2) 第2节(3)。把第1章拖到第2节（行3）上：
         // 须落到第2章整棵子树之后，第2节仍属第2章，而非插进第2章/第2节中间。
         b.move_subtree_to_row(0, 3).unwrap();
