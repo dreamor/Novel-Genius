@@ -1894,3 +1894,65 @@ fn cli_mobi7_project_loads_as_mobi7_not_all(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// R11 发布阻断：正式启动的键位注册不得 panic。键位条件用 `==`（GPUI 语法），
+/// 单 `=` 会解析失败并在 `KeyBinding::new` 的 unwrap 处 SIGABRT（窗口打开前崩溃）。
+/// 此测试走真实 bind_keys 路径，而非仅创建 AppView。
+#[gpui::test]
+fn keybindings_register_at_startup_without_panic(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+}
+
+/// R11：键位条件谓词须用 `==`（GPUI 语法）。单 `=` 解析失败正是启动崩溃根因；
+/// `os==macos` 须解析成功并匹配 macOS 编辑器上下文，非 macOS 不匹配（由 ctrl-z 覆盖）。
+#[gpui::test]
+fn macos_undo_keybinding_predicate_matches(_cx: &mut TestAppContext) {
+    use gpui::{KeyBindingContextPredicate, KeyContext, OperatingSystem};
+    assert!(
+        KeyBindingContextPredicate::parse("NovelEditor && os=macos").is_err(),
+        "单 = 写法须解析失败（启动崩溃根因）"
+    );
+    let pred = KeyBindingContextPredicate::parse("NovelEditor && os==macos").unwrap();
+    let mut mac = KeyContext::new_with_defaults(OperatingSystem::Mac);
+    mac.add("NovelEditor");
+    assert!(pred.depth_of(&[mac]).is_some(), "macOS 编辑器上下文须匹配撤销键条件");
+    let mut linux = KeyContext::new_with_defaults(OperatingSystem::Linux);
+    linux.add("NovelEditor");
+    assert!(pred.depth_of(&[linux]).is_none(), "非 macOS 不匹配 os==macos 条件");
+}
+
+/// R11：正文编辑器经真实点击取得焦点后，撤销/重做动作须还原文本。键位注册走正式
+/// 启动路径（bind_keys）；Cmd+Z→Undo 的键位映射由上一谓词测试覆盖，真机按键投递
+/// 属外部验收。此处经焦点投递 Undo/Redo 动作验证本地撤销/重做生效。
+#[gpui::test]
+fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
+    let (editor, cx) = cx.add_window_view(|_window, cx| editor::MultiEditor::new("甲".into(), cx));
+    cx.run_until_parked();
+    // 走正式启动的键位注册路径（单 = 会在此解析失败 panic）。
+    cx.update(|_window, cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+    // 点击编辑器经真实事件路径取得焦点（焦点节点进入动作投递路径）。
+    cx.simulate_click(gpui::point(gpui::px(50.), gpui::px(50.)), gpui::Modifiers::none());
+    cx.run_until_parked();
+    // 聚焦后强制重绘一帧，使焦点节点在投递树中注册到编辑器（而非根节点）。
+    cx.update(|window, cx| {
+        editor.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // 输入一个字符产生撤销快照。
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "字符须输入"));
+    cx.dispatch_action(editor::Undo);
+    cx.run_until_parked();
+    editor.update(cx, |e, _| assert_eq!(e.value(), "甲", "撤销键须还原文本"));
+    cx.dispatch_action(editor::Redo);
+    cx.run_until_parked();
+    editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "重做键须恢复文本"));
+}
