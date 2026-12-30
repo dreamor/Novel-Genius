@@ -419,4 +419,6 @@ pub(crate) struct BatchState {
     pub resume_books: Vec<core::batch::BookProgress>,
     /// NG-058：会话保存失败标志（后台钩子置位），面板持续警告续跑可能不可用。
     pub session_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// R11：字体内嵌启用但读取失败的告警（面板持续展示，不被运行状态覆盖）。
+    pub font_warning: Option<String>,
 }
