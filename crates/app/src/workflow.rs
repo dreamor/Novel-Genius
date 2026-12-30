@@ -860,10 +860,15 @@ impl AppView {
     pub(super) fn find(&mut self, cx: &mut Context<Self>) {
         self.find_inner(None, cx);
     }
-    /// NG-049/069：`resume_after` 指定重查后停靠的位置锚点（章下标, 字节偏移），
-    /// 选取该位置之后的第一处命中。替换当前后以「替换结束位置」为锚点，
-    /// 即使替换文本仍含查找词也继续向后，不反复替换同一处。
-    fn find_inner(&mut self, resume_after: Option<(usize, usize)>, cx: &mut Context<Self>) {
+    /// NG-049/069：`resume_after` 指定重查后停靠的位置锚点（章下标, 实际插入区间），
+    /// 选取插入结束位置之后的第一处命中。替换当前后以「替换结束位置」为锚点，
+    /// 即使替换文本仍含查找词也继续向后，不反复替换同一处。插入区间记入
+    /// `replace_frontier`：末处替换重新引入查询词时停止替换（NG-102）。
+    fn find_inner(
+        &mut self,
+        resume_after: Option<(usize, std::ops::Range<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
         // 查找前先落当前章草稿，保证命中基于最新正文（P0-02）；组字中拒绝。
         if self.edit_mode {
             self.select(self.selected, cx);
@@ -894,6 +899,9 @@ impl AppView {
             move |v, matches, cx| {
                 // P0-02：命中绑定查找时的文档修订，修订变化即视为过期。
                 v.search.revision = Some(revision);
+                // NG-102：记录本次替换实际插入区间，供替换当前判断是否停在末处。
+                v.search.replace_frontier =
+                    resume_after.as_ref().map(|(ch, r)| (*ch, r.start, r.end));
                 v.search.match_count = Some(matches.len());
                 v.search.matches = matches;
                 if v.search.matches.is_empty() {
@@ -901,11 +909,11 @@ impl AppView {
                     return;
                 }
                 let index = match resume_after {
-                    Some((ch, off)) => match v
+                    Some((ch, range)) => match v
                         .search
                         .matches
                         .iter()
-                        .position(|m| (m.chapter, m.range.start) >= (ch, off))
+                        .position(|m| (m.chapter, m.range.start) >= (ch, range.end))
                     {
                         Some(i) => i,
                         None => {
@@ -1009,6 +1017,14 @@ impl AppView {
         let Some(m) = self.search.matches.get(self.search.index).cloned() else {
             return;
         };
+        // NG-102：当前命中落在最近一次替换实际插入的区间内（末处替换重新引入查询词）
+        // 时停止替换，避免对刚插入的内容反复展开；区间之前的真实命中仍可正常替换。
+        if let Some((ch, start, end)) = self.search.replace_frontier {
+            if m.chapter == ch && m.range.start >= start && m.range.start < end {
+                self.report("已到最后一处匹配，替换完成", cx);
+                return;
+            }
+        }
         let r = search_rule(
             self.search_field.read(cx).value(),
             Some(self.replace_field.read(cx).value()),
@@ -1037,8 +1053,8 @@ impl AppView {
                 match l.doc.commit(revision, next) {
                     Ok(true) => {
                         v.committed("已替换当前命中", cx);
-                        // NG-069/085：以实际插入结束坐标为锚点继续向后查找。
-                        v.find_inner(Some((chapter, inserted.end)), cx);
+                        // NG-069/085：以实际插入区间为锚点继续向后查找（NG-102 末处停止）。
+                        v.find_inner(Some((chapter, inserted)), cx);
                     }
                     Ok(false) => v.report("替换结果与原文相同", cx),
                     Err(e) => v.report(e.to_string(), cx),

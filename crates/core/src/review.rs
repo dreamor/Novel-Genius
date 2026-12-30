@@ -892,7 +892,15 @@ pub fn audit_located(text: &str) -> Vec<LocatedAudit> {
 /// 全书可定位审核问题：类别 + 章节下标 + 章内行号（1 起，含标题行）+ 行文本。
 /// 「重复章节名」跨章统计（同名 n 次记 n-1，指向重复出现处）；其余类别逐章扫描。
 pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
+    audit_hits_counted(book).0
+}
+
+/// 与 [`audit_hits`] 同一展开，另返回**受保护结构排除的命中数**（NG-103/104）。
+/// 排除数与命中清单出自同一次逐 span 展开（同一口径），供界面统计
+/// 「结构保护排除」时直接消费，而非用快速审核计数减去命中数（两种口径相减）。
+pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usize) {
     let mut out = Vec::new();
+    let mut protected_excluded = 0usize;
     let mut titles: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     for (ci, c) in book.chapters.iter().enumerate() {
         let heading = c.heading.clone().unwrap_or_default();
@@ -931,6 +939,8 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
                         let (field, range) = field_range(heading_len, line_start, raw, sp.clone());
                         // NG-064：跳过落在资源路径/URL/HTML 内的命中。
                         if field == TextField::Body && in_protected(&range) {
+                            // NG-103/104：同一展开内累计受保护排除数，供同源统计。
+                            protected_excluded += 1;
                             continue;
                         }
                         out.push(AuditHit {
@@ -981,7 +991,7 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
             h.range.as_ref().map(|r| r.start).unwrap_or(0),
         )
     });
-    out
+    (out, protected_excluded)
 }
 
 /// 命中所在字段（NG-021）：标题或正文。界面据此直接取字节区间，
@@ -1522,6 +1532,20 @@ mod tests {
         assert_eq!(hits.len(), 1, "只命中正文逗号，不命中图片路径句号");
         let body = &book.chapters[0].body;
         assert_eq!(&body[hits[0].range.clone().unwrap()], ",");
+    }
+
+    /// NG-103/104：受保护排除数与命中清单出自同一次展开（同一口径）。
+    #[test]
+    fn audit_hits_counted_reports_protected_exclusions() {
+        let book =
+            crate::model::OwnedBook::from_text("第1章\n甲,乙。![图](插图.png)\n", "书", None, None)
+                .unwrap();
+        let (hits, protected) = audit_hits_counted(&book);
+        let half: Vec<_> = hits.iter().filter(|h| h.label == "半角标点符号").collect();
+        assert_eq!(half.len(), 1, "只命中正文逗号");
+        assert_eq!(protected, 1, "图片路径句号计入同源保护排除");
+        // 包装函数与计数版命中一致。
+        assert_eq!(audit_hits(&book).len(), hits.len());
     }
 
     /// NG-079：图片引用整体语法保护——紧邻中文的感叹号 `!` 不被当作半角标点修复。
