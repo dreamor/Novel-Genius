@@ -24,10 +24,10 @@ impl AppView {
             cx,
             move || {
                 let findings = core::review::quick_audit(&book.to_text());
-                let hits = core::review::audit_hits(&book);
-                Ok((findings, hits))
+                let (hits, protected) = core::review::audit_hits_counted(&book);
+                Ok((findings, hits, protected))
             },
-            |v, (findings, hits), cx| {
+            |v, (findings, hits, protected), cx| {
                 v.audit.fixes = core::review::audit_fixes(&findings);
                 v.audit.findings = findings
                     .into_iter()
@@ -51,13 +51,17 @@ impl AppView {
                     .collect();
                 v.audit.hit_page = 0;
                 v.audit_focus = None;
-                let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-                // NG-087：统计与清单同源。loaded 为结构保护过滤后的命中（不再截断）；
-                // 结构保护排除 = 原始检测 - 保护后；已忽略 = 白名单过滤；尚未加载 = 0
-                // （无截断）。不把受保护内容误认为「尚未加载」。
-                v.audit.protected = total.saturating_sub(loaded);
+                // NG-103/104：统计与命中清单同一口径（同一次逐 span 展开）。
+                // 结构保护排除 = 展开时被保护结构跳过的命中数（核心同源返回），
+                // 不再用快速审核计数减去命中数（两种口径相减会把计数单位差异、
+                // 标题/重复章节名差异误算成「结构保护排除」）。
+                // 已忽略 = 保护后命中 - 白名单过滤后；尚未加载 = 0（无截断）。
+                v.audit.protected = protected;
                 v.audit.ignored = loaded.saturating_sub(v.audit.hits.len());
                 v.audit.not_loaded = 0;
+                // 检测总数 = 保护后命中 + 受保护排除，恒等于 待处理+已忽略+保护排除+尚未加载。
+                let total = loaded + protected;
+                v.audit.total = total;
                 v.report(
                     format!(
                         "快速审核：{total} 处检测 · 待处理 {} 处 · 已忽略 {} 处 · 结构保护排除 {} 处（只读，未改正文）",
@@ -409,7 +413,8 @@ impl AppView {
             ))
             .child(row().child(button(cx, "快速审核", has_book, Self::run_audit)));
         if !self.audit.findings.is_empty() {
-            let total: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
+            // NG-103/104：标题总数与命中清单同源（展开总数），等于下方各项之和。
+            let total = self.audit.total;
             col = col.child(note(format!(
                 "共 {total} 处检测 · 待处理 {} 处 · 已忽略 {} 处 · 结构保护排除 {} 处（检测→建议修复→预览）：",
                 self.audit.hits.len(),

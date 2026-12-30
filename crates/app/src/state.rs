@@ -160,6 +160,11 @@ pub(crate) struct SearchState {
     pub last_text: String,
     /// 命中结果所属的文档修订号；正文变动后禁止按旧偏移跳转/替换（NG-002）。
     pub revision: Option<u64>,
+    /// 最近一次逐处替换实际插入的文本区间（章下标, 起始字节, 结束字节）。
+    /// 当前命中落在该插入区间内（替换重新引入查询词的末处）时停止替换，避免对刚
+    /// 插入的内容反复展开（NG-102）；区间之前的真实命中仍可正常替换。
+    /// 重新查找/失效时清空。
+    pub replace_frontier: Option<(usize, usize, usize)>,
 }
 
 impl SearchState {
@@ -172,6 +177,7 @@ impl SearchState {
             current_only: false,
             last_text: String::new(),
             revision: None,
+            replace_frontier: None,
         }
     }
     /// 查询/正则开关变化、文档修订后调用：旧命中立即失效。
@@ -181,6 +187,7 @@ impl SearchState {
         self.index = 0;
         self.page = 0;
         self.revision = None;
+        self.replace_frontier = None;
     }
 }
 
@@ -262,6 +269,9 @@ pub(crate) struct AuditState {
     pub not_loaded: usize,
     /// NG-087：结构保护（图片标记/路径/URL/HTML）排除的命中数。
     pub protected: usize,
+    /// NG-103/104：本次扫描展开的命中总数（含受保护排除），与命中清单同一口径。
+    /// 恒等于 待处理 + 已忽略 + 结构保护排除 + 尚未加载，供统计与面板同源展示。
+    pub total: usize,
     /// 白名单（命中行文本）：扫描时过滤，随项目存档（忽略本书）。
     pub whitelist: Vec<String>,
     /// 长期白名单：跨项目共用，存用户配置目录，启动时加载（报告 §6.2 忽略粒度）。
@@ -278,6 +288,7 @@ impl AuditState {
             ignored: 0,
             not_loaded: 0,
             protected: 0,
+            total: 0,
             whitelist: Vec::new(),
             global_whitelist: storage::load_global_whitelist(),
         }
@@ -290,6 +301,7 @@ impl AuditState {
         self.ignored = 0;
         self.not_loaded = 0;
         self.protected = 0;
+        self.total = 0;
     }
 }
 

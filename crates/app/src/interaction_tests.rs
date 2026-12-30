@@ -1348,6 +1348,52 @@ fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
     );
 }
 
+/// NG-098：桌面相对资源基准按**项目文件目录**解析，绝不依赖进程当前目录，
+/// 也不漂移到源 TXT 目录——与核心 `Project::resource_base` 同一解析。
+#[gpui::test]
+fn desktop_relative_resource_base_resolves_against_project_dir(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 项目目录 P 下有 assets/；源 TXT 在另一目录 books/。
+    let proj_dir = home.path().join("P");
+    let assets = proj_dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("x.png"), b"png").unwrap();
+    let books = home.path().join("books");
+    std::fs::create_dir_all(&books).unwrap();
+    let src = write_book(&books, "书.txt", "第1章\n![图](x.png)\n");
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        Some(src.as_path()),
+    );
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    // 手动设置相对资源基准 "assets"：须解析到项目目录 P/assets。
+    view.update(cx, |v, _| {
+        v.export.resource_base = Some(std::path::PathBuf::from("assets"));
+        let base = v.image_base().expect("相对基准须可解析");
+        assert_eq!(
+            std::fs::canonicalize(&base).unwrap(),
+            std::fs::canonicalize(&assets).unwrap(),
+            "相对资源基准须按项目目录解析（NG-098），得到 {base:?}"
+        );
+        assert_ne!(
+            std::fs::canonicalize(&base).unwrap(),
+            std::fs::canonicalize(&books).unwrap(),
+            "不得漂移到源 TXT 目录"
+        );
+    });
+}
+
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
 #[gpui::test]
 fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
@@ -1358,7 +1404,7 @@ fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.run_audit(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
-        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        let total = v.audit.total;
         assert_eq!(
             total,
             v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
@@ -1367,7 +1413,7 @@ fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
     });
     view.update(cx, |v, cx| v.ignore_audit_hit(0, cx));
     view.update(cx, |v, _| {
-        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        let total = v.audit.total;
         assert_eq!(v.audit.ignored, 1);
         assert_eq!(
             total,
@@ -1445,6 +1491,43 @@ fn regex_capture_replace_advances_by_actual_inserted(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-102：替换最后一处命中且替换文本仍含查询词时停止，不对刚插入内容反复展开。
+#[gpui::test]
+fn replace_last_with_query_in_replacement_stops(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "末处.txt", "第1章\n甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "甲乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.search.matches.len(), 2);
+        v.search.index = 1; // 跳到最后一处
+    });
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲乙\n"
+        );
+    });
+    // 再次替换须停止：当前命中是刚插入的「甲」，不得继续展开成「甲乙乙…」。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲乙\n",
+            "末处替换后须停止，不反复展开（NG-102）"
+        );
+    });
+}
+
 /// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
 #[gpui::test]
 fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
@@ -1459,7 +1542,7 @@ fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.run_audit(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
-        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        let total = v.audit.total;
         assert_eq!(total, 1002);
         assert_eq!(v.audit.ignored, 0, "未忽略任何项");
         // NG-087：不再截断，全部加载；无「尚未加载」误报。
@@ -1469,6 +1552,46 @@ fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
         assert_eq!(
             total,
             v.audit.hits.len() + v.audit.ignored + v.audit.protected
+        );
+    });
+}
+
+/// NG-103/104：审核统计与命中清单同一口径（同一次逐 span 展开）。
+/// 半角标点按行计数（快速审核）与按出现展开（命中清单）口径不同，且图片路径句号
+/// 受保护排除——「结构保护排除」须取同源展开的排除数，而非两种口径相减。
+#[gpui::test]
+fn audit_stats_same_source_as_span_expansion(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 行内多处半角逗号（按行计 1、展开计多）+ 图片路径句号（受保护）+ 重复章节名。
+    let text = "第1章 起\n甲,乙。![图](插图.png)\n丙,丁,戊。\n第1章 起\n己,庚。\n";
+    let path = write_book(home.path(), "同源.txt", text);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let book = v.loaded.as_ref().unwrap().doc.snapshot();
+        let (hits, protected) = core::review::audit_hits_counted(&book);
+        // 结构保护排除与核心同源展开一致，且确实排除了图片路径句号。
+        assert_eq!(v.audit.protected, protected, "保护排除须取同源展开计数");
+        assert!(protected >= 1, "图片路径句号须计入结构保护排除");
+        // 检测总数 = 保护后命中 + 受保护排除，恒等于各项之和（同一口径）。
+        assert_eq!(v.audit.total, hits.len() + protected);
+        assert_eq!(
+            v.audit.total,
+            v.audit.hits.len() + v.audit.ignored + v.audit.protected + v.audit.not_loaded
+        );
+        // 快速审核按行计数与展开总数不同源：旧「总数-命中数」会漏算保护排除。
+        let findings_sum: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_ne!(
+            findings_sum, v.audit.total,
+            "本例两种口径不同，正是 NG-103/104 要消除的相减误算"
+        );
+        // 旧「快速审核总数 - 命中数」把计数单位差异误算成保护排除（本例 4 ≠ 真实 1）。
+        assert_ne!(
+            v.audit.protected,
+            findings_sum.saturating_sub(hits.len()),
+            "同源保护排除不得等于两种口径相减（NG-103/104 误算）"
         );
     });
 }

@@ -110,6 +110,16 @@ pub(crate) fn protected(line: &str) -> bool {
     TITLE.is_match(line) || crate::heading::is_heading(line)
 }
 
+/// NG-096/101：统一结构保护——若字节位置 `i` 落在受保护结构区间（图片引用语法
+/// 与路径、HTML 标签、URL，见 [`crate::epub::protected_path_ranges`]）内，返回该
+/// 区间结束位置以便整段跳过。排版格式化与审核/词典修复共用同一保护口径。
+fn protected_skip(protected: &[std::ops::Range<usize>], i: usize) -> Option<usize> {
+    protected
+        .iter()
+        .find(|r| r.start <= i && i < r.end)
+        .map(|r| r.end)
+}
+
 // URL 优先，避免把锚点里的 #28783; 解成汉字。
 static ENTITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i:https?:)[!-~]*|[&＆]?[#＃]([0-9]{1,7})[;；]").unwrap());
@@ -120,14 +130,19 @@ fn decode<'a>(body: &'a str, counts: &mut FormatCounts) -> Cow<'a, str> {
     }
     let mut out = String::new();
     let mut start = 0;
+    // NG-096：实体解码也保护图片路径/HTML/URL，结构内的实体不展开。
+    let protected = crate::epub::protected_path_ranges(body);
     for cap in ENTITY.captures_iter(body) {
+        let m = cap.get(0).unwrap();
+        if protected_skip(&protected, m.start()).is_some() {
+            continue;
+        }
         if let Some(ch) = cap
             .get(1)
             .and_then(|m| m.as_str().parse().ok())
             .and_then(char::from_u32)
             .filter(|&c| han(c))
         {
-            let m = cap.get(0).unwrap();
             counts.decoded += 1;
             counts.entity_delta += 1 - m.as_str().chars().count() as i64;
             out.push_str(&body[start..m.start()]);
@@ -224,11 +239,16 @@ fn url_span(rest: &str) -> Option<usize> {
 /// 双引号按出现顺序交替配对，候选数为奇数时整行不动（无法判定哪一处落单）；
 /// 单引号逐对检查外侧（开引号之前、闭引号之后）至少一侧邻接汉字，纯英文语境不动。
 /// 弯引号不在候选内，重复执行为幂等。
-fn quote_plan(body: &str) -> Vec<(usize, char)> {
+fn quote_plan(body: &str, protected: &[std::ops::Range<usize>]) -> Vec<(usize, char)> {
     let mut doubles = Vec::new();
     let mut singles: Vec<(usize, Option<char>, Option<char>)> = Vec::new();
     let mut i = 0;
     while i < body.len() {
+        // NG-096：图片引用/HTML/URL 内的直引号不参与配对（与主扫描同一保护）。
+        if let Some(skip) = protected_skip(protected, i) {
+            i = skip;
+            continue;
+        }
         let rest = &body[i..];
         if let Some(skip) = url_span(rest) {
             i += skip;
@@ -395,14 +415,21 @@ impl FormatOptions<'_> {
         {
             return;
         }
+        // NG-096/101：与审核/词典修复同一结构保护口径（图片路径/HTML/URL）。
+        let protected = crate::epub::protected_path_ranges(body);
         let quotes = if self.normalize_quotes {
-            quote_plan(body)
+            quote_plan(body, &protected)
         } else {
             Vec::new()
         };
         counts.quotes += quotes.len();
         let mut i = 0;
         while i < body.len() {
+            // 受保护结构整段跳过：图片引用语法与路径、HTML 标签、URL 不改写。
+            if let Some(skip) = protected_skip(&protected, i) {
+                i = skip;
+                continue;
+            }
             let rest = &body[i..];
             let c = rest.chars().next().unwrap();
             let mut end = i + c.len_utf8();
