@@ -260,6 +260,8 @@ pub(crate) struct AuditState {
     pub ignored: usize,
     /// NG-070：超出每类加载上限尚未加载的命中数（非用户忽略）。
     pub not_loaded: usize,
+    /// NG-087：结构保护（图片标记/路径/URL/HTML）排除的命中数。
+    pub protected: usize,
     /// 白名单（命中行文本）：扫描时过滤，随项目存档（忽略本书）。
     pub whitelist: Vec<String>,
     /// 长期白名单：跨项目共用，存用户配置目录，启动时加载（报告 §6.2 忽略粒度）。
@@ -275,6 +277,7 @@ impl AuditState {
             hit_page: 0,
             ignored: 0,
             not_loaded: 0,
+            protected: 0,
             whitelist: Vec::new(),
             global_whitelist: storage::load_global_whitelist(),
         }
@@ -286,6 +289,7 @@ impl AuditState {
         self.hit_page = 0;
         self.ignored = 0;
         self.not_loaded = 0;
+        self.protected = 0;
     }
 }
 

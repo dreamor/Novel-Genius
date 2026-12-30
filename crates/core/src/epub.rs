@@ -212,9 +212,10 @@ pub fn rewrite_image_refs(body: &str, map: &std::collections::HashMap<String, St
 /// 受保护的结构化内容：图片引用、HTML 标签、URL（NG-040）。
 /// 正文文本整理（简繁/词对/拼音等）只作用于这些结构之外的普通文本。
 static PROTECTED_SPAN: LazyLock<Regex> = LazyLock::new(|| {
-    // NG-068：URL 仅匹配 ASCII URL 字符（排除 Markdown 结构字符 ! [ ( ] ) 与
-    // 空白/中文），避免吞掉紧随的图片引用或后续中文正文。图片引用优先匹配。
-    Regex::new(r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|https?://[A-Za-z0-9._~:/?#@$&'*+,;=%-]+")
+    // NG-068/084：URL 允许内部中文（路径/查询参数），但止于空白、Markdown 结构
+    // 字符（! [ ] ( )）与中文句读（。，、；：！？「」『』），避免吞并后续图片
+    // 引用或正文，也不误改中文 URL 本身。图片引用优先匹配。
+    Regex::new(r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|https?://[^\s!\[\]\(\)）。，、；：！？「」『』]+")
         .unwrap()
 });
 
@@ -245,14 +246,20 @@ pub fn transform_preserving_structure(body: &str, f: impl Fn(&str) -> String) ->
     out
 }
 
-/// NG-064：返回正文中受保护结构的字节区间——图片引用的**路径**部分、URL、
-/// HTML 标签。审核/词典修复据此跳过落在资源路径内的命中，避免把「插图.png」
-/// 的扩展名句号改成中文句号。图片 alt 不在保护之列（可转换）。
+/// NG-064/079：返回正文中受保护结构的字节区间——图片引用的**整体语法标记与
+/// 路径**（`![`、`](路径)`，仅 alt 描述可改）、URL、HTML 标签。审核/词典修复
+/// 据此跳过落在这些区间内的命中，避免把感叹号 `!` 改成 `！` 致图片引用失效、
+/// 或把「插图.png」扩展名句号改全角。图片 alt 不在保护之列（可转换）。
 pub fn protected_path_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     for m in PROTECTED_SPAN.captures_iter(body) {
         match (m.get(1), m.get(2)) {
-            (Some(_alt), Some(path)) => out.push(path.start()..path.end()),
+            (Some(alt), Some(_path)) => {
+                let whole = m.get(0).expect("必有整体匹配");
+                // `![` 前缀与 `](路径)` 后缀整体保护，alt 区间开放。
+                out.push(whole.start()..alt.start());
+                out.push(alt.end()..whole.end());
+            }
             _ => {
                 let w = m.get(0).expect("必有整体匹配");
                 out.push(w.start()..w.end());
@@ -1033,6 +1040,18 @@ mod tests {
         let body2 = "https://example.org/。他出门了。";
         let out2 = transform_preserving_structure(body2, crate::convert::to_traditional);
         assert!(out2.contains("他出門了。"), "URL 后中文正文须转换：{out2}");
+    }
+
+    /// NG-084：中文 URL（路径/查询参数）整体保护，不被简繁转换误改。
+    #[test]
+    fn chinese_url_preserved_by_transform() {
+        let body = "https://example.com/图?书名=出门";
+        let out = transform_preserving_structure(body, crate::convert::to_traditional);
+        assert_eq!(out, body, "中文 URL 须整体保留：{out}");
+        let body2 = "https://example.com/图。他出门了。";
+        let out2 = transform_preserving_structure(body2, crate::convert::to_traditional);
+        assert!(out2.contains("https://example.com/图。"), "{out2}");
+        assert!(out2.contains("他出門了。"), "{out2}");
     }
 
     /// NG-040：文本变换保护图片路径/URL/HTML，alt 与普通正文可转换。

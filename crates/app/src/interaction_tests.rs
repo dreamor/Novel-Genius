@@ -1404,11 +1404,13 @@ fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
         let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
         assert_eq!(total, 1002);
         assert_eq!(v.audit.ignored, 0, "未忽略任何项");
-        assert_eq!(v.audit.not_loaded, 2, "超出上限 2 项尚未加载");
-        assert_eq!(v.audit.hits.len(), 1000);
+        // NG-087：不再截断，全部加载；无「尚未加载」误报。
+        assert_eq!(v.audit.not_loaded, 0);
+        assert_eq!(v.audit.protected, 0);
+        assert_eq!(v.audit.hits.len(), 1002);
         assert_eq!(
             total,
-            v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
+            v.audit.hits.len() + v.audit.ignored + v.audit.protected
         );
     });
 }

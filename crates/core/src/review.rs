@@ -593,14 +593,16 @@ struct Tally {
     last_line: usize,
 }
 
-const MAX_HITS_PER_LABEL: usize = 1000;
+/// NG-087：不再按行截断命中（行文本已 Arc 共享，内存有界），使统计与问题
+/// 清单同源；保留常量仅供说明，实际不截断。
+const MAX_HITS_PER_LABEL: usize = usize::MAX;
 
 impl Tally {
     fn hit(&mut self, line_no: usize, line: &str) {
         self.add(1, line_no, line);
     }
 
-    /// 累加 n 次命中；命中行每行至多一条、每类至多 [`MAX_HITS_PER_LABEL`] 条。
+    /// 累加 n 次命中；命中行每行至多一条（去重），不按数量截断（NG-087）。
     fn add(&mut self, n: usize, line_no: usize, line: &str) {
         if n == 0 {
             return;
@@ -1520,6 +1522,23 @@ mod tests {
         assert_eq!(hits.len(), 1, "只命中正文逗号，不命中图片路径句号");
         let body = &book.chapters[0].body;
         assert_eq!(&body[hits[0].range.clone().unwrap()], ",");
+    }
+
+    /// NG-079：图片引用整体语法保护——紧邻中文的感叹号 `!` 不被当作半角标点修复。
+    #[test]
+    fn audit_protects_image_markup_bang() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章\n见图![示意](插图.png)\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let hits: Vec<_> = audit_hits(&book)
+            .into_iter()
+            .filter(|h| h.label == "半角标点符号")
+            .collect();
+        assert!(hits.is_empty(), "图片标记 ! 与路径句号均须保护：{hits:?}");
     }
 
     /// NG-021：审阅词命中同样给出正文字段绝对区间。
