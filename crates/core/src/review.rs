@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
@@ -899,6 +899,10 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
         let starts = line_byte_starts(&text);
         let raws: Vec<&str> = text.split('\n').collect();
         let (tallies, heading_lines) = scan(&text);
+        // NG-064：正文受保护结构（图片路径/URL/HTML）区间，落在其中的命中不报告/修复。
+        let protected = crate::epub::protected_path_ranges(&c.body);
+        let in_protected =
+            |r: &Range<usize>| protected.iter().any(|p| r.start < p.end && p.start < r.end);
         for (i, t) in tallies.iter().enumerate() {
             if LABELS[i] == "重复章节名" {
                 continue; // 跨章统一统计
@@ -906,6 +910,8 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
             for (ln, txt) in &t.hits {
                 let raw = raws.get(ln - 1).copied().unwrap_or("");
                 let line_start = starts.get(ln - 1).copied().unwrap_or(0);
+                // NG-061：同一行命中共用一份行文本（Arc），避免逐命中复制整行。
+                let shared: Arc<str> = Arc::from(txt.as_str());
                 // NG-023：同一行多处同类命中全部展开，供同类修复全覆盖。
                 let spans = locate_all(LABELS[i], txt);
                 if spans.is_empty() {
@@ -914,19 +920,23 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
                         chapter: ci,
                         line: *ln,
                         span: None,
-                        text: txt.clone(),
+                        text: shared.clone(),
                         field: TextField::Body,
                         range: None,
                     });
                 } else {
                     for sp in spans {
                         let (field, range) = field_range(heading_len, line_start, raw, sp.clone());
+                        // NG-064：跳过落在资源路径/URL/HTML 内的命中。
+                        if field == TextField::Body && in_protected(&range) {
+                            continue;
+                        }
                         out.push(AuditHit {
                             label: LABELS[i],
                             chapter: ci,
                             line: *ln,
                             span: Some(sp),
-                            text: txt.clone(),
+                            text: shared.clone(),
                             field,
                             range: Some(range),
                         });
@@ -955,7 +965,7 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
                 label: "重复章节名",
                 chapter: ci,
                 line: ln,
-                text: title.clone(),
+                text: Arc::from(title.as_str()),
                 span: Some(span),
                 field,
                 range: Some(range),
@@ -987,7 +997,8 @@ pub struct AuditHit {
     pub chapter: usize,
     /// 章内「标题+正文」拼接文本的 1 起物理行号，仅用于展示/滚动。
     pub line: usize,
-    pub text: String,
+    /// NG-061：行文本以 Arc 共享，同一行多处命中复用一份，避免平方级内存。
+    pub text: Arc<str>,
     /// 问题在 `text`（trim 后行文本）内的字节范围；无法精确定位的类别为 None。
     pub span: Option<Range<usize>>,
     /// 命中所在字段（NG-021）。
@@ -1161,7 +1172,8 @@ pub struct TermHit {
     pub term: String,
     pub chapter: usize,
     pub line: usize,
-    pub text: String,
+    /// NG-061：行文本以 Arc 共享，同一行多处命中复用一份。
+    pub text: Arc<str>,
     pub span: Range<usize>,
     /// 命中所在字段（NG-021）。
     pub field: TextField,
@@ -1203,6 +1215,7 @@ pub fn term_hits(book: &crate::model::OwnedBook, terms: &[String]) -> crate::Res
                 continue;
             }
             let line_start = starts.get(ln0).copied().unwrap_or(0);
+            let shared: Arc<str> = Arc::from(line);
             for m in re.find_iter(line) {
                 let span = m.start()..m.end();
                 let (field, range) = field_range(heading_len, line_start, raw, span.clone());
@@ -1210,7 +1223,7 @@ pub fn term_hits(book: &crate::model::OwnedBook, terms: &[String]) -> crate::Res
                     term: m.as_str().to_owned(),
                     chapter: ci,
                     line: ln0 + 1,
-                    text: line.to_owned(),
+                    text: shared.clone(),
                     span,
                     field,
                     range,
@@ -1474,6 +1487,43 @@ mod tests {
         let findings = quick_audit(&book.to_text());
         let half = findings.iter().find(|f| f.label == "半角标点符号").unwrap();
         assert_eq!(half.count, 2);
+    }
+
+    /// NG-061：同一行多处命中共用一份行文本 Arc，内存不随命中数平方增长。
+    #[test]
+    fn audit_hits_share_line_text_arc() {
+        let line = "龍".repeat(200);
+        let text = format!("第1章\n{line}\n");
+        let book = crate::model::OwnedBook::from_text(&text, "书", None, None).unwrap();
+        let hits: Vec<_> = audit_hits(&book)
+            .into_iter()
+            .filter(|h| h.label == "繁体字")
+            .collect();
+        assert!(hits.len() >= 100);
+        let first = &hits[0].text;
+        assert!(
+            hits.iter().all(|h| std::sync::Arc::ptr_eq(&h.text, first)),
+            "同一行命中须共享文本"
+        );
+    }
+
+    /// NG-064：审核跳过图片路径内的半角句号，修复不改扩展名。
+    #[test]
+    fn audit_skips_half_punct_inside_image_path() {
+        let book = crate::model::OwnedBook::from_text(
+            "第1章\n甲,乙。![图](插图.png)\n",
+            "书",
+            None,
+            None,
+        )
+        .unwrap();
+        let hits: Vec<_> = audit_hits(&book)
+            .into_iter()
+            .filter(|h| h.label == "半角标点符号")
+            .collect();
+        assert_eq!(hits.len(), 1, "只命中正文逗号，不命中图片路径句号");
+        let body = &book.chapters[0].body;
+        assert_eq!(&body[hits[0].range.clone().unwrap()], ",");
     }
 
     /// NG-021：审阅词命中同样给出正文字段绝对区间。

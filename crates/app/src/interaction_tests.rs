@@ -1264,6 +1264,27 @@ fn replace_third_of_four_stays_at_next(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-064：同类半角标点修复保护图片扩展名，不改「插图.png」的句号。
+#[gpui::test]
+fn audit_fix_kind_preserves_image_extension(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "图片.txt", "第1章\n甲,乙。![图](插图.png)\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.fix_audit_kind("半角标点符号", cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let body = &v.loaded.as_ref().unwrap().doc.book().chapters[0].body;
+        assert!(body.contains("甲，乙。"), "正文逗号转全角：{body}");
+        assert!(body.contains("![图](插图.png)"), "图片扩展名不得改：{body}");
+        assert!(!body.contains("插图。png"), "{body}");
+    });
+}
+
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
 #[gpui::test]
 fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
