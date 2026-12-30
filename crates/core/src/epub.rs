@@ -272,6 +272,21 @@ pub fn protected_path_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// NG-096/101（§8.2 区域模型）：图片引用的**整体**字节区间（`![alt](路径)` 全段）。
+/// 与 [`protected_path_ranges`] 区别：alt 描述允许字符转换（简繁/标点），但整段
+/// 禁止**结构性**变换——分句插换行、段落拆分等会切断 `![…](…)` 语法致图片失效。
+/// 排版引擎据此禁止在图片引用内部插入换行/拆段。
+pub fn image_ref_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    for m in PROTECTED_SPAN.captures_iter(body) {
+        if m.get(1).is_some() && m.get(2).is_some() {
+            let whole = m.get(0).expect("必有整体匹配");
+            out.push(whole.start()..whole.end());
+        }
+    }
+    out
+}
+
 /// 把一行正文渲染为 XHTML 片段：文本经 XML 转义，已解析的插图引用替换为 `<img>`，
 /// 未解析的引用保留字面（转义后），绝不丢字。
 /// 行内解析段：文本（待转义）、已解析插图、白名单成对标签、换行。

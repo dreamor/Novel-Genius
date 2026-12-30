@@ -417,6 +417,10 @@ impl FormatOptions<'_> {
         }
         // NG-096/101：与审核/词典修复同一结构保护口径（图片路径/HTML/URL）。
         let protected = crate::epub::protected_path_ranges(body);
+        // §8.2：图片引用整段禁止结构性变换（分句插换行/拆段）。alt 可字符转换，
+        // 但在其内部插换行会切断 `![…](…)` 语法致图片失效（NG-096/097）。
+        let structure_locked = crate::epub::image_ref_ranges(body);
+        let in_structure = |pos: usize| structure_locked.iter().any(|r| r.start <= pos && pos < r.end);
         let quotes = if self.normalize_quotes {
             quote_plan(body, &protected)
         } else {
@@ -530,7 +534,7 @@ impl FormatOptions<'_> {
                 if new != c {
                     edits.push(Edit::new(base + i, base + end, new.to_string()));
                 }
-                if self.split_sentences && (new == '。' || c == '。') {
+                if self.split_sentences && (new == '。' || c == '。') && !in_structure(i) {
                     // 句末闭引号留在上一段。计划转为闭引号的直引号同样处理，
                     // 并在此发出其转换编辑（主循环随后跳过这些位置，不会重复）。
                     let mut stop = end;
