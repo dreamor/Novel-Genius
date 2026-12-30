@@ -885,6 +885,32 @@ fn run(mut opts: Options) -> Result<()> {
     )?;
     // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
     options.image_base = Some(resource_base.clone());
+    // NG-060：CLI 复用桌面同一制作前检查（service::preflight）——阻断错误拒绝
+    // 成书，风险项打印告警，统一所有成书入口的检查口径。
+    let risky_rules = library
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
+        .count()
+        + usize::from(library.literals_enabled && !library.literals.is_empty());
+    let checks = service::preflight(service::PreflightInput {
+        book: &outcome.book,
+        image_base: options.image_base.as_deref(),
+        dir,
+        formats: opts.formats,
+        converter: opts.converter.as_deref(),
+        epub_version: options.version,
+        font_missing: false,
+        risky_rules,
+    });
+    for (level, msg) in &checks {
+        if *level == 2 {
+            return Err(Error::Book(format!("制作前检查阻断：{msg}")));
+        }
+        if *level == 1 {
+            eprintln!("制作前检查注意：{msg}");
+        }
+    }
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
     if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");

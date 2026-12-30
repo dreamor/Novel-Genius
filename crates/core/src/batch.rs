@@ -1531,7 +1531,11 @@ mod tests {
             &hooks,
             |i, _, f| seen.push((i, f.to_owned())),
         );
-        assert_eq!(seen, vec![(0, a.display().to_string())], "Failed 状态须重处理");
+        assert_eq!(
+            seen,
+            vec![(0, a.display().to_string())],
+            "Failed 状态须重处理"
+        );
         assert!(reports[0].ok);
         let complete = fs::read_dir(&out_dir)
             .unwrap()

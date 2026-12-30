@@ -772,7 +772,9 @@ mod tests {
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("out");
-        outcome.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
         // 进度未保存（epub_done=false），但磁盘已有有效 EPUB。
         let mut prog = PublishProgress::default();
         prog.prune_missing_artifacts(&dir, &[], true);

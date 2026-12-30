@@ -1025,7 +1025,10 @@ mod tests {
     fn url_adjacent_image_and_prose_not_swallowed() {
         let body = "https://example.org/![图](插图.png)";
         let out = transform_preserving_structure(body, crate::convert::to_traditional);
-        assert!(out.contains("![圖](插图.png)"), "URL 后图片路径须保护：{out}");
+        assert!(
+            out.contains("![圖](插图.png)"),
+            "URL 后图片路径须保护：{out}"
+        );
         assert!(!out.contains("插圖.png"), "{out}");
         let body2 = "https://example.org/。他出门了。";
         let out2 = transform_preserving_structure(body2, crate::convert::to_traditional);

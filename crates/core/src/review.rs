@@ -1510,13 +1510,9 @@ mod tests {
     /// NG-064：审核跳过图片路径内的半角句号，修复不改扩展名。
     #[test]
     fn audit_skips_half_punct_inside_image_path() {
-        let book = crate::model::OwnedBook::from_text(
-            "第1章\n甲,乙。![图](插图.png)\n",
-            "书",
-            None,
-            None,
-        )
-        .unwrap();
+        let book =
+            crate::model::OwnedBook::from_text("第1章\n甲,乙。![图](插图.png)\n", "书", None, None)
+                .unwrap();
         let hits: Vec<_> = audit_hits(&book)
             .into_iter()
             .filter(|h| h.label == "半角标点符号")
