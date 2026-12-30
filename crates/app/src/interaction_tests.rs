@@ -1406,6 +1406,38 @@ fn replace_current_advances_when_replacement_contains_query(cx: &mut TestAppCont
     });
 }
 
+/// NG-085：正则捕获组替换按实际展开后的结束坐标继续，不重复替换刚插入的内容。
+#[gpui::test]
+fn regex_capture_replace_advances_by_actual_inserted(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "捕获.txt", "第1章\n甲乙和甲乙。\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "(甲乙)");
+    set_field(&replace, cx, "$1$1");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert_eq!(v.search.matches.len(), 2));
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲乙甲乙和甲乙。\n");
+    });
+    // 再次替换应作用于原第二处「甲乙」，而非刚插入的第二个「甲乙」。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲乙甲乙和甲乙甲乙。\n",
+            "须按实际插入结束坐标继续，不重复替换刚插入内容"
+        );
+    });
+}
+
 /// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
 #[gpui::test]
 fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {

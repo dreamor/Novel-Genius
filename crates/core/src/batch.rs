@@ -469,9 +469,15 @@ fn attempt_one(
     if state.outcome.is_none() {
         let flow = workflow.as_ref().map_err(|e| Error::Edit(e.to_string()))?;
         // NG-062：优先使用版本校验时已读取的同一份字节，避免重复读大文件。
+        // NG-083：备用读取路径（首次读取失败）未经版本校验，强制重置已完成
+        // 阶段，绝不复用可能属于旧版本的产物。
         let bytes = match input_bytes {
             Some(b) => b.to_vec(),
-            None => fs::read(input)?,
+            None => {
+                state.publish = Default::default();
+                state.dir = None;
+                fs::read(input)?
+            }
         };
         let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
         let normalized = text::normalize_to_lf(&decoded);

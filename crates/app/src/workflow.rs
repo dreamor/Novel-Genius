@@ -901,12 +901,19 @@ impl AppView {
                     return;
                 }
                 let index = match resume_after {
-                    Some((ch, off)) => v
+                    Some((ch, off)) => match v
                         .search
                         .matches
                         .iter()
                         .position(|m| (m.chapter, m.range.start) >= (ch, off))
-                        .unwrap_or(0),
+                    {
+                        Some(i) => i,
+                        None => {
+                            // NG-085：锚点之后无命中，停在最后一处并提示，不回绕首处。
+                            v.report("已到最后一处匹配", cx);
+                            v.search.matches.len() - 1
+                        }
+                    },
                     None => 0,
                 };
                 v.jump_to_match(index, cx);
@@ -1012,18 +1019,16 @@ impl AppView {
         };
         let snapshot = l.doc.snapshot();
         let revision = l.doc.revision();
-        // NG-069：以「替换结束位置」为锚点继续向后查找——替换文本仍含查找词时
-        // 不反复替换同一处。锚点 = 命中起点 + 替换文本字节长。
-        let replacement_len = self.replace_field.read(cx).value().len();
-        let resume_after = (m.chapter, m.range.start + replacement_len);
+        let chapter = m.chapter;
         self.work(
             "替换中…",
             cx,
             move || {
                 let rule = r?.compile()?;
-                core::search::replace_match(&snapshot, &rule, m.chapter, m.range.clone())
+                // NG-085：返回实际插入文本区间（模板展开后真实长度）。
+                core::search::replace_match_located(&snapshot, &rule, m.chapter, m.range.clone())
             },
-            move |v, next, cx| {
+            move |v, (next, inserted), cx| {
                 let Some(l) = &mut v.loaded else { return };
                 if l.doc.revision() != revision {
                     v.report("文档已变化，未提交旧快照", cx);
@@ -1032,7 +1037,8 @@ impl AppView {
                 match l.doc.commit(revision, next) {
                     Ok(true) => {
                         v.committed("已替换当前命中", cx);
-                        v.find_inner(Some(resume_after), cx);
+                        // NG-069/085：以实际插入结束坐标为锚点继续向后查找。
+                        v.find_inner(Some((chapter, inserted.end)), cx);
                     }
                     Ok(false) => v.report("替换结果与原文相同", cx),
                     Err(e) => v.report(e.to_string(), cx),
