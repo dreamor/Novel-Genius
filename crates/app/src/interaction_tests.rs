@@ -1330,13 +1330,67 @@ fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |v, _| {
         let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded);
         assert!(v.audit.hits.len() >= 2);
     });
     view.update(cx, |v, cx| v.ignore_audit_hit(0, cx));
     view.update(cx, |v, _| {
         let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
         assert_eq!(v.audit.ignored, 1);
-        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded);
+    });
+}
+
+/// NG-069：替换文本仍含查找词时，按替换结束位置继续，不反复替换同一处。
+#[gpui::test]
+fn replace_current_advances_when_replacement_contains_query(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "含词.txt", "第1章\n甲甲甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "甲乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| v.search.index = 2);
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.loaded.as_ref().unwrap().doc.book().chapters[0].body, "甲甲甲乙甲\n");
+    });
+    // 再次替换应作用于原第四处（替换结束位置之后），而非停在原第三处。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲甲乙甲乙\n",
+            "须继续替换下一处而非重复同一处"
+        );
+    });
+}
+
+/// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
+#[gpui::test]
+fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let mut text = String::from("第1章\n");
+    for _ in 0..1002 {
+        text.push_str("甲,乙。\n");
+    }
+    let path = write_book(home.path(), "千行.txt", &text);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(total, 1002);
+        assert_eq!(v.audit.ignored, 0, "未忽略任何项");
+        assert_eq!(v.audit.not_loaded, 2, "超出上限 2 项尚未加载");
+        assert_eq!(v.audit.hits.len(), 1000);
+        assert_eq!(total, v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded);
     });
 }

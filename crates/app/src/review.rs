@@ -33,6 +33,7 @@ impl AppView {
                     .into_iter()
                     .map(|f| (f.label.to_owned(), f.count, f.samples))
                     .collect();
+                let loaded = hits.len();
                 v.audit.hits = hits
                     .into_iter()
                     .filter(|h| {
@@ -51,13 +52,16 @@ impl AppView {
                 v.audit.hit_page = 0;
                 v.audit_focus = None;
                 let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-                // NG-050：分别记录待处理与已忽略，统计与清单一致。
-                v.audit.ignored = total.saturating_sub(v.audit.hits.len());
+                // NG-070：已忽略 = 白名单实际过滤数；尚未加载 = 超出加载上限部分，
+                // 二者区分，不把截断误认为用户忽略。总数 = 待处理 + 已忽略 + 尚未加载。
+                v.audit.ignored = loaded.saturating_sub(v.audit.hits.len());
+                v.audit.not_loaded = total.saturating_sub(loaded);
                 v.report(
                     format!(
-                        "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（只读，未改正文）",
+                        "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处 · 尚未加载 {} 处（只读，未改正文）",
                         v.audit.hits.len(),
-                        v.audit.ignored
+                        v.audit.ignored,
+                        v.audit.not_loaded
                     ),
                     cx,
                 );
@@ -405,9 +409,10 @@ impl AppView {
         if !self.audit.findings.is_empty() {
             let total: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
             col = col.child(note(format!(
-                "共 {total} 处命中 · 待处理 {} 处 · 已忽略 {} 处（检测→建议修复→预览）：",
+                "共 {total} 处命中 · 待处理 {} 处 · 已忽略 {} 处 · 尚未加载 {} 处（检测→建议修复→预览）：",
                 self.audit.hits.len(),
-                self.audit.ignored
+                self.audit.ignored,
+                self.audit.not_loaded
             )));
             for fix in &self.audit.fixes {
                 let entry = self.audit.findings.iter().find(|(l, _, _)| l == fix.label);
