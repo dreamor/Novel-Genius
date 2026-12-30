@@ -486,6 +486,44 @@ impl PublishProgress {
             verified,
         }
     }
+
+    /// NG-063/066/073：恢复时按磁盘实际产物校验已完成阶段——文件缺失的阶段失效；
+    /// 文件存在且可读的阶段接管为已完成（输入版本已在续跑前校验，产物属当前版本），
+    /// 避免「EPUB 已发布但进度未保存」时重写触发 File exists。适用于所有恢复状态。
+    pub fn prune_missing_artifacts(
+        &mut self,
+        dir: &Path,
+        formats: &[KindleFormat],
+        export_epub: bool,
+    ) {
+        if !dir.is_dir() {
+            *self = Self::default();
+            return;
+        }
+        self.dir_created = true;
+        let exporting = export_epub || !formats.is_empty();
+        if !exporting {
+            return;
+        }
+        self.txt_checked = dir.join("book.txt").is_file();
+        if !self.txt_checked {
+            self.verified.remove("book.txt");
+        }
+        // EPUB 存在且 ZIP 可读才接管；损坏/截断则失效重做。
+        let epub_path = dir.join("book.epub");
+        let epub_ok = epub_path.is_file()
+            && std::fs::File::open(&epub_path)
+                .ok()
+                .and_then(|f| zip::ZipArchive::new(f).ok())
+                .is_some();
+        self.epub_done = epub_ok;
+        if !epub_ok {
+            self.verified.remove("book.epub");
+            self.formats_done.clear();
+        }
+        self.formats_done
+            .retain(|f| dir.join(crate::publication::filename(*f)).is_file());
+    }
 }
 
 impl Outcome {
@@ -721,6 +759,28 @@ mod tests {
             html.contains(r#"<img src="images/img0.png" alt="插图"/>"#),
             "{html}"
         );
+    }
+
+    /// NG-066：磁盘已有有效 EPUB 但进度未保存时，prune 接管为已完成，避免重写
+    /// 触发 File exists；EPUB 缺失/损坏则失效。
+    #[test]
+    fn prune_adopts_existing_valid_epub() {
+        let book = OwnedBook::from_text("第1章 起\n甲\n第2章 承\n乙\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        outcome.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+        // 进度未保存（epub_done=false），但磁盘已有有效 EPUB。
+        let mut prog = PublishProgress::default();
+        prog.prune_missing_artifacts(&dir, &[], true);
+        assert!(prog.epub_done, "有效 EPUB 须接管为已完成");
+        // 删除 EPUB → 失效。
+        fs::remove_file(dir.join("book.epub")).unwrap();
+        prog.prune_missing_artifacts(&dir, &[], true);
+        assert!(!prog.epub_done, "EPUB 缺失须失效");
     }
 
     /// NG-010 回归：资源可读但 EPUB 未生成时，embedded 必须为 0。
