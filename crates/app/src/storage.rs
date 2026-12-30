@@ -1087,40 +1087,20 @@ impl AppView {
     /// 源 TXT 目录（仍存在时），否则退回项目文件所在目录；不因另存项目而漂移。
     pub(super) fn image_base(&self) -> Option<PathBuf> {
         let l = self.loaded.as_ref()?;
-        // 手动重新定位优先（报告 Phase 2）：与核心 Project::resource_base 同语义。
-        if let Some(dir) = &self.export.resource_base {
-            if dir.is_dir() {
-                return Some(dir.clone());
-            }
+        // 无任何锚点（手动基准 / 源路径 / 已保存项目）时没有资源基准。
+        let has_anchor = self.export.resource_base.is_some()
+            || l.source.is_some()
+            || (l.from_project && !self.project.label.is_empty());
+        if !has_anchor {
+            return None;
         }
-        if let Some(source) = l.source.as_deref() {
-            // 相对源路径先按项目目录解析，避免进程工作目录漂移误判资源基准（NG-005）。
-            let resolved = if source.is_relative() && !self.project.label.is_empty() {
-                Path::new(&self.project.label)
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|dir| dir.join(source))
-                    .unwrap_or_else(|| source.to_path_buf())
-            } else {
-                source.to_path_buf()
-            };
-            if let Some(dir) = resolved
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-            {
-                return Some(dir.to_path_buf());
-            }
-        }
-        if l.from_project && !self.project.label.is_empty() {
-            return Some(
-                Path::new(&self.project.label)
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from(".")),
-            );
-        }
-        None
+        // 委托核心统一解析（NG-098）：相对手动基准/源路径一律按项目文件目录解析，
+        // 绝不依赖进程当前目录——桌面、CLI、批处理同一项目得到同一插图基准。
+        Some(core::project::resolve_resource_base(
+            Path::new(&self.project.label),
+            self.export.resource_base.as_deref(),
+            l.source.as_deref(),
+        ))
     }
     pub(super) fn export_options(&self, cx: &App) -> ExportOptions {
         let mut style = match self.export.theme {

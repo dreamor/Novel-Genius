@@ -959,3 +959,52 @@ fn save_as_cross_dir_pins_resource_base() {
         .unwrap();
     assert_eq!(img, png, "跨目录另存后须仍用原图而非同名图");
 }
+
+/// NG-099：跨目录另存固定相对字体路径时基于**项目目录**（非图片资源目录）。
+/// 项目目录与插图基准目录不同时，字体不得漂移到资源目录——与桌面 NG-086 同语义。
+#[test]
+fn save_as_cross_dir_pins_font_to_project_dir_not_image_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 项目目录 P（含 fonts/test.ttf）；源 TXT 在另一目录 books/（插图基准）。
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    fs::write(proj_dir.join("fonts/test.ttf"), b"dummy-font").unwrap();
+    let books = tmp.path().join("books");
+    fs::create_dir_all(&books).unwrap();
+    let src_txt = books.join("书.txt");
+    fs::write(&src_txt, "第1章 起\n你好世界\n").unwrap();
+    let book = OwnedBook::from_text("第1章 起\n你好世界\n", "字体书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        Some(src_txt.as_path()), // 插图基准 = books/，与项目目录 P 不同
+    );
+    // 关闭内嵌避免导出读取/子集化字体；仅验证另存时字体路径的固定基准。
+    p.extras.embed_font = Some(false);
+    p.extras.font_path = Some("fonts/test.ttf".into());
+    let src = proj_dir.join("字体.ngproj");
+    p.save(&src).unwrap();
+    let copies = tmp.path().join("copies");
+    fs::create_dir_all(&copies).unwrap();
+    let dst = copies.join("字体.ngproj");
+    let out = tmp.path().join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(&copies)
+        .arg(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&dst).unwrap();
+    let fp = loaded.extras.font_path.expect("跨目录另存须固定字体路径");
+    assert!(Path::new(&fp).is_absolute(), "字体路径须固定为绝对：{fp}");
+    assert_eq!(
+        fs::canonicalize(&fp).unwrap(),
+        fs::canonicalize(proj_dir.join("fonts/test.ttf")).unwrap(),
+        "字体须基于项目目录固定（NG-099），而非图片资源目录：{fp}"
+    );
+}

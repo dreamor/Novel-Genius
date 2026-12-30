@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 253 通过 + 2 ignored；全部集成测试二进制通过；桌面 70 通过：37 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 263 通过 + 2 ignored；全部集成测试二进制通过，含第八轮 `structure_protection.rs` 6 类×5 入口矩阵；桌面 73 通过：40 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -201,12 +201,49 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 3. 自动校对不破坏图片/链接 → `audit_protects_image_markup_bang`、`audit_fix_kind_preserves_image_extension`、`chinese_url_preserved_by_transform`。
 4. 另存/重开/导出资源一致 → `desktop_save_as_cross_dir_pins_resource_base`（含再保存）。
 
+## 4f. 第八轮分析修复（NG-090…NG-105，2026-12-30）
+
+依据第八轮《项目功能与架构分析》逐项核实并修复。本轮聚焦**架构收敛**而非零散补丁：
+统一成品归属与内容验证（所有批处理状态同一标准）、统一结构保护（所有文本处理入口
+同一口径）、统一资源解析（桌面/CLI/批处理同一基准）。三条硬性目标：
+① 任何恢复都不得修改他书正常成品；② TXT/EPUB/MOBI/AZW3 可证明出自同一书稿；
+③ 所有自动校对入口都遵守资源/结构保护。
+
+| 编号 | 当前状态 | 涉及模块 | 验收要求 | 已有测试 | 尚未验证的环境 | 修复版本 |
+| --- | --- | --- | --- | --- | --- | --- |
+| NG-090 Done 同一内容标准 | ✅ | core `batch.rs` | Done 续跑与他状态同一标准：身份归属+会话 EPUB 摘要+磁盘各产物摘要逐一相符，他书/篡改即重做 | `resume_foreign_epub_swap_all_states`、`resume_deleted_epub_all_states`（×4 状态） | — | b783019 |
+| NG-091 目录身份归属 | ✅ | core `workflow.rs`/`batch.rs` | 身份标记属他书→不接管不修改，另配新目录 | `resume_foreign_identity_all_states`、`reconcile_rejects_foreign_identity_without_modifying` | — | b783019 |
+| NG-092 Kindle 依赖验证 | ✅ | core `workflow.rs` | EPUB 失效则依赖它的 Kindle 一并隔离；仅 EPUB 验证为当前书稿后接管且摘要与身份一致 | `reconcile_kindle_requires_verified_epub`、`reconcile_kindle_binds_content_hash` | — | b783019 |
+| NG-093 无标记目录不接管 | ✅ | core `workflow.rs`/`batch.rs` | 进度指向无输出标记目录→不接管（避免 File exists），另配新目录 | `resume_unmarked_dir_all_states`、`reconcile_rejects_unmarked_dir` | — | b783019 |
+| NG-094 备用读取记录版本 | ✅ | core `batch.rs` | 首读失败的备用读取路径也记录输入内容版本 | `fallback_read_records_input_version` | — | b783019 |
+| NG-095 全格式同源绑定 | ✅ | core `batch.rs` | PublicationIdentity（book_id+输入版本+各产物内容摘要）绑定 TXT/EPUB/Kindle，证明同一书稿 | `done_artifacts_bound` 经上述续跑矩阵覆盖 | — | b783019 |
+| NG-096 Plan 格式化结构保护 | ✅ | core `preset/format.rs`/`epub.rs` | 格式化引擎（省略号/破折号/引号/标点连击/紧凑/解码）接入与审核同一 protected_path_ranges，审核 Plan 类修复不破坏图片 | `transform_entries_preserve_structure`、`formatting_preserves_image_resource_count` | — | 693d49e |
+| NG-097 插图资源计数一致 | ✅ | core `preset/format.rs` | 格式化前后图片资源 expected/embedded 计数一致 | `formatting_preserves_image_resource_count` | — | 693d49e |
+| NG-098 桌面相对资源基准 | ✅ | app `storage.rs`/core `project.rs` | 桌面 image_base 委托核心 resolve_resource_base，相对基准按项目目录解析绝不依赖 CWD | `desktop_relative_resource_base_resolves_against_project_dir` | — | 313e527 |
+| NG-099 CLI 字体基准分离 | ✅ | core `bin/ng-book.rs` | 跨目录另存固定相对字体基于原项目目录（非图片资源目录），与桌面 NG-086 同语义 | `save_as_cross_dir_pins_font_to_project_dir_not_image_base` | — | 313e527 |
+| NG-100 URL 紧邻 HTML 不吞并 | ✅ | core `epub.rs` | PROTECTED_SPAN 的 URL 止于 `<`，紧邻 HTML 不被吞进 URL | `url_adjacent_html_is_split_not_swallowed` | — | 693d49e |
+| NG-101 统一结构保护机制 | ✅ | core `epub.rs`/`preset/format.rs`/`review.rs` | 词对/拼音/简繁/Plan 格式化/审核命中过滤共用同一保护口径 | `structure_protection.rs` 6 类×5 入口矩阵 | — | 693d49e |
+| NG-102 末处替换停止展开 | ✅ | app `workflow.rs`/`state.rs` | 末处替换重新引入查询词时停止，不对刚插入内容反复展开；区间前真实命中仍可替换 | `replace_last_with_query_in_replacement_stops` | — | b6dd28e |
+| NG-103 审核保护排除同源 | ✅ | core `review.rs`/app `review.rs` | audit_hits_counted 同一展开返回受保护排除数，不再用两种口径相减 | `audit_hits_counted_reports_protected_exclusions`、`audit_stats_same_source_as_span_expansion` | — | b6dd28e |
+| NG-104 审核统计同源总数 | ✅ | app `review.rs`/`state.rs` | 检测总数=保护后命中+保护排除，恒等于 待处理+已忽略+保护排除+尚未加载 | `audit_stats_same_source_as_span_expansion` | — | b6dd28e |
+| NG-105 验收矩阵与文档 | ✅ | core tests/docs | 批处理恢复矩阵（场景×4 状态）+ 结构保护矩阵（6 类×5 入口）+ 本文档记录 | 见下「硬性验收端到端用例」 | — | 本轮 |
+
+**四条硬性验收标准端到端用例**（本轮收敛/扩充）：
+1. 任何恢复不得修改他书正常成品 → `resume_foreign_identity_all_states`（×4 状态，原目录身份不被改写）、`reconcile_rejects_foreign_identity_without_modifying`、`resume_rejects_epub_from_other_book`（他书目录原样保留）。
+2. TXT/EPUB/MOBI/AZW3 可证明同源书稿 → `resume_foreign_epub_swap_all_states`、`resume_deleted_epub_all_states`（×4 状态）、`reconcile_kindle_requires_verified_epub`、`reconcile_kindle_binds_content_hash`（内容摘要绑定）。
+3. 所有自动校对入口遵守结构/资源保护 → `crates/core/tests/structure_protection.rs` 矩阵：`transform_entries_preserve_structure`（词对/简繁/Plan 格式化）、`pinyin_entry_preserves_structure`、`audit_entry_filters_protected_hits`、`url_adjacent_html_is_split_not_swallowed`、`formatting_preserves_image_resource_count`。
+4. 多入口资源解析一致 → `desktop_relative_resource_base_resolves_against_project_dir`、`save_as_cross_dir_pins_font_to_project_dir_not_image_base`、`desktop_save_as_cross_dir_pins_resource_base`（含再保存）。
+
+**参数化验收矩阵**：
+- 批处理恢复：他书 EPUB 混入 / 他书身份标记 / 无输出标记 / 删除 EPUB 等场景 × Done/Failed/Running/Cancelled 四状态统一同一内容标准（`resume_*_all_states`），另有输入变化/同尺寸同 mtime 内容变化/仅 EPUB 删除/损坏隔离等场景单测。
+- 文本结构保护：6 类结构（图片路径含省略号/扩展名句号、HTML 标签、含中文 URL、URL 紧邻 HTML、图片 alt 与路径边界、URL 查询参数）× 5 入口（词对替换/拼音还原/简繁转换/Plan 格式化/审核命中过滤），受保护片段逐字保留、普通正文照常处理。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 70 项无头测试（37 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 73 项无头测试（40 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |
@@ -225,7 +262,7 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 规则引擎：PCRE2（.NET 平衡组等方言不支持）；EasyPub/txtFormat 的 .NET 正则只列候选，须人工确认。
 - ng 预设 33–51 全部为 highlight（定位）模式，不自动改书；catalog deferred 25 条待黑盒差分。
 - 自动恢复存档零克隆（含编辑态：草稿覆盖与全书克隆均在后台）；阅读分页；严禁 UI 线程跑全本正则。
-- 分支基线说明：第三/四/五/六轮已合并入 main（PR #5/#6/#7/#8）；第七轮 `fix/analysis-round7` 在其上继续修复 NG-076…NG-089。
+- 分支基线说明：第三/四/五/六/七轮已合并入 main（PR #5/#6/#7/#8/#9）；第八轮 `fix/analysis-round8` 在其上继续修复 NG-090…NG-105（架构收敛：成品归属/内容绑定、统一结构保护、统一资源解析）。
 
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 
