@@ -420,7 +420,11 @@ impl FormatOptions<'_> {
         // §8.2：图片引用整段禁止结构性变换（分句插换行/拆段）。alt 可字符转换，
         // 但在其内部插换行会切断 `![…](…)` 语法致图片失效（NG-096/097）。
         let structure_locked = crate::epub::image_ref_ranges(body);
-        let in_structure = |pos: usize| structure_locked.iter().any(|r| r.start <= pos && pos < r.end);
+        let in_structure = |pos: usize| {
+            structure_locked
+                .iter()
+                .any(|r| r.start <= pos && pos < r.end)
+        };
         let quotes = if self.normalize_quotes {
             quote_plan(body, &protected)
         } else {

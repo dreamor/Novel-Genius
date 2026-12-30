@@ -900,9 +900,7 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
 /// 返回 `(命中清单, 受保护排除数, 按 LABELS 对齐的类别计数)`，类别计数含受保护
 /// 排除，其总和恒等于 命中数 + 排除数。供界面「结构保护排除」与分类计数直接消费，
 /// 而非用快速审核（字符/行计数）减去命中数（两种口径相减）。
-pub fn audit_hits_counted(
-    book: &crate::model::OwnedBook,
-) -> (Vec<AuditHit>, usize, Vec<usize>) {
+pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usize, Vec<usize>) {
     let mut out = Vec::new();
     let mut protected_excluded = 0usize;
     // NG-104：逐类别展开命中数（含受保护排除），与总数同一口径（按可定位 span，

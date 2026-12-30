@@ -1543,7 +1543,9 @@ fn zero_width_regex_replace_stops_no_infinite_expansion(cx: &mut TestAppContext)
     view.update(cx, |v, _| v.use_regex = true);
     view.update(cx, |v, cx| v.find(cx));
     cx.run_until_parked();
-    view.update(cx, |v, _| assert!(v.search.matches.len() >= 1, "前瞻须有命中"));
+    view.update(cx, |v, _| {
+        assert!(!v.search.matches.is_empty(), "前瞻须有命中")
+    });
     view.update(cx, |v, cx| v.replace_current(cx));
     cx.run_until_parked();
     view.update(cx, |v, _| {
@@ -1577,7 +1579,11 @@ fn replace_matrix_reaches_fixed_point(cx: &mut TestAppContext) {
         ("含词", "甲甲\n", "甲", "甲乙", false, "甲乙甲乙\n"),
     ];
     for (name, body, q, r, rx, fixed) in cases {
-        let path = write_book(home.path(), &format!("{name}.txt"), &format!("第1章\n{body}"));
+        let path = write_book(
+            home.path(),
+            &format!("{name}.txt"),
+            &format!("第1章\n{body}"),
+        );
         open_book(&view, cx, path);
         let (search, replace) =
             view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));

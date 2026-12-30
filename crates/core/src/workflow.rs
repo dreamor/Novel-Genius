@@ -619,9 +619,10 @@ impl Outcome {
             .unwrap_or(false);
         progress.txt_checked = txt_ok;
         if txt_ok {
-            progress
-                .verified_hashes
-                .insert("book.txt".to_owned(), crate::batch::hash_bytes(expected_txt.as_bytes()));
+            progress.verified_hashes.insert(
+                "book.txt".to_owned(),
+                crate::batch::hash_bytes(expected_txt.as_bytes()),
+            );
         } else {
             quarantine(&txt_path);
             progress.verified.remove("book.txt");
@@ -757,9 +758,10 @@ impl Outcome {
                 drop(txt);
                 progress.verified.insert("book.txt", "UTF-8 逐字节回读");
                 // NG-095：绑定本次回读验证的内容摘要（非发布结束后重读磁盘）。
-                progress
-                    .verified_hashes
-                    .insert("book.txt".to_owned(), crate::batch::hash_bytes(read.as_bytes()));
+                progress.verified_hashes.insert(
+                    "book.txt".to_owned(),
+                    crate::batch::hash_bytes(read.as_bytes()),
+                );
                 let check = check_txt(&self.book, &read);
                 if !check.boundaries_match {
                     progress.warnings.push(format!(
@@ -822,7 +824,7 @@ impl Outcome {
                     Ok(()) => {
                         progress.verified.insert(name, "仅检查容器结构与版本");
                         // NG-095：绑定本阶段转换复查通过的 Kindle 内容摘要。
-                        if let Ok(bytes) = fs::read(&dir.join(name)) {
+                        if let Ok(bytes) = fs::read(dir.join(name)) {
                             progress
                                 .verified_hashes
                                 .insert(name.to_owned(), crate::batch::hash_bytes(&bytes));
@@ -1374,7 +1376,10 @@ mod tests {
             )
             .unwrap();
         let id = crate::batch::publication_identity(&dir).unwrap();
-        assert!(!id.files.contains_key("book.azw3"), "前置：身份未记录 Kindle");
+        assert!(
+            !id.files.contains_key("book.azw3"),
+            "前置：身份未记录 Kindle"
+        );
         // 混入一个容器有效但来源不明的 KF8。
         fs::write(dir.join("book.azw3"), kf8_container()).unwrap();
         let mut prog = PublishProgress {

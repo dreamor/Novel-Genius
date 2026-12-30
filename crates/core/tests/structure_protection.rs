@@ -243,9 +243,15 @@ fn split_sentences_preserves_image_with_punctuation_alt() {
         !formatted[start..end].contains('\n'),
         "分句不得在图片引用内部插换行：{formatted}"
     );
-    assert!(formatted.contains("](p.png)"), "图片路径须保留：{formatted}");
+    assert!(
+        formatted.contains("](p.png)"),
+        "图片路径须保留：{formatted}"
+    );
     // 正文探针确实被分句（证明分句生效，而非整体关闭）。
-    assert!(formatted.contains("甲。\n"), "普通正文句号须分句：{formatted}");
+    assert!(
+        formatted.contains("甲。\n"),
+        "普通正文句号须分句：{formatted}"
+    );
     let opts = ExportOptions {
         image_base: Some(src),
         ..ExportOptions::default()
@@ -256,7 +262,8 @@ fn split_sentences_preserves_image_with_punctuation_alt() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
     assert_eq!(report["images"]["embedded"], 1, "{report}");
     // 最终 XHTML 必须真正渲染图片（报告嵌入成功 ≠ 正文显示，须实测）。
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
     let mut html = String::new();
     {
         use std::io::Read;
@@ -311,7 +318,8 @@ fn multiple_refs_to_same_resource_all_preserved() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
     // 资源去重：同一图片只嵌入一次。
     assert_eq!(report["images"]["embedded"], 1, "{report}");
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
     let mut html = String::new();
     {
         use std::io::Read;
