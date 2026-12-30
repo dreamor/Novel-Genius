@@ -1564,6 +1564,43 @@ fn zero_width_regex_replace_stops_no_infinite_expansion(cx: &mut TestAppContext)
     });
 }
 
+/// NG-102/NG-105 查找替换参数化矩阵：字面/空串删除/替换含查找词反复替换均须
+/// 收敛到不动点，不无限扩写（统一参数化方法）。
+#[gpui::test]
+fn replace_matrix_reaches_fixed_point(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // (书名, 正文, 查找, 替换, 正则, 反复替换后的不动点)
+    let cases = [
+        ("字面", "甲甲\n", "甲", "乙", false, "乙乙\n"),
+        ("空删", "甲甲\n", "甲", "", false, "\n"),
+        ("含词", "甲甲\n", "甲", "甲乙", false, "甲乙甲乙\n"),
+    ];
+    for (name, body, q, r, rx, fixed) in cases {
+        let path = write_book(home.path(), &format!("{name}.txt"), &format!("第1章\n{body}"));
+        open_book(&view, cx, path);
+        let (search, replace) =
+            view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+        set_field(&search, cx, q);
+        set_field(&replace, cx, r);
+        view.update(cx, |v, _| v.use_regex = rx);
+        view.update(cx, |v, cx| v.find(cx));
+        cx.run_until_parked();
+        // 反复替换至多 30 次：须收敛到不动点，不无限扩写。
+        for _ in 0..30 {
+            view.update(cx, |v, cx| v.replace_current(cx));
+            cx.run_until_parked();
+        }
+        view.update(cx, |v, _| {
+            assert_eq!(
+                v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+                fixed,
+                "{name} 须收敛到不动点（NG-102）"
+            );
+        });
+    }
+}
+
 /// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
 #[gpui::test]
 fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {

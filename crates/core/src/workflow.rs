@@ -1475,4 +1475,71 @@ mod tests {
             "不得把被替换内容认证为正确"
         );
     }
+
+    /// NG-095（P0-03）：EPUB 验证后在制作期间被替换 → 同样判失效，不事后认证。
+    #[test]
+    fn publish_rejects_epub_tampered_after_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n本书正文。\n", "书");
+        let mut prog = PublishProgress::default();
+        let tamper_dir = dir.clone();
+        let cb = |snap: &PublishSnapshot| {
+            if snap.epub_done {
+                let _ = fs::write(tamper_dir.join("book.epub"), b"not-the-verified-epub");
+            }
+        };
+        let res = outcome.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut prog,
+            None,
+            Some(&cb),
+            Some(("书", 888)),
+        );
+        assert!(res.is_err(), "制作期间被替换的 EPUB 须判失效");
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        assert_eq!(
+            id.files.get("book.epub").copied(),
+            prog.verified_hash("book.epub"),
+            "身份摘要须等于验证时绑定的 EPUB 内容"
+        );
+    }
+
+    /// NG-091（P0-02）：身份标记损坏视同无身份 → 不接管/不隔离/不改写来源不明目录。
+    #[test]
+    fn reconcile_rejects_corrupt_identity_without_modifying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        crate::batch::mark_output_dir(&dir).unwrap();
+        let kf8 = kf8_container();
+        fs::write(dir.join("book.azw3"), &kf8).unwrap();
+        fs::write(dir.join(crate::batch::PUBLICATION_MARKER), "{损坏的身份").unwrap();
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n另一书。\n", "另");
+        let mut prog = PublishProgress::default();
+        let owned = outcome.reconcile_progress(
+            &mut prog,
+            &dir,
+            &[KindleFormat::Kf8],
+            true,
+            &opts,
+            "另",
+            999,
+        );
+        assert!(!owned, "损坏身份视同无身份，不得接管");
+        assert_eq!(
+            fs::read(dir.join("book.azw3")).unwrap(),
+            kf8,
+            "他书正常成品不得被隔离/改写"
+        );
+        assert!(!dir.join("book.txt").exists(), "不得在来源不明目录生成产物");
+    }
 }
