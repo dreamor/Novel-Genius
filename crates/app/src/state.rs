@@ -258,6 +258,8 @@ pub(crate) struct AuditState {
     pub hit_page: usize,
     /// NG-050：已忽略（白名单过滤 + 手动忽略）数量，供统计与清单一致展示。
     pub ignored: usize,
+    /// NG-070：超出每类加载上限尚未加载的命中数（非用户忽略）。
+    pub not_loaded: usize,
     /// 白名单（命中行文本）：扫描时过滤，随项目存档（忽略本书）。
     pub whitelist: Vec<String>,
     /// 长期白名单：跨项目共用，存用户配置目录，启动时加载（报告 §6.2 忽略粒度）。
@@ -272,6 +274,7 @@ impl AuditState {
             hits: Vec::new(),
             hit_page: 0,
             ignored: 0,
+            not_loaded: 0,
             whitelist: Vec::new(),
             global_whitelist: storage::load_global_whitelist(),
         }
@@ -282,6 +285,7 @@ impl AuditState {
         self.hits.clear();
         self.hit_page = 0;
         self.ignored = 0;
+        self.not_loaded = 0;
     }
 }
 

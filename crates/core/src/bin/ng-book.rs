@@ -885,6 +885,32 @@ fn run(mut opts: Options) -> Result<()> {
     )?;
     // 插图相对路径以资源基准目录解析：TXT 为源文件目录，项目为存档记录的源目录。
     options.image_base = Some(resource_base.clone());
+    // NG-060：CLI 复用桌面同一制作前检查（service::preflight）——阻断错误拒绝
+    // 成书，风险项打印告警，统一所有成书入口的检查口径。
+    let risky_rules = library
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
+        .count()
+        + usize::from(library.literals_enabled && !library.literals.is_empty());
+    let checks = service::preflight(service::PreflightInput {
+        book: &outcome.book,
+        image_base: options.image_base.as_deref(),
+        dir,
+        formats: opts.formats,
+        converter: opts.converter.as_deref(),
+        epub_version: options.version,
+        font_missing: false,
+        risky_rules,
+    });
+    for (level, msg) in &checks {
+        if *level == 2 {
+            return Err(Error::Book(format!("制作前检查阻断：{msg}")));
+        }
+        if *level == 1 {
+            eprintln!("制作前检查注意：{msg}");
+        }
+    }
     // 沿用初次分章的边界；转换失败后仍保留已发布的 book.epub。
     if let Err(e) = outcome.publish(dir, opts.formats, opts.converter.as_deref(), &options) {
         let epub = dir.join("book.epub");
@@ -1026,6 +1052,13 @@ fn run(mut opts: Options) -> Result<()> {
             fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
         if target_canon != orig_base {
             project.extras.resource_base = Some(orig_base.display().to_string());
+            // NG-067：相对字体路径一并固定为绝对（基于原资源目录），
+            // 跨目录另存后成品字体不丢失，与桌面同语义。
+            if let Some(fp) = project.extras.font_path.clone() {
+                if Path::new(&fp).is_relative() {
+                    project.extras.font_path = Some(orig_base.join(&fp).display().to_string());
+                }
+            }
         }
         // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
         let at = std::time::SystemTime::now()

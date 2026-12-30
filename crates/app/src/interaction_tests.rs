@@ -1264,6 +1264,67 @@ fn replace_third_of_four_stays_at_next(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-064：同类半角标点修复保护图片扩展名，不改「插图.png」的句号。
+#[gpui::test]
+fn audit_fix_kind_preserves_image_extension(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "图片.txt", "第1章\n甲,乙。![图](插图.png)\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.fix_audit_kind("半角标点符号", cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let body = &v.loaded.as_ref().unwrap().doc.book().chapters[0].body;
+        assert!(body.contains("甲，乙。"), "正文逗号转全角：{body}");
+        assert!(body.contains("![图](插图.png)"), "图片扩展名不得改：{body}");
+        assert!(!body.contains("插图。png"), "{body}");
+    });
+}
+
+/// NG-065：桌面跨目录另存可移植项目固定资源基准，重开副本仍用原图目录。
+#[gpui::test]
+fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let a_dir = home.path().join("A");
+    std::fs::create_dir_all(&a_dir).unwrap();
+    std::fs::write(a_dir.join("x.png"), b"png-A").unwrap();
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    let a_proj = a_dir.join("a.ngproj");
+    p.save(&a_proj).unwrap();
+    open_book(&view, cx, a_proj);
+    let b_dir = home.path().join("B");
+    std::fs::create_dir_all(&b_dir).unwrap();
+    let b_proj = b_dir.join("b.ngproj");
+    view.update(cx, |v, cx| v.save_project_to(b_proj.clone(), cx));
+    cx.run_until_parked();
+    let loaded = Project::load(&b_proj).unwrap();
+    let rb = loaded
+        .extras
+        .resource_base
+        .expect("跨目录另存须固定资源基准");
+    assert_eq!(
+        std::fs::canonicalize(&rb).unwrap(),
+        std::fs::canonicalize(&a_dir).unwrap(),
+        "资源基准须指向原目录 A"
+    );
+}
+
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
 #[gpui::test]
 fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
@@ -1275,13 +1336,79 @@ fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |v, _| {
         let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+        assert_eq!(
+            total,
+            v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
+        );
         assert!(v.audit.hits.len() >= 2);
     });
     view.update(cx, |v, cx| v.ignore_audit_hit(0, cx));
     view.update(cx, |v, _| {
         let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
         assert_eq!(v.audit.ignored, 1);
-        assert_eq!(total, v.audit.hits.len() + v.audit.ignored);
+        assert_eq!(
+            total,
+            v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
+        );
+    });
+}
+
+/// NG-069：替换文本仍含查找词时，按替换结束位置继续，不反复替换同一处。
+#[gpui::test]
+fn replace_current_advances_when_replacement_contains_query(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "含词.txt", "第1章\n甲甲甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "甲乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| v.search.index = 2);
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲甲乙甲\n"
+        );
+    });
+    // 再次替换应作用于原第四处（替换结束位置之后），而非停在原第三处。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲甲甲乙甲乙\n",
+            "须继续替换下一处而非重复同一处"
+        );
+    });
+}
+
+/// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
+#[gpui::test]
+fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let mut text = String::from("第1章\n");
+    for _ in 0..1002 {
+        text.push_str("甲,乙。\n");
+    }
+    let path = write_book(home.path(), "千行.txt", &text);
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(total, 1002);
+        assert_eq!(v.audit.ignored, 0, "未忽略任何项");
+        assert_eq!(v.audit.not_loaded, 2, "超出上限 2 项尚未加载");
+        assert_eq!(v.audit.hits.len(), 1000);
+        assert_eq!(
+            total,
+            v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
+        );
     });
 }

@@ -765,9 +765,26 @@ impl AppView {
         );
     }
     pub(super) fn save_project_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(p) = self.snapshot(cx) else {
+        let Some(mut p) = self.snapshot(cx) else {
             return;
         };
+        // NG-065/067：跨目录另存把资源基准与相对字体路径固定为绝对路径，
+        // 与 CLI 同语义——重开副本仍用原始图片/字体，不误用新目录同名资源。
+        let target_parent = path.parent().unwrap_or(Path::new("."));
+        let target_canon =
+            fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
+        if let Some(base) = self.image_base() {
+            let base_canon = fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+            if target_canon != base_canon {
+                p.extras.resource_base = Some(base_canon.display().to_string());
+            }
+            if let Some(fp) = p.extras.font_path.clone() {
+                if Path::new(&fp).is_relative() {
+                    let resolved = base_canon.join(&fp);
+                    p.extras.font_path = Some(resolved.display().to_string());
+                }
+            }
+        }
         self.work(
             "保存中…",
             cx,
