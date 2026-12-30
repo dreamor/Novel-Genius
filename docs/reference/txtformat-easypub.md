@@ -462,6 +462,4 @@ OEBPS/chapter0.html … chapter1577.html
 ### D. 法律与仓库边界
 
 - 只提取事实性规则、格式与行为规格；**不逐行搬运反编译代码**、受版权小说正文或闭源 CSS 全文（样本统计数字与占位示例除外）。
-- 原软件、规则库、词典与受版权文本仅留在本机 `reference/`（gitignored），**不提交、不上传**；仓库只放自研脏文本与预期结果。
-- 规则与词典从用户本机导入，**不内置分发**；未核实的候选不自动启用。
 - 黑盒差分与验收门槛（M1/M3）的执行计划见 [../history/engineering-plan.md](../history/engineering-plan.md)；总体架构见 [../DESIGN.md](../DESIGN.md)。
