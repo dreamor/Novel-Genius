@@ -163,3 +163,24 @@ fn verify_rejects_same_text_different_emphasis_range() {
         "原书稿强调范围一致须通过"
     );
 }
+
+/// R11：数字全角转换不得改写 URL 内的 ASCII 括号与数字（保护区含括号）。
+#[test]
+fn digit_fullwidth_conversion_preserves_url_parens() {
+    use novel_genius_core::preset::format::Punctuation;
+    let book = OwnedBook::from_text("第1章\n看9HTTPS://e.test/x(42)乙\n", "书", None, None).unwrap();
+    let plan = Plan {
+        digits: Punctuation::Chinese,
+        ..Plan::default()
+    };
+    let out = Workflow::new(&plan, &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    let text = out.book.to_text();
+    assert!(
+        text.contains("HTTPS://e.test/x(42)"),
+        "URL 含括号与数字须逐字保护：{text}"
+    );
+    assert!(text.contains('９'), "URL 外的数字须照常全角化：{text}");
+}

@@ -372,10 +372,26 @@ impl OwnedBook {
         while end < len && self.chapters[end].level > level {
             end += 1;
         }
-        let to = if to_row <= from {
+        // 目标若是节/子节（level>1），落到其所属根子树**之后**，避免把源子树插进
+        // 目标子树中间致无关章节错挂（源子树受保护，目标子树也须受保护）。
+        let effective = if self.chapters[to_row].level > 1 {
+            let mut root = to_row;
+            while root > 0 && self.chapters[root].level > 1 {
+                root -= 1;
+            }
+            let root_level = self.chapters[root].level;
+            let mut sub_end = root + 1;
+            while sub_end < len && self.chapters[sub_end].level > root_level {
+                sub_end += 1;
+            }
+            sub_end
+        } else {
             to_row
-        } else if to_row >= end {
-            to_row - (end - from)
+        };
+        let to = if effective <= from {
+            effective
+        } else if effective >= end {
+            effective - (end - from)
         } else {
             return Ok(());
         };
@@ -781,6 +797,28 @@ mod tests {
         let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, ["第2章", "第2节", "第1章", "第1节"]);
         b.validate_structure().unwrap();
+    }
+
+    /// R11：拖章到另一章的节上，目标子树不被拆散——无关章节不因此错挂。
+    #[test]
+    fn move_subtree_to_row_preserves_target_subtree() {
+        let mut b =
+            OwnedBook::from_text("第1章\n甲\n第1节\n乙\n第2章\n丙\n第2节\n丁\n", "书", None, None)
+                .unwrap();
+        // 第1章(0) 第1节(1) 第2章(2) 第2节(3)。把第1章拖到第2节（行3）上：
+        // 须落到第2章整棵子树之后，第2节仍属第2章，而非插进第2章/第2节中间。
+        b.move_subtree_to_row(0, 3).unwrap();
+        let titles: Vec<&str> = b.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["第2章", "第2节", "第1章", "第1节"],
+            "目标子树须保持完整：{titles:?}"
+        );
+        b.validate_structure().unwrap();
+        // 第2节层级仍紧跟第2章（同属一棵子树）。
+        let pos2 = titles.iter().position(|t| *t == "第2章").unwrap();
+        assert_eq!(b.chapters[pos2 + 1].title, "第2节");
+        assert!(b.chapters[pos2 + 1].level > b.chapters[pos2].level);
     }
 
     #[test]

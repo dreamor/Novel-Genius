@@ -15,6 +15,40 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 
+/// 规则在当前书稿上的**实际执行命中数**（供卡片预览，与执行同口径）。
+/// 内置结构预设按执行语义计数：删除空白行（预设 29）按 `trim().is_empty()` 计
+/// 空白行（含不间断空格等正则未必列举的空白），而非正则原始匹配；空行整理
+/// （预设 31）按可插入空行的非空章计。普通规则按全文（含标题）正则匹配计。
+pub fn rule_execution_hits(book: &OwnedBook, entry: &RuleEntry) -> Result<usize> {
+    for preset in builtin_presets().iter().filter(|p| matches!(p.id, 29 | 31)) {
+        let expected = RuleEntry::from(preset.to_rule());
+        if entry.pattern == expected.pattern
+            && entry.replacement == expected.replacement
+            && entry.legacy == expected.legacy
+        {
+            let n = if preset.id == 29 {
+                book.chapters
+                    .iter()
+                    .map(|c| {
+                        c.body
+                            .split_inclusive('\n')
+                            .filter(|l| l.trim().is_empty())
+                            .count()
+                    })
+                    .sum()
+            } else {
+                book.chapters
+                    .iter()
+                    .filter(|c| !c.body.trim().is_empty())
+                    .count()
+            };
+            return Ok(n);
+        }
+    }
+    let rule = entry.to_rule().compile()?;
+    Ok(rule.find_ranges(&book.to_text())?.len())
+}
+
 pub struct Workflow {
     plan: Plan,
     pipeline: Option<Pipeline>,
@@ -1546,5 +1580,25 @@ mod tests {
             "他书正常成品不得被隔离/改写"
         );
         assert!(!dir.join("book.txt").exists(), "不得在来源不明目录生成产物");
+    }
+
+    /// R11：删除空白行卡片按执行语义计空白行（含不间断空格），而非正则原始匹配。
+    #[test]
+    fn rule_execution_hits_counts_nbsp_blank_line() {
+        let preset = builtin_presets().iter().find(|p| p.id == 29).unwrap();
+        let entry = RuleEntry::from(preset.to_rule());
+        // 含不间断空格（U+00A0）的行：执行 trim().is_empty() 视为空白。
+        let book =
+            OwnedBook::from_text("第1章\n正文\n\u{00A0}\n甲\n", "书", None, None).unwrap();
+        let exec = rule_execution_hits(&book, &entry).unwrap();
+        assert!(exec >= 1, "不间断空格空白行须计入执行命中：{exec}");
+        let regex = entry
+            .to_rule()
+            .compile()
+            .unwrap()
+            .find_ranges(&book.to_text())
+            .unwrap()
+            .len();
+        assert!(exec >= regex, "执行命中须不少于正则原始匹配（exec={exec}, regex={regex}）");
     }
 }
