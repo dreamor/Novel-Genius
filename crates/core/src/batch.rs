@@ -253,15 +253,19 @@ pub fn run_controlled_with_hooks(
         // 上次已完成的书：NG-035/045 按执行配置校验全部预期产物仍存在才沿用，
         // 缺失（TXT/EPUB/各 Kindle 格式/报告）则重新处理。
         if books.borrow()[i].stage == BookStage::Done {
-            let artifacts_ok = books.borrow()[i]
-                .dir
+            let (dir, input_hash, epub_hash) = {
+                let b = books.borrow();
+                (b[i].dir.clone(), b[i].input_hash, b[i].epub_hash)
+            };
+            let artifacts_ok = dir
                 .as_ref()
                 .map(|d| {
                     // 仅校对（无导出）不产文件，视为有效。
                     if !job.export_epub && job.formats.is_empty() {
                         return true;
                     }
-                    artifacts_valid(d, &job.formats)
+                    // NG-090：Done 与其他状态同一内容标准——绑定身份与产物摘要。
+                    done_artifacts_bound(d, &job.formats, &file, input_hash, epub_hash)
                 })
                 .unwrap_or(false);
             if artifacts_ok {
@@ -329,6 +333,7 @@ pub fn run_controlled_with_hooks(
             outcome: None,
             dir: books.borrow()[i].dir.clone(),
             publish: crate::workflow::PublishProgress::restore(books.borrow()[i].publish.clone()),
+            ..BookState::default()
         };
         // 产物内容验证统一在 attempt_one 的 reconcile_progress 中按当前书稿执行。
         books.borrow_mut()[i].stage = BookStage::Running;
@@ -360,6 +365,11 @@ pub fn run_controlled_with_hooks(
             let mut b = books.borrow_mut();
             b[i].dir = state.dir.clone();
             b[i].publish = state.publish.snapshot();
+            // NG-094：备用读取路径的版本也在此落盘（主读取路径已在前面记录）。
+            if state.input_hash != 0 {
+                b[i].input_hash = state.input_hash;
+                b[i].input_size = state.input_size;
+            }
         }
         persist(&books.borrow());
         let mut attempt = 0;
@@ -384,16 +394,27 @@ pub fn run_controlled_with_hooks(
                 let mut b = books.borrow_mut();
                 b[i].dir = state.dir.clone();
                 b[i].publish = state.publish.snapshot();
+                if state.input_hash != 0 {
+                    b[i].input_hash = state.input_hash;
+                    b[i].input_size = state.input_size;
+                }
             }
             persist(&books.borrow());
         }
         match result {
             Ok((chapters, message)) => {
+                // NG-090：记录已验证 EPUB 内容摘要，Done 续跑据此绑定内容。
+                let epub_hash = state
+                    .dir
+                    .as_ref()
+                    .and_then(|d| content_hash(&d.join("book.epub")))
+                    .unwrap_or(0);
                 {
                     let mut b = books.borrow_mut();
                     b[i].stage = BookStage::Done;
                     b[i].chapters = chapters;
                     b[i].message = message.clone();
+                    b[i].epub_hash = epub_hash;
                 }
                 reports.push(BatchReport {
                     file,
@@ -450,6 +471,10 @@ struct BookState {
     outcome: Option<crate::workflow::Outcome>,
     dir: Option<PathBuf>,
     publish: crate::workflow::PublishProgress,
+    /// NG-094：本次实际使用字节的内容版本（主读取/备用读取都记录），
+    /// 供调用方落盘，确保备用读取路径也有版本依据。
+    input_hash: u64,
+    input_size: u64,
 }
 
 /// 一次尝试：未完成的阶段才执行。读取/解码/整理只做一次；输出目录只分配一次；
@@ -479,6 +504,10 @@ fn attempt_one(
                 fs::read(input)?
             }
         };
+        // NG-094：无论主读取还是备用读取，都基于实际使用的字节记录内容版本，
+        // 供调用方落盘——备用读取路径同样有版本依据，续跑可校验输入是否变化。
+        state.input_hash = fnv1a(&bytes);
+        state.input_size = bytes.len() as u64;
         let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
         let normalized = text::normalize_to_lf(&decoded);
         let stem = input
@@ -495,39 +524,49 @@ fn attempt_one(
     if !job.export_epub && job.formats.is_empty() {
         return Ok((chapters, format!("校对完成（未导出），{summary}")));
     }
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "book".to_owned());
     if state.dir.is_none() {
-        let stem = input
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "book".to_owned());
         state.dir = Some(fresh_output_dir(&job.out_dir, &stem));
     }
-    let dir = state.dir.as_ref().expect("dir allocated");
+    let mut dir = state.dir.clone().expect("dir allocated");
     // 插图相对路径以该输入文件所在目录解析。
     let mut options = options.clone();
     options.image_base = input.parent().map(Path::to_path_buf);
-    // NG-076/077/078/081/082：按当前书稿内容验证磁盘已有产物，统一所有恢复
-    // 状态；损坏/不符/他书产物隔离后重做，不接管未知目录。
-    outcome.reconcile_progress(
+    // NG-090/091/092/093：按当前书稿内容 + 目录归属验证磁盘已有产物，统一所有
+    // 恢复状态。归属不符（他书/他版本）或无标记目录不接管、不修改，另配新目录。
+    let book_id = input.display().to_string();
+    let owned = outcome.reconcile_progress(
         &mut state.publish,
-        dir,
+        &dir,
         &job.formats,
         job.export_epub,
         &options,
+        &book_id,
+        state.input_hash,
     );
+    if !owned {
+        // 目录属其他书籍/版本或来源不明：绝不改写其中文件，重新分配全新目录。
+        state.publish = Default::default();
+        dir = fresh_output_dir(&job.out_dir, &stem);
+        state.dir = Some(dir.clone());
+    }
     // NG-057：每完成一个发布阶段即回调落盘（含当前输出目录）。
-    let dir_owned = dir.to_path_buf();
+    let dir_owned = dir.clone();
     let stage_cb = |snap: &crate::workflow::PublishSnapshot| {
         on_stage(snap, Some(dir_owned.as_path()));
     };
     outcome.publish_staged(
-        dir,
+        &dir,
         &job.formats,
         converter,
         &options,
         &mut state.publish,
         Some(cancel),
         Some(&stage_cb),
+        Some((&book_id, state.input_hash)),
     )?;
     Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
 }
@@ -607,6 +646,70 @@ pub fn mark_output_dir(dir: &Path) -> Result<()> {
 /// 路径自身或任一祖先目录带输出标记。
 fn is_marked_output(path: &Path) -> bool {
     path.ancestors().any(|a| a.join(OUTPUT_MARKER).is_file())
+}
+
+/// NG-091/095：成书身份标记文件名——记录目录归属（书籍标识 + 输入内容版本）
+/// 与各已验证产物内容摘要，恢复时据此核对归属，禁止接管其他任务/书籍的目录。
+pub const PUBLICATION_MARKER: &str = ".novel-genius-publication.json";
+
+/// NG-090/091/092/095：成书身份——目录归属（book_id + 输入内容版本）与每个
+/// 已验证产物的内容摘要。TXT/EPUB/各 Kindle 格式一并绑定，恢复时据此证明
+/// 所有格式出自同一书稿，并禁止接管其他书籍/版本的目录。
+#[derive(Debug, Clone)]
+pub struct PublicationIdentity {
+    pub book_id: String,
+    pub input_hash: u64,
+    /// 文件名 → 已验证内容 FNV-1a 摘要（book.txt/book.epub/book.azw3…）。
+    pub files: std::collections::BTreeMap<String, u64>,
+}
+
+/// 写入成书身份标记（幂等覆盖）：book_id（输入文件标识）、input_hash（输入内容
+/// 版本）、files（各已验证产物内容摘要）。
+pub fn write_publication_identity(
+    dir: &Path,
+    book_id: &str,
+    input_hash: u64,
+    files: &std::collections::BTreeMap<String, u64>,
+) -> Result<()> {
+    let json = serde_json::json!({
+        "tool": "novel-genius",
+        "kind": "publication",
+        "book_id": book_id,
+        "input_hash": input_hash,
+        "files": files,
+    });
+    fs::write(
+        dir.join(PUBLICATION_MARKER),
+        serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?,
+    )?;
+    Ok(())
+}
+
+/// 读取成书身份标记；缺失/损坏返回 None。files 缺省为空（旧标记兼容）。
+pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
+    let s = fs::read_to_string(dir.join(PUBLICATION_MARKER)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    let book_id = v.get("book_id")?.as_str()?.to_owned();
+    let input_hash = v.get("input_hash")?.as_u64()?;
+    let mut files = std::collections::BTreeMap::new();
+    if let Some(obj) = v.get("files").and_then(|f| f.as_object()) {
+        for (name, val) in obj {
+            if let Some(h) = val.as_u64() {
+                files.insert(name.clone(), h);
+            }
+        }
+    }
+    Some(PublicationIdentity {
+        book_id,
+        input_hash,
+        files,
+    })
+}
+
+/// 文件内容 FNV-1a 摘要（产物内容绑定）。
+pub fn content_hash(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    Some(fnv1a(&bytes))
 }
 
 /// 与 [`collect_inputs`] 相同，但排除当前输出目录及其全部子目录。
@@ -798,6 +901,10 @@ pub struct BookProgress {
     pub input_mtime: u64,
     #[serde(default)]
     pub input_hash: u64,
+    /// NG-090：首次制作成功后记录的已验证 EPUB 内容摘要。Done 续跑据此绑定
+    /// 内容——磁盘 EPUB 摘要不符（如被换成他书）即重做，而非仅 ZIP 可读。
+    #[serde(default)]
+    pub epub_hash: u64,
 }
 
 /// 输入文件指纹（字节数, 修改时间 epoch 秒）；不可读返回 None。
@@ -839,6 +946,44 @@ fn artifacts_valid(d: &Path, formats: &[KindleFormat]) -> bool {
     formats
         .iter()
         .all(|f| nonempty(d.join(publication::filename(*f))))
+}
+
+/// NG-090/091/092：Done 续跑的内容绑定校验——在结构有效（[`artifacts_valid`]）
+/// 之上，还须身份归属相符（book_id + 输入版本）、会话记录的 EPUB 摘要与身份
+/// 标记一致、且每个预期产物的磁盘内容摘要与身份标记记录逐一相符。任一不符
+/// （如 EPUB/Kindle 被换成他书、输入已改、标记缺失）即重做，绝不沿用。
+fn done_artifacts_bound(
+    d: &Path,
+    formats: &[KindleFormat],
+    book_id: &str,
+    input_hash: u64,
+    epub_hash: u64,
+) -> bool {
+    if !artifacts_valid(d, formats) {
+        return false;
+    }
+    let Some(id) = publication_identity(d) else {
+        return false;
+    };
+    if id.book_id != book_id || id.input_hash != input_hash {
+        return false;
+    }
+    // 会话记录与身份标记双重绑定 EPUB 摘要（标记连同产物被整体替换也能识别）。
+    if epub_hash == 0 || id.files.get("book.epub").copied() != Some(epub_hash) {
+        return false;
+    }
+    let mut expected: Vec<&str> = vec!["book.txt", "book.epub"];
+    for f in formats {
+        expected.push(publication::filename(*f));
+    }
+    for name in expected {
+        let recorded = id.files.get(name).copied();
+        let actual = content_hash(&d.join(name));
+        if recorded.is_none() || recorded != actual {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {
@@ -1575,7 +1720,8 @@ mod tests {
         assert!(complete, "须重新生成完整 TXT+EPUB");
     }
 
-    /// NG-076：中断目录中混入他书 EPUB，续跑须按内容识别并重做，不报告成功。
+    /// NG-076/091：中断目录中混入他书 EPUB，续跑须按归属/内容识别，不接管、
+    /// 不修改他书目录，另配新目录重做，不报告成功。
     #[test]
     fn resume_rejects_epub_from_other_book() {
         use crate::workflow::Workflow;
@@ -1631,12 +1777,17 @@ mod tests {
             |_, _, _| {},
         );
         assert!(reports[0].ok);
-        // 成品必须是「第二本」，而非混入的「第一本」。
-        let txt = fs::read_to_string(fake_dir.join("book.txt")).unwrap();
+        // NG-091：他书目录绝不修改——fake_dir 仍是「第一本」原样（含其 EPUB）。
+        let foreign_txt = fs::read_to_string(fake_dir.join("book.txt")).unwrap();
+        assert!(foreign_txt.contains("第一本"), "{foreign_txt}");
+        assert!(!foreign_txt.contains("第二本"), "{foreign_txt}");
+        // 成品另配新目录（b-2），内容为「第二本」，TXT 与 EPUB 同源。
+        let new_dir = out_dir.join("b-2");
+        let txt = fs::read_to_string(new_dir.join("book.txt")).unwrap();
         assert!(txt.contains("第二本"), "{txt}");
         assert!(!txt.contains("第一本"), "{txt}");
         let mut zip =
-            zip::ZipArchive::new(fs::File::open(fake_dir.join("book.epub")).unwrap()).unwrap();
+            zip::ZipArchive::new(fs::File::open(new_dir.join("book.epub")).unwrap()).unwrap();
         let mut html = String::new();
         {
             use std::io::Read;
@@ -1783,6 +1934,234 @@ mod tests {
         assert!(dir.join("book.epub").is_file(), "重新生成产物");
     }
 
+    /// NG-090/091/092/093 验收矩阵辅助：先把单本书跑到 Done，再对其输出目录施加
+    /// 变异并以指定状态续跑。返回报告、输出根目录、原目录与临时目录（须保持存活）。
+    fn resume_after_mutation(
+        stage: BookStage,
+        mutate: impl Fn(&Path),
+    ) -> (Vec<BatchReport>, PathBuf, PathBuf, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = write_input(&in_dir, "a.txt");
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |b: &[BookProgress]| {
+                *sink.lock().unwrap() = b.to_vec();
+            })),
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok, "首跑须成功");
+        let mut bp = saved.lock().unwrap()[0].clone();
+        let orig_dir = bp.dir.clone().unwrap();
+        mutate(&orig_dir);
+        bp.stage = stage;
+        let hooks = BatchHooks {
+            resume: vec![bp],
+            persist: None,
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        (reports, out_dir, orig_dir, tmp)
+    }
+
+    /// 输出根目录下存在「当前书稿」的同源成品（TXT 与 EPUB 都含本书正文）。
+    fn has_correct_product(out_dir: &Path) -> bool {
+        fs::read_dir(out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .any(|d| {
+                let txt_ok = fs::read_to_string(d.join("book.txt"))
+                    .map(|s| s.contains("你好广告世界"))
+                    .unwrap_or(false);
+                let epub_ok = fs::File::open(d.join("book.epub"))
+                    .ok()
+                    .and_then(|f| zip::ZipArchive::new(f).ok())
+                    .and_then(|mut z| {
+                        use std::io::Read;
+                        let mut html = String::new();
+                        z.by_name("OEBPS/chapter0.html")
+                            .ok()?
+                            .read_to_string(&mut html)
+                            .ok()?;
+                        Some(html.contains("你好广告世界"))
+                    })
+                    .unwrap_or(false);
+                txt_ok && epub_ok
+            })
+    }
+
+    /// 制作一份「他书」的有效 EPUB 字节（用于混入测试）。
+    fn foreign_epub_bytes(tmp: &Path) -> Vec<u8> {
+        let book = OwnedBook::from_text("第1章\n他书正文。\n", "他书", None, None).unwrap();
+        let outcome =
+            crate::workflow::Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+                .unwrap()
+                .run(book)
+                .unwrap();
+        let dir = tmp.join("foreign");
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
+        fs::read(dir.join("book.epub")).unwrap()
+    }
+
+    /// NG-090（P0-01）：Done 续跑 EPUB 被换成他书（ZIP 可读、报告 ok），仍须按
+    /// 内容摘要识别并重做——四种状态统一同一内容标准。
+    #[test]
+    fn resume_foreign_epub_swap_all_states() {
+        for stage in [
+            BookStage::Done,
+            BookStage::Failed,
+            BookStage::Running,
+            BookStage::Cancelled,
+        ] {
+            let foreign = {
+                let tmp = tempfile::tempdir().unwrap();
+                foreign_epub_bytes(tmp.path())
+            };
+            let (reports, out_dir, _orig, _tmp) = resume_after_mutation(stage, |d| {
+                fs::write(d.join("book.epub"), &foreign).unwrap();
+            });
+            assert!(reports[0].ok, "{stage:?} 续跑须成功");
+            assert!(
+                has_correct_product(&out_dir),
+                "{stage:?}：他书 EPUB 混入后须产出本书同源成品"
+            );
+        }
+    }
+
+    /// NG-091（P0-02）：目录身份标记属他书 → 不接管、不修改，另配新目录。
+    #[test]
+    fn resume_foreign_identity_all_states() {
+        for stage in [
+            BookStage::Done,
+            BookStage::Failed,
+            BookStage::Running,
+            BookStage::Cancelled,
+        ] {
+            let (reports, out_dir, orig, _tmp) = resume_after_mutation(stage, |d| {
+                let mut files = std::collections::BTreeMap::new();
+                files.insert("book.txt".to_owned(), 1u64);
+                files.insert("book.epub".to_owned(), 2u64);
+                write_publication_identity(d, "其他书", 999, &files).unwrap();
+            });
+            assert!(reports[0].ok, "{stage:?} 续跑须成功");
+            assert!(has_correct_product(&out_dir), "{stage:?} 须产出本书成品");
+            // 原目录身份标记未被改写（不接管他书目录）。
+            let id = publication_identity(&orig).unwrap();
+            assert_eq!(id.book_id, "其他书", "{stage:?}：他书目录不得被修改");
+            assert!(out_dir.join("a-2").exists(), "{stage:?} 须另配新目录");
+        }
+    }
+
+    /// NG-093（P1-01）：进度指向无输出标记的目录 → 不接管（避免 File exists），
+    /// 另配新目录；原目录不被写入标记。
+    #[test]
+    fn resume_unmarked_dir_all_states() {
+        for stage in [BookStage::Failed, BookStage::Running, BookStage::Cancelled] {
+            let (reports, out_dir, orig, _tmp) = resume_after_mutation(stage, |d| {
+                fs::remove_file(d.join(OUTPUT_MARKER)).unwrap();
+            });
+            assert!(reports[0].ok, "{stage:?} 续跑须成功");
+            assert!(has_correct_product(&out_dir), "{stage:?} 须产出本书成品");
+            assert!(
+                !orig.join(OUTPUT_MARKER).exists(),
+                "{stage:?}：无标记目录不得被接管/写标记"
+            );
+            assert!(out_dir.join("a-2").exists(), "{stage:?} 须另配新目录");
+        }
+    }
+
+    /// NG-090：EPUB 被删除，四种状态续跑都须重新生成同源成品。
+    #[test]
+    fn resume_deleted_epub_all_states() {
+        for stage in [
+            BookStage::Done,
+            BookStage::Failed,
+            BookStage::Running,
+            BookStage::Cancelled,
+        ] {
+            let (reports, out_dir, _orig, _tmp) = resume_after_mutation(stage, |d| {
+                fs::remove_file(d.join("book.epub")).unwrap();
+            });
+            assert!(reports[0].ok, "{stage:?} 续跑须成功");
+            assert!(has_correct_product(&out_dir), "{stage:?} 须重新生成 EPUB");
+        }
+    }
+
+    /// NG-094（P1-04）：备用读取路径（首读失败）也记录输入内容版本，
+    /// 续跑据此识别输入变化。
+    #[test]
+    fn fallback_read_records_input_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = write_input(&in_dir, "a.txt");
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        // 直接以 input_bytes=None 触发备用读取：构造 state 走 attempt_one。
+        let workflow = crate::service::prepare(&crate::service::ProcessingRequest::new(
+            Plan::default(),
+            RuleLibrary::default(),
+            vec![],
+            vec![],
+        ));
+        let mut state = BookState::default();
+        let cancel = AtomicBool::new(false);
+        let result = attempt_one(
+            &a,
+            None,
+            &job,
+            &workflow,
+            None,
+            &ExportOptions::default(),
+            &mut state,
+            &cancel,
+            &|_, _| {},
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_ne!(state.input_hash, 0, "备用读取须记录内容版本");
+        assert_eq!(state.input_size, fs::metadata(&a).unwrap().len());
+        // 版本与直接读取字节一致。
+        let bytes = fs::read(&a).unwrap();
+        assert_eq!(state.input_hash, fnv1a(&bytes));
+    }
+
     #[test]
     fn recursive_batches_with_output_do_not_grow_inputs_over_three_rounds() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1807,7 +2186,7 @@ mod tests {
             assert_eq!(reports.len(), 1);
             assert!(reports[0].ok, "{}", reports[0].message);
 
-            // 原稿始终只导出一份；旧产物目录带输出标记，即使不带输出目录
+            // 原稿始终只导出一份；旧产物目录��输出标记，即使不带输出目录
             // 参数的普通递归扫描也不会把它们当作输入（P1-06）。
             let all_txt = collect_inputs(std::slice::from_ref(&root), true).unwrap();
             assert_eq!(all_txt, vec![original.clone()]);
