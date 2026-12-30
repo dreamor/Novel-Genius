@@ -1,6 +1,6 @@
 # 第三方组件与许可证说明
 
-本项目在选型与验证阶段参考、复用了以下开源组件。发布 `Novel-Genius` 正式版本时，请随安装包或「关于 / 第三方许可」页面保留对应的许可证文本。
+本项目在选型与验证阶段参考、复用了以下开源组件。发布 `Novel-Genius` 正式版本时，请随安装包或「关于 / 第三方许可」页面保留对应的许可证文本。本文件的依赖清单来自 workspace `Cargo.toml` / `crates/*/Cargo.toml`，精确版本以 `Cargo.lock` 为准。
 
 ## 1. GPUI（`gpui-pre` / `gpui-pre-platform` / `gpui-pre-windows` 0.3.14）
 
@@ -19,17 +19,26 @@
   - 本仓库 `gpui-probe/vendor/` 中的内容逐字节来自 Arke 的 `third_party/` 副本，遵循 **Apache-2.0**。
   - **边界约定**：后续开发仅参考 Arke 的设计思路或修改 `vendor/` 内 Apache-2.0 的 GPUI 平台代码；不要将 Arke `crates/` 下的 AGPL-3.0 业务代码（例如 `text_input.rs` 整段源码）复制进本项目，以免整个项目被 AGPL 传染。若确需引用 Arke 应用层源码片段，应先评估开源协议影响。
 
-## 3. 核心功能依赖（Rust crates.io，当前探针使用）
+## 3. 核心功能依赖（Rust crates.io，当前 workspace 使用）
 
 | Crate | 版本（参考） | 用途 | 常见许可证 |
 | --- | --- | --- | --- |
-| `ropey` | 1.6 | 大文本 Rope 数据结构、行索引 | MIT / Apache-2.0 |
-| `pcre2` | 0.2 | PCRE2 正则绑定（支持环视、反向引用、JIT） | MIT |
+| `pcre2` | 0.2 | PCRE2 正则绑定（支持环视、反向引用、JIT） | Unlicense OR MIT |
 | `regex` | 1.13 | 线性时间简单正则 | MIT / Apache-2.0 |
+| `aho-corasick` | 1.1 | 多模式字面量预筛 | Unlicense / MIT |
+| `rayon` | 1.10 | 规则并行执行 | MIT / Apache-2.0 |
+| `similar` | 2 | 行级 diff 与增量差异 | Apache-2.0 |
 | `encoding_rs` | 0.8 | GBK/GB18030/UTF-16 编码识别与转换 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
-| `zip` | 2.x | EPUB2 容器写入与测试回读 | MIT |
+| `zip` | 2.4 | EPUB2/EPUB3 容器写入与回读 | MIT |
 | `tempfile` | 3.x | 同目录暂存与禁止覆盖的输出发布 | MIT / Apache-2.0 |
-| `roxmltree` | 0.21 | 测试时解析 OPF、NCX 和 XHTML | MIT / Apache-2.0 |
+| `roxmltree` | 0.21 | 解析 OPF、NCX 和 XHTML | MIT / Apache-2.0 |
+| `allsorts` | 0.17 | 字体解析与按用字子集化 | Apache-2.0 |
+| `serde` / `serde_json` | 1 | 项目存档、规则库与报告序列化 | MIT / Apache-2.0 |
+| `thiserror` | 2 | 统一错误类型 | MIT / Apache-2.0 |
+| `rfd` | 0.15 | 桌面原生文件对话框 | MIT |
+| `embed-resource` | 3 | Windows 资源与图标嵌入（构建期） | MIT |
+
+> 其他传递依赖（含 `zopfli` 等）以 `Cargo.lock` 为准；正式分发时须随产物附实际编译版本的许可证文本。
 
 ## 4. 原版参考软件（仅作功能对标与格式兼容参考，未内嵌其二进制）
 

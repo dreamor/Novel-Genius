@@ -1,13 +1,13 @@
 //! 校对审阅辅助：错字更正词表导入与拼音还原建议。
 //!
-//! 本模块只做**审阅提示**，不自动改写正文（见 docs/02-工程分析与后续规划.md
+//! 本模块只做**审阅提示**，不自动改写正文（见 docs/history/engineering-plan.md
 //! 「多音、同音只审阅，确认词表才能修改」）：
 //! - [`parse_pairs`] 读取 txtFormat `replace.txt` / `custerr.txt` 风格的更正词表，
 //!   供预览层逐条确认后再决定是否替换。
 //! - [`pinyin_suggestions`] 对带声调的完整拼音音节给出最常见汉字建议，
 //!   同音多字一律标注「需人工确认」，绝不自动替换。
 //! - [`quick_audit`] 对应 txtFormat「快速审核」对话框
-//!   （docs/03-两款软件功能文档.md §5.3，18 项）：对 LF 规范文本逐行
+//!   （docs/reference/txtformat-easypub.md §5.3，18 项）：对 LF 规范文本逐行
 //!   只读扫描，返回全部类别的命中计数与样例，绝不修改文本。
 //!
 //! 拼音边界逻辑与 `heading::pinyin_spans` 保持一致，但在词表/拼音部分
@@ -257,7 +257,7 @@ pub fn pinyin_restore(text: &str, pairs: &[(String, String)]) -> (String, usize)
 }
 
 // ---------------------------------------------------------------------------
-// 快速审核（txtFormat「快速审核」对话框，docs/03 §5.3，18 项）。
+// 快速审核（txtFormat「快速审核」对话框，docs/reference/txtformat-easypub.md §5.3，18 项）。
 // 全部为保守启发式、只读提示：命中不等于错误，更不构成自动修改许可。
 // ---------------------------------------------------------------------------
 
@@ -383,7 +383,7 @@ pub fn audit_fixes(findings: &[AuditFinding]) -> Vec<AuditFix> {
     out
 }
 
-/// 18 个类别名，顺序与 docs/03 §5.3 一致。
+/// 18 个类别名，顺序与 docs/reference/txtformat-easypub.md §5.3 一致。
 const LABELS: [&str; 18] = [
     "防和谐间隔符",
     "半角标点符号",

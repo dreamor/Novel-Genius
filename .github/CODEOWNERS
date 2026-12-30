@@ -1,0 +1,19 @@
+# CODEOWNERS — 按路径自动指派评审人
+# 当前为单人维护项目；如有协作者请在此添加对应 GitHub 账号。
+
+# 默认所有者
+*                @dreamor
+
+# 核心引擎（Rust workspace）
+crates/core/     @dreamor
+crates/app/      @dreamor
+gpui-probe/      @dreamor
+patches/         @dreamor
+
+# 脚本与 CI
+scripts/         @dreamor
+.github/         @dreamor
+
+# 文档
+docs/            @dreamor
+*.md             @dreamor

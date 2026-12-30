@@ -2,7 +2,7 @@
 //! 默认测试用中等规模合成数据（CI 可跑）；100MB 级重基准标记 #[ignore]，
 //! release 下显式运行：
 //! cargo test --release -p novel-genius-core --test scenarios -- --ignored --nocapture
-//! 计时上限刻意宽松（debug 亦可通过），实测数字打印供人工记录（docs/06）。
+//! 计时上限刻意宽松（debug 亦可通过），实测数字打印供人工记录（docs/STATUS.md）。
 
 use novel_genius_core::{
     automation::Plan,

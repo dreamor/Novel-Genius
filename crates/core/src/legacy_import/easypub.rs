@@ -1,4 +1,4 @@
-//! EasyPub `config.xml` / `ereaders.xml` 的**只读**解析（规格见 docs/03-两款软件功能文档.md）。
+//! EasyPub `config.xml` / `ereaders.xml` 的**只读**解析（规格见 docs/reference/txtformat-easypub.md）。
 //!
 //! 仅提取事实性数据（预定义正则、上次选项、高级选项、阅读器字体）供报告与
 //! **显式**映射使用：不解释 .NET 正则方言、不自动应用到正文或分章。
@@ -118,7 +118,7 @@ pub fn parse_ereaders(xml: &str) -> Result<Vec<EreaderModel>> {
 
 /// 按设备名查字体清单（大小写不敏感、去首尾空白匹配）。供导出参考设备用字。
 /// 注意：本项目导出按用户选定字体子集化嵌入；设备专属字体映射的完整应用
-/// 须 EasyPub 行为差分确认语义（见 docs/05），此处仅提供只读查询。
+/// 须 EasyPub 行为差分确认语义（见 docs/history/completeness-gap-analysis.md），此处仅提供只读查询。
 pub fn device_fonts<'a>(models: &'a [EreaderModel], name: &str) -> Option<&'a [String]> {
     let key = name.trim();
     models

@@ -11,10 +11,15 @@
 <p align="center">
   <a href="https://github.com/dreamor/Novel-Genius/actions/workflows/ci.yml"><img src="https://github.com/dreamor/Novel-Genius/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/dreamor/Novel-Genius/releases"><img src="https://img.shields.io/badge/status-under--development-orange.svg" alt="Status"></a>
 </p>
 
 > [!NOTE]
-> 项目仍在开发中。核心功能和桌面工作流已实现，但尚未完成与 txtFormat、EasyPub 的全部行为差分，以及双平台输入法、Kindle 真机等外部验收。请勿将其视为已完成的替代品；建议先在书稿副本上试用并核对预览。
+> 项目仍在开发中，没有正式发布渠道。核心功能和桌面工作流已实现，但尚未完成与 txtFormat、EasyPub 的全部行为差分，以及双平台输入法、Kindle 真机等外部验收。请勿将其视为已完成的替代品；建议先在书稿副本上试用并核对预览。
+
+**[快速开始](#快速开始)** · **[功能](#功能)** · **[命令行](#命令行)** · **[快捷键](#桌面快捷键)** · **[开发与验证](#开发与验证)** · **[项目状态](#项目状态)** · **[文档](#文档)** · **[已知边界](#已知边界)** · **[贡献](#贡献)**
+
+---
 
 ## 功能
 
@@ -47,7 +52,7 @@
 - macOS：Xcode Command Line Tools；Windows：MSVC Build Tools。
 - 生成 MOBI / AZW3 时另需 [Calibre](https://calibre-ebook.com/download)。
 
-克隆并启动桌面应用：
+### 从源码运行
 
 ```sh
 git clone https://github.com/dreamor/Novel-Genius.git
@@ -63,6 +68,23 @@ cargo run --locked -p novel-genius-app -- "路径/项目.ngproj"
 ```
 
 打开 TXT 后，先选择方案并预览，再执行「自动整理并导出」。输出位置必须是一个尚不存在的目录；`.ngproj` 用于保存和恢复已确认的书籍状态。
+
+### 打包
+
+macOS：
+
+```sh
+bash scripts/bundle-macos.sh
+open target/NovelGenius.app
+```
+
+Windows PowerShell：
+
+```powershell
+pwsh -File scripts/bundle-windows.ps1
+```
+
+产物路径和安装器说明见 [安装与运行指南](docs/INSTALL.md#桌面打包产物)。这些脚本生成开发产物，不代表已完成签名、公证或正式发布。全部安装路径、可选外部工具与卸载见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ### 桌面快捷键
 
@@ -94,26 +116,9 @@ cargo run --locked -p novel-genius-app -- "路径/项目.ngproj"
 
 <!-- AUTO-GENERATED:desktop-shortcuts:end -->
 
-### 打包
-
-macOS：
-
-```sh
-bash scripts/bundle-macos.sh
-open target/NovelGenius.app
-```
-
-Windows PowerShell：
-
-```powershell
-pwsh -File scripts/bundle-windows.ps1
-```
-
-产物路径和安装器说明见 [运行维护手册](docs/RUNBOOK.md#桌面打包)。这些脚本生成开发产物，不代表已完成签名、公证或正式发布。
-
 ## 命令行
 
-仅生成 EPUB3，无需外部转换器：
+`ng-book` 将单个 TXT / `.ngproj` 或多个 TXT 转换为电子书。仅生成 EPUB3，无需外部转换器：
 
 ```sh
 cargo run --locked --release --bin ng-book -- "小说.txt" target/out \
@@ -133,6 +138,19 @@ cargo run --locked --release --bin ng-book -- "小说.txt" target/out \
 cargo run --locked -p novel-genius-core --bin ng-book -- --help
 ```
 
+## 架构
+
+```text
+crates/core/    novel-genius-core：纯 Rust 业务核心，零 UI 依赖，跨平台
+crates/app/     novel-genius：GPUI 桌面程序
+gpui-probe/     独立性能与 IME 探针（含 vendored GPUI 补丁，非 workspace 成员）
+patches/        Arke 补丁序列归档
+docs/           设计、安装、CLI、维护、排障、状态与历史档案
+scripts/        打包、图标与 EPUBCheck 脚本
+```
+
+技术选型、模块职责、统一文档模型与持久化格式见 [架构设计](docs/DESIGN.md)。
+
 ## 开发与验证
 
 ```sh
@@ -143,16 +161,28 @@ cargo test --workspace --locked
 
 默认测试不依赖私人书稿或外部转换器。`ignored` 标记的实书、Calibre、EPUBCheck 和性能测试必须显式提供本地资料及工具，缺件不计为通过。详见 [贡献指南](CONTRIBUTING.md) 和 [测试与外部工具](docs/RUNBOOK.md#测试与外部工具)。
 
+## 项目状态
+
+项目处于开发期。核心库（规则、文档、章节、EPUB/Kindle、项目、批处理）与桌面工作流已有自动化测试覆盖；外部验收（双平台 IME 完整输入链、Kindle 真机、macOS Developer ID 签名与公证、大规模真实书稿兼容性、老工具完整行为差分）尚未闭合，如实标为待验证。
+
+当前完成度、每项功能的验收要求与已知限制见 [STATUS.md](docs/STATUS.md)；所有变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 文档
 
-| 文档 | 用途 |
+| 文档 | 内容 |
 | --- | --- |
-| [文档中心](docs/README.md) | 当前参考、历史报告和维护文档总索引 |
-| [CLI 参考](docs/CLI.md) | `ng-book` 命令、选项、示例及安全边界 |
-| [运行维护手册](docs/RUNBOOK.md) | 环境、测试、打包、CI 与故障排查 |
-| [架构文档](docs/01-架构文档.md) | 技术选型、模块架构、中文 IME、文档事务 |
-| [当前完成度与开发待办](docs/06-当前完成度与开发待办.md) | 每项功能的当前状态、验收要求、已有测试与尚未验证的环境 |
-| [工程分析与后续规划](docs/02-工程分析与后续规划.md) | 实现状态、历史实测、兼容性缺口与验收路线 |
+| [架构设计](docs/DESIGN.md) | 技术选型、性能基线、跨平台与中文 IME、模块架构、统一文档模型、持久化格式 |
+| [安装与运行](docs/INSTALL.md) | 环境要求、源码构建、桌面运行、CLI 使用、可选外部工具、打包产物、数据位置 |
+| [CLI 参考](docs/CLI.md) | `ng-book` 命令、选项、示例、输出与安全边界 |
+| [运行维护手册](docs/RUNBOOK.md) | 构建命令、测试与外部工具、CI、发布前核对与回退 |
+| [故障排查](docs/TROUBLESHOOTING.md) | 现象 → 原因 → 修复，覆盖构建、导出、EPUB、规则导入、批处理与测试门控 |
+| [当前完成度与开发待办](docs/STATUS.md) | 统一维护的当前状态清单：验收要求、已有测试、尚未验证的环境与修复版本 |
+| [历史档案](docs/history/README.md) | 工程迭代记录、完成度差距分析与 Kindle 转换器评估（历史证据，非当前结论） |
+| [老工具功能规格](docs/reference/txtformat-easypub.md) | txtFormat V2.10 与 EasyPub v1.50 的事实性规格与兼容线索 |
+| [贡献指南](CONTRIBUTING.md) | 开发流程、命令与检查、代码/提交/文档约定、PR 清单 |
+| [安全策略](SECURITY.md) | 支持版本、漏洞报告渠道与已知安全注意 |
+| [更新日志](CHANGELOG.md) | 变更记录（Keep a Changelog） |
+| [第三方声明](THIRD_PARTY_NOTICES.md) | GPUI 补丁、上游依赖与外部工具的许可证边界 |
 
 ## 已知边界
 
@@ -164,7 +194,7 @@ cargo test --workspace --locked
 
 ## 贡献
 
-欢迎提交缺陷修复、测试和文档改进。开始修改前请阅读 [贡献指南](CONTRIBUTING.md)，并确保新行为有测试，文档只记录实际存在的命令和验证结果。
+欢迎提交缺陷修复、测试和文档改进。开始修改前请阅读 [贡献指南](CONTRIBUTING.md)，并遵守 [行为准则](.github/CODE_OF_CONDUCT.md)。安全问题请按 [安全策略](SECURITY.md) 私下报告，不要通过公开 Issue 提交。
 
 ## 许可证
 

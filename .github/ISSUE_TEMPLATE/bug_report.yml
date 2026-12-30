@@ -1,0 +1,85 @@
+name: 缺陷报告
+description: 报告一个具体的 bug 或异常行为
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响组件
+      description: 选择问题出现的模块，便于定位
+      options:
+        - novel-genius-core（核心库 / ng-book CLI）
+        - novel-genius-app（桌面应用）
+        - gpui-probe / GPUI 补丁
+        - 文档
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 请描述实际行为与预期行为。请使用自造样本，不要附私人书稿或可恢复内容。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 运行 `cargo run --locked --release --bin ng-book -- ...`
+        2. 打开输出目录 ...
+        3. 看到 ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: 最新 `main` 提交哈希或分支名
+      placeholder: 例如 71bfbd6
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: toolchain
+    attributes:
+      label: 工具链
+      description: 粘贴 `rustc --version` 与 `cargo --version` 的输出
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 错误输出 / 日志
+      description: 贴出完整终端输出或错误信息（请先去掉私人书稿内容）
+      render: text
+
+  - type: dropdown
+    id: export-format
+    attributes:
+      label: 导出格式（如相关）
+      options:
+        - 不涉及
+        - EPUB2
+        - EPUB3
+        - MOBI（双格式）
+        - MOBI7
+        - AZW3
+        - 其他
