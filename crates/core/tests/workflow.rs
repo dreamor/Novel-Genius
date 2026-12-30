@@ -64,7 +64,7 @@ fn full_workflow_self_made() {
         .unwrap();
     assert!(opf.contains("version=\"3.0\""));
     assert!(opf.contains("cover-image"));
-    let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+    let names: Vec<String> = zip.file_names().map(|s| s.unwrap().into_owned()).collect();
     assert!(names.iter().any(|n| n == "OEBPS/nav.xhtml"));
     assert!(names.iter().any(|n| n == "OEBPS/cover.png"));
     assert_eq!(

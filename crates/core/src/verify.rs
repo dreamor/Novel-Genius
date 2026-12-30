@@ -137,7 +137,7 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()
         let mut first = zip.by_index(0)?;
         let mut mime = String::new();
         first.read_to_string(&mut mime)?;
-        if first.name() != "mimetype"
+        if first.name()? != "mimetype"
             || first.compression() != CompressionMethod::Stored
             || mime != "application/epub+zip"
         {
@@ -256,8 +256,9 @@ mod tests {
         let mut dst = zip::ZipWriter::new(File::create(&path).unwrap());
         for i in 0..src.len() {
             let mut entry = src.by_index(i).unwrap();
-            if entry.name() == "OEBPS/toc.ncx" {
-                dst.start_file(entry.name(), zip::write::SimpleFileOptions::default())
+            let name = entry.name().unwrap().into_owned();
+            if name == "OEBPS/toc.ncx" {
+                dst.start_file(&name, zip::write::SimpleFileOptions::default())
                     .unwrap();
                 let mut xml = String::new();
                 entry.read_to_string(&mut xml).unwrap();
