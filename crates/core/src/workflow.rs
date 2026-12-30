@@ -354,6 +354,21 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// NG-081：把损坏/不符的已有产物隔离为备份（改名而非删除），腾出原路径供
+/// 重新制作，避免 persist_noclobber 的 File exists，也保留可疑文件供诊断。
+fn quarantine(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(format!(".corrupt-{secs}"));
+    let _ = fs::rename(path, std::path::PathBuf::from(bak));
+}
+
 #[derive(Serialize)]
 struct TxtRoundTrip {
     default_chapters: usize,
@@ -527,6 +542,76 @@ impl PublishProgress {
 }
 
 impl Outcome {
+    /// NG-076/077/078/081/082：恢复时按**当前书稿内容**验证磁盘产物，统一所有
+    /// 恢复状态（Pending/Running/Failed/Cancelled/Done）：
+    /// - 目录不存在或无本工具输出标记 → 不接管未知目录，重置进度重新分配；
+    /// - TXT 内容与当前书稿逐字一致才接管；
+    /// - EPUB 通过 `verify::epub` 内容回读才接管，损坏/不符/他书隔离后重做；
+    /// - Kindle 逐格式容器有效且版本相符才接管，无效隔离。
+    /// 隔离（改名备份）而非删除，既不覆盖不确定来源文件，也避免 File exists。
+    pub fn reconcile_progress(
+        &self,
+        progress: &mut PublishProgress,
+        dir: &Path,
+        formats: &[KindleFormat],
+        export_epub: bool,
+        options: &ExportOptions,
+    ) {
+        if !dir.is_dir() || !dir.join(crate::batch::OUTPUT_MARKER).is_file() {
+            *progress = PublishProgress::default();
+            return;
+        }
+        progress.dir_created = true;
+        if !export_epub && formats.is_empty() {
+            return;
+        }
+        // TXT：内容与当前书稿一致才接管，否则隔离重做。
+        let txt_path = dir.join("book.txt");
+        let txt_ok = fs::read_to_string(&txt_path)
+            .map(|s| s == self.book.to_text())
+            .unwrap_or(false);
+        progress.txt_checked = txt_ok;
+        if !txt_ok {
+            quarantine(&txt_path);
+            progress.verified.remove("book.txt");
+        }
+        // EPUB：内容回读校验通过才接管；损坏/不符隔离，依赖它的 Kindle 一并失效。
+        let epub_path = dir.join("book.epub");
+        if epub_path.is_file() {
+            if verify::epub(&epub_path, &self.book, options).is_ok() {
+                progress.epub_done = true;
+            } else {
+                quarantine(&epub_path);
+                progress.epub_done = false;
+                progress.formats_done.clear();
+                progress.verified.remove("book.epub");
+            }
+        } else {
+            progress.epub_done = false;
+            progress.formats_done.clear();
+        }
+        // Kindle：逐格式容器有效且版本相符才接管（含已发布但未记录的产物）。
+        for &f in formats {
+            let p = dir.join(crate::publication::filename(f));
+            let valid = p.is_file()
+                && fs::read(&p)
+                    .ok()
+                    .and_then(|b| crate::kindle::inspect(&b).ok())
+                    .map(|i| i.format == f)
+                    .unwrap_or(false);
+            if valid {
+                if !progress.formats_done.contains(&f) {
+                    progress.formats_done.push(f);
+                }
+            } else {
+                progress.formats_done.retain(|x| *x != f);
+                if p.is_file() {
+                    quarantine(&p);
+                }
+            }
+        }
+    }
+
     /// 独占新目录。转换失败也保留已发布文件并记录失败，不能将部分结果报告为成功。
     pub fn publish(
         &self,
