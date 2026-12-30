@@ -768,34 +768,53 @@ impl AppView {
         let Some(mut p) = self.snapshot(cx) else {
             return;
         };
-        // NG-065/067：跨目录另存把资源基准与相对字体路径固定为绝对路径，
-        // 与 CLI 同语义——重开副本仍用原始图片/字体，不误用新目录同名资源。
+        // NG-065/067：跨目录另存把资源基准固定为绝对路径，与 CLI 同语义——
+        // 重开副本仍用原始图片，不误用新目录同名资源。
         let target_parent = path.parent().unwrap_or(Path::new("."));
         let target_canon =
             fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
+        let mut pinned_base: Option<String> = None;
         if let Some(base) = self.image_base() {
             let base_canon = fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
             if target_canon != base_canon {
                 p.extras.resource_base = Some(base_canon.display().to_string());
-            }
-            if let Some(fp) = p.extras.font_path.clone() {
-                if Path::new(&fp).is_relative() {
-                    let resolved = base_canon.join(&fp);
-                    p.extras.font_path = Some(resolved.display().to_string());
-                }
+                pinned_base = Some(base_canon.display().to_string());
             }
         }
+        // NG-086：字体相对**项目目录**解析（非图片资源目录），二者可能不同。
+        let project_dir = Path::new(&self.project.label)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_path_buf());
+        if let Some(fp) = p.extras.font_path.clone() {
+            if Path::new(&fp).is_relative() {
+                let font_base = project_dir
+                    .clone()
+                    .unwrap_or_else(|| target_parent.to_path_buf());
+                p.extras.font_path = Some(font_base.join(&fp).display().to_string());
+            }
+        }
+        let new_font = p.extras.font_path.clone();
         self.work(
             "保存中…",
             cx,
             move || {
                 p.save(&path)?;
-                Ok(path)
+                Ok((path, pinned_base, new_font))
             },
-            |v, path, cx| {
+            |v, (path, pinned_base, new_font), cx| {
                 v.project.label = path.display().to_string();
                 v.project.dirty = false;
                 v.project.last_saved = Some(SystemTime::now());
+                // NG-080：同步当前工作区资源状态（不止写盘快照）——资源基准、
+                // 字体路径与插图清单缓存，使后续直接导出/再保存仍用正确资源。
+                if let Some(base) = pinned_base {
+                    v.export.resource_base = Some(PathBuf::from(base));
+                }
+                if let Some(fp) = new_font {
+                    v.export.font_path = Some(fp);
+                }
+                v.image_list.clear();
                 v.report(format!("已保存 {}", path.display()), cx);
             },
         );

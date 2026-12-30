@@ -52,16 +52,18 @@ impl AppView {
                 v.audit.hit_page = 0;
                 v.audit_focus = None;
                 let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-                // NG-070：已忽略 = 白名单实际过滤数；尚未加载 = 超出加载上限部分，
-                // 二者区分，不把截断误认为用户忽略。总数 = 待处理 + 已忽略 + 尚未加载。
+                // NG-087：统计与清单同源。loaded 为结构保护过滤后的命中（不再截断）；
+                // 结构保护排除 = 原始检测 - 保护后；已忽略 = 白名单过滤；尚未加载 = 0
+                // （无截断）。不把受保护内容误认为「尚未加载」。
+                v.audit.protected = total.saturating_sub(loaded);
                 v.audit.ignored = loaded.saturating_sub(v.audit.hits.len());
-                v.audit.not_loaded = total.saturating_sub(loaded);
+                v.audit.not_loaded = 0;
                 v.report(
                     format!(
-                        "快速审核：{total} 处命中 · 待处理 {} 处 · 已忽略 {} 处 · 尚未加载 {} 处（只读，未改正文）",
+                        "快速审核：{total} 处检测 · 待处理 {} 处 · 已忽略 {} 处 · 结构保护排除 {} 处（只读，未改正文）",
                         v.audit.hits.len(),
                         v.audit.ignored,
-                        v.audit.not_loaded
+                        v.audit.protected
                     ),
                     cx,
                 );
@@ -409,10 +411,10 @@ impl AppView {
         if !self.audit.findings.is_empty() {
             let total: usize = self.audit.findings.iter().map(|(_, n, _)| n).sum();
             col = col.child(note(format!(
-                "共 {total} 处命中 · 待处理 {} 处 · 已忽略 {} 处 · 尚未加载 {} 处（检测→建议修复→预览）：",
+                "共 {total} 处检测 · 待处理 {} 处 · 已忽略 {} 处 · 结构保护排除 {} 处（检测→建议修复→预览）：",
                 self.audit.hits.len(),
                 self.audit.ignored,
-                self.audit.not_loaded
+                self.audit.protected
             )));
             for fix in &self.audit.fixes {
                 let entry = self.audit.findings.iter().find(|(l, _, _)| l == fix.label);

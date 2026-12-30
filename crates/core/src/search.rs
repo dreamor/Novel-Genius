@@ -153,6 +153,17 @@ pub fn replace_match(
     chapter: usize,
     range: Range<usize>,
 ) -> Result<OwnedBook> {
+    replace_match_located(book, rule, chapter, range).map(|(b, _)| b)
+}
+
+/// NG-085：单处替换并返回**实际插入文本**的字节区间（模板展开后的真实长度，
+/// 而非替换模板字符串长度），供界面按真实结束坐标继续查找下一处。
+pub fn replace_match_located(
+    book: &OwnedBook,
+    rule: &CompiledRule,
+    chapter: usize,
+    range: Range<usize>,
+) -> Result<(OwnedBook, Range<usize>)> {
     let c = book
         .chapters
         .get(chapter)
@@ -163,12 +174,13 @@ pub fn replace_match(
         .find(|e| e.start == range.start && e.end == range.end)
         .ok_or_else(|| Error::Edit("命中已过期，请重新查找".into()))?;
     let mut next = book.clone();
+    let inserted = edit.start..edit.start + edit.new.len();
     next.chapters[chapter]
         .body
         .replace_range(edit.start..edit.end, &edit.new);
     // 单处替换同样不得删除非末章的结构性换行（P1-02）。
     next.protect_boundaries();
-    Ok(next)
+    Ok((next, inserted))
 }
 
 #[cfg(test)]

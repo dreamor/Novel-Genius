@@ -755,7 +755,9 @@ fn epub3_project_output_and_history_report_epub3() {
     assert!(opf.contains("version=\"3.0\""), "{opf}");
 }
 
-/// NG-028：可移植项目相对字体路径以项目目录解析，跨 CWD 运行 CLI 仍嵌入。
+/// NG-028/089：可移植项目相对字体路径以项目目录解析，跨 CWD 运行 CLI 仍嵌入。
+/// 先在测试进程内把系统字体子集化为小文件，避免并行测试时 CLI 重复读取大字体
+/// 造成瞬时资源压力导致的间歇失败。
 #[test]
 fn portable_relative_font_resolves_from_project_dir_not_cwd() {
     let candidates = [
@@ -766,10 +768,17 @@ fn portable_relative_font_resolves_from_project_dir_not_cwd() {
         eprintln!("跳过：本机无可用系统 TTF（与 font.rs 门控同思路）");
         return;
     };
+    let raw = fs::read(font).unwrap();
+    // 子集化覆盖 font_text 硬编码字符与本书文字，得到小字体供 CLI 读取。
+    let subset = novel_genius_core::font::subset_ttf(
+        &raw,
+        "封面目录导航正文0123456789. 字体书第1章起你好世界",
+    )
+    .unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let proj_dir = tmp.path().join("proj");
     fs::create_dir_all(proj_dir.join("fonts")).unwrap();
-    fs::copy(font, proj_dir.join("fonts/test.ttf")).unwrap();
+    fs::write(proj_dir.join("fonts/test.ttf"), &subset).unwrap();
     let book = OwnedBook::from_text("第1章 起\n你好世界\n", "字体书", None, None).unwrap();
     let mut p = Project::from_book(
         book,

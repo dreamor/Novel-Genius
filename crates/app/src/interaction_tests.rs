@@ -1323,6 +1323,29 @@ fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
         std::fs::canonicalize(&a_dir).unwrap(),
         "资源基准须指向原目录 A"
     );
+    // NG-080：当前工作区资源状态须同步（不止写盘），后续直接导出/再保存仍用 A。
+    view.update(cx, |v, _| {
+        let mem_base = v
+            .export
+            .resource_base
+            .as_ref()
+            .expect("工作区资源基准已同步");
+        assert_eq!(
+            std::fs::canonicalize(mem_base).unwrap(),
+            std::fs::canonicalize(&a_dir).unwrap(),
+            "另存后工作区资源基准须仍指向 A"
+        );
+    });
+    // 不关闭直接再次保存（当前 label 已是 B），资源基准不得漂移到 B。
+    view.update(cx, |v, cx| v.save_project(cx));
+    cx.run_until_parked();
+    let reopened = Project::load(&b_proj).unwrap();
+    let rb2 = reopened.extras.resource_base.expect("再保存仍固定资源基准");
+    assert_eq!(
+        std::fs::canonicalize(&rb2).unwrap(),
+        std::fs::canonicalize(&a_dir).unwrap(),
+        "再次保存后资源基准仍须指向 A"
+    );
 }
 
 /// NG-050：审核统计区分待处理与已忽略，总数 = 待处理 + 已忽略。
@@ -1387,6 +1410,41 @@ fn replace_current_advances_when_replacement_contains_query(cx: &mut TestAppCont
     });
 }
 
+/// NG-085：正则捕获组替换按实际展开后的结束坐标继续，不重复替换刚插入的内容。
+#[gpui::test]
+fn regex_capture_replace_advances_by_actual_inserted(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "捕获.txt", "第1章\n甲乙和甲乙。\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "(甲乙)");
+    set_field(&replace, cx, "$1$1");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert_eq!(v.search.matches.len(), 2));
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲乙甲乙和甲乙。\n"
+        );
+    });
+    // 再次替换应作用于原第二处「甲乙」，而非刚插入的第二个「甲乙」。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲乙甲乙和甲乙甲乙。\n",
+            "须按实际插入结束坐标继续，不重复替换刚插入内容"
+        );
+    });
+}
+
 /// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
 #[gpui::test]
 fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
@@ -1404,11 +1462,13 @@ fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {
         let total: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
         assert_eq!(total, 1002);
         assert_eq!(v.audit.ignored, 0, "未忽略任何项");
-        assert_eq!(v.audit.not_loaded, 2, "超出上限 2 项尚未加载");
-        assert_eq!(v.audit.hits.len(), 1000);
+        // NG-087：不再截断，全部加载；无「尚未加载」误报。
+        assert_eq!(v.audit.not_loaded, 0);
+        assert_eq!(v.audit.protected, 0);
+        assert_eq!(v.audit.hits.len(), 1002);
         assert_eq!(
             total,
-            v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
+            v.audit.hits.len() + v.audit.ignored + v.audit.protected
         );
     });
 }

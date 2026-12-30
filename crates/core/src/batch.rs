@@ -261,13 +261,7 @@ pub fn run_controlled_with_hooks(
                     if !job.export_epub && job.formats.is_empty() {
                         return true;
                     }
-                    let mut ok = d.join("book.txt").is_file()
-                        && d.join("book.epub").is_file()
-                        && d.join("report.json").is_file();
-                    for &format in &job.formats {
-                        ok &= d.join(publication::filename(format)).is_file();
-                    }
-                    ok
+                    artifacts_valid(d, &job.formats)
                 })
                 .unwrap_or(false);
             if artifacts_ok {
@@ -336,12 +330,7 @@ pub fn run_controlled_with_hooks(
             dir: books.borrow()[i].dir.clone(),
             publish: crate::workflow::PublishProgress::restore(books.borrow()[i].publish.clone()),
         };
-        // NG-063：所有恢复状态都按磁盘实际产物校验已完成阶段，缺失即失效。
-        if let Some(d) = &state.dir {
-            state
-                .publish
-                .prune_missing_artifacts(d, &job.formats, job.export_epub);
-        }
+        // 产物内容验证统一在 attempt_one 的 reconcile_progress 中按当前书稿执行。
         books.borrow_mut()[i].stage = BookStage::Running;
         persist(&books.borrow());
         // NG-057：发布阶段回调即时落盘当前书的目录与阶段进度。
@@ -480,9 +469,15 @@ fn attempt_one(
     if state.outcome.is_none() {
         let flow = workflow.as_ref().map_err(|e| Error::Edit(e.to_string()))?;
         // NG-062：优先使用版本校验时已读取的同一份字节，避免重复读大文件。
+        // NG-083：备用读取路径（首次读取失败）未经版本校验，强制重置已完成
+        // 阶段，绝不复用可能属于旧版本的产物。
         let bytes = match input_bytes {
             Some(b) => b.to_vec(),
-            None => fs::read(input)?,
+            None => {
+                state.publish = Default::default();
+                state.dir = None;
+                fs::read(input)?
+            }
         };
         let (decoded, _meta) = text::decode_strict_with_meta(&bytes)?;
         let normalized = text::normalize_to_lf(&decoded);
@@ -511,6 +506,15 @@ fn attempt_one(
     // 插图相对路径以该输入文件所在目录解析。
     let mut options = options.clone();
     options.image_base = input.parent().map(Path::to_path_buf);
+    // NG-076/077/078/081/082：按当前书稿内容验证磁盘已有产物，统一所有恢复
+    // 状态；损坏/不符/他书产物隔离后重做，不接管未知目录。
+    outcome.reconcile_progress(
+        &mut state.publish,
+        dir,
+        &job.formats,
+        job.export_epub,
+        &options,
+    );
     // NG-057：每完成一个发布阶段即回调落盘（含当前输出目录）。
     let dir_owned = dir.to_path_buf();
     let stage_cb = |snap: &crate::workflow::PublishSnapshot| {
@@ -808,6 +812,33 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// NG-077：Done 状态产物有效性——不仅存在，还须非空、EPUB 可作 ZIP 打开、
+/// report.json 标记 ok，各 Kindle 格式非空。0 字节/损坏不得判成功。
+fn artifacts_valid(d: &Path, formats: &[KindleFormat]) -> bool {
+    let nonempty = |p: PathBuf| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false);
+    if !nonempty(d.join("book.txt")) || !nonempty(d.join("book.epub")) {
+        return false;
+    }
+    let epub_zip_ok = fs::File::open(d.join("book.epub"))
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .is_some();
+    if !epub_zip_ok {
+        return false;
+    }
+    let report_ok = fs::read_to_string(d.join("report.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("ok").and_then(|o| o.as_bool()))
+        .unwrap_or(false);
+    if !report_ok {
+        return false;
+    }
+    formats
+        .iter()
+        .all(|f| nonempty(d.join(publication::filename(*f))))
 }
 
 pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {
@@ -1542,6 +1573,152 @@ mod tests {
             .map(|e| e.unwrap().path())
             .any(|d| d.join("book.txt").is_file() && d.join("book.epub").is_file());
         assert!(complete, "须重新生成完整 TXT+EPUB");
+    }
+
+    /// NG-076：中断目录中混入他书 EPUB，续跑须按内容识别并重做，不报告成功。
+    #[test]
+    fn resume_rejects_epub_from_other_book() {
+        use crate::workflow::Workflow;
+        let tmp = tempfile::tempdir().unwrap();
+        // 先制作「第一本」的完整 EPUB。
+        let book_a = OwnedBook::from_text("第1章\n第一本。\n", "第一本", None, None).unwrap();
+        let outcome_a = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book_a)
+            .unwrap();
+        let out_dir = tmp.path().join("out");
+        let fake_dir = out_dir.join("b");
+        outcome_a
+            .publish(&fake_dir, &[], None, &ExportOptions::default())
+            .unwrap();
+        mark_output_dir(&fake_dir).unwrap();
+        // 「第二本」输入，状态 Failed，进度声称已完成，目录指向混入的他书产物。
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let b = in_dir.join("b.txt");
+        fs::write(&b, "第1章\n第二本。\n").unwrap();
+        let job = BatchJob {
+            inputs: vec![b.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let books = vec![BookProgress {
+            file: b.display().to_string(),
+            dir: Some(fake_dir.clone()),
+            publish: crate::workflow::PublishSnapshot {
+                dir_created: true,
+                txt_checked: true,
+                epub_done: true,
+                ..Default::default()
+            },
+            stage: BookStage::Failed,
+            ..Default::default()
+        }];
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok);
+        // 成品必须是「第二本」，而非混入的「第一本」。
+        let txt = fs::read_to_string(fake_dir.join("book.txt")).unwrap();
+        assert!(txt.contains("第二本"), "{txt}");
+        assert!(!txt.contains("第一本"), "{txt}");
+        let mut zip =
+            zip::ZipArchive::new(fs::File::open(fake_dir.join("book.epub")).unwrap()).unwrap();
+        let mut html = String::new();
+        {
+            use std::io::Read;
+            zip.by_name("OEBPS/chapter0.html")
+                .unwrap()
+                .read_to_string(&mut html)
+                .unwrap();
+        }
+        assert!(html.contains("第二本"), "{html}");
+        assert!(!html.contains("第一本"), "他书 EPUB 不得被接管：{html}");
+    }
+
+    /// NG-077：Done 状态 EPUB 被截断为 0 字节，续跑须重做不得判成功。
+    #[test]
+    fn resume_done_zero_byte_epub_is_reprocessed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = write_input(&in_dir, "a.txt");
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |b: &[BookProgress]| {
+                *sink.lock().unwrap() = b.to_vec();
+            })),
+        };
+        run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        let books = saved.lock().unwrap().clone();
+        assert_eq!(books[0].stage, BookStage::Done);
+        let dir = books[0].dir.clone().unwrap();
+        // 截断 EPUB 为 0 字节。
+        fs::write(dir.join("book.epub"), b"").unwrap();
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let mut seen = Vec::new();
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |i, _, f| seen.push((i, f.to_owned())),
+        );
+        assert_eq!(
+            seen,
+            vec![(0, a.display().to_string())],
+            "0 字节 EPUB 须重做"
+        );
+        assert!(reports[0].ok);
+        // 重做分配新目录，扫描找到非空 EPUB。
+        let regenerated = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .any(|d| {
+                fs::metadata(d.join("book.epub"))
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            });
+        assert!(regenerated, "须重新生成非空 EPUB");
     }
 
     /// NG-035：已完成的产物被手工删除，续跑须重新处理而非直接跳过。
