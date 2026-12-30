@@ -305,7 +305,7 @@ app 层 `workflow.rs` 的 `Preview` 携带创建时的 `version`、独立的结�
 - **只用 Arke 的 `third_party` 补丁副本（Apache-2.0），不复制其 AGPL 的 `crates/` 业务代码**。vendored crate 保留各自 `LICENSE-APACHE`，登记于 `THIRD_PARTY_NOTICES.md`；补丁以「原版 crate + patch 序列」形式归档，可审计、可随上游重放（§4.4）。
 - **不搬运反编译代码**：txtFormat/EasyPub 为第三方闭源软件，只提取事实性规则、格式规范兼容逻辑与行为规格，全部代码用 Rust 重新实现；定点逆向（de4dot/dnSpyEx、upx -d/Ghidra）仅在行为卡壳时取证用。
 - **规则资产只从用户本机导入**：`custreg.txt`/`remove.txt`/`config.xml`/`css/` 是用户与原作者沉淀的资产，仓库只放自研预设；导入的老规则**默认禁用**，由用户显式启用。
-- **`reference/` 已 gitignore**（仅保留 README）：老工具实物与对照产物只留本地做兼容基准，不入库；测试样本库只放自研模拟脏文本，**不含受版权保护的小说正文**；含本地样书正文的 mac 探针截图亦仅本地留存（`docs/assets/mac-probe-*.png` 已 gitignore）。
+- **`reference/` 已 gitignore**：老工具实物与对照产物只留本地做兼容基准，不入库；测试样本库只放自研模拟脏文本，**不含受版权保护的小说正文**；含本地样书正文的 mac 探针截图亦仅本地留存（`docs/assets/mac-probe-*.png` 已 gitignore）。
 
 ---
 
