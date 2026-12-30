@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 263 通过 + 2 ignored；全部集成测试二进制通过，含第八轮 `structure_protection.rs` 6 类×5 入口矩阵；桌面 73 通过：40 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 268 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵与第九轮组合场景；桌面 76 通过：43 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -238,12 +238,44 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 批处理恢复：他书 EPUB 混入 / 他书身份标记 / 无输出标记 / 删除 EPUB 等场景 × Done/Failed/Running/Cancelled 四状态统一同一内容标准（`resume_*_all_states`），另有输入变化/同尺寸同 mtime 内容变化/仅 EPUB 删除/损坏隔离等场景单测。
 - 文本结构保护：6 类结构（图片路径含省略号/扩展名句号、HTML 标签、含中文 URL、URL 紧邻 HTML、图片 alt 与路径边界、URL 查询参数）× 5 入口（词对替换/拼音还原/简繁转换/Plan 格式化/审核命中过滤），受保护片段逐字保留、普通正文照常处理。
 
+## 4g. 第九轮复核闭环（重开 NG-090…NG-105 未闭环项，2026-12-30）
+
+第九轮复核区分「原问题是否修复」与「功能是否完整闭环」，重开第八轮仍 🟡/❌ 的
+原有事项（不新建编号），集中闭合三条发布阻断硬目标：① 不确定归属的文件绝不接管/
+隔离/改写；② 已验证的 TXT/EPUB/Kindle 可证明彼此出自同一份最终书稿；③ 所有正文
+处理保证图片/链接在最终阅读器中正确可用。
+
+| 编号 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试 | 尚未验证的环境 | 修复版本 |
+| --- | --- | --- | --- | --- | --- | --- |
+| NG-091 历史目录归属 | ✅ | core `workflow.rs` | 无完整身份（含损坏身份）的历史目录默认不接管/不隔离/不改写，另配新目录；移除 legacy 弱门禁 | `reconcile_rejects_legacy_dir_without_identity`、`reconcile_rejects_corrupt_identity_without_modifying` | — | f2407da |
+| NG-092 Kindle 无摘要 | ✅ | core `workflow.rs` | 身份未记录 Kindle 摘要时 `None=>true` 改保守拒绝，容器有效的他书 AZW3 不再被接管/认证 | `reconcile_kindle_without_recorded_hash_is_rejected` | — | f2407da |
+| NG-093 Done 无标记 | ✅ | core `batch.rs` | `done_artifacts_bound` 要求输出标记，`resume_unmarked_dir_all_states` 补齐 Done | `resume_unmarked_dir_all_states`（×4 状态含 Done） | — | f2407da |
+| NG-095 验证即时绑定 | ✅ | core `workflow.rs`/`batch.rs` | 每产物在验证那一刻绑定内容摘要（verified_hashes），发布前复查磁盘一致，制作期间被替换判失效而非事后重读认证；身份原子落盘、写入失败不再忽略 | `publish_rejects_txt_tampered_after_verification`、`publish_rejects_epub_tampered_after_verification` | — | f2407da |
+| NG-090 Done 输入复核 | ✅ | core `batch.rs` | Done 续跑重新读取输入确认版本，排队期间输入被改即重做 | `resume_reprocesses_book_whose_input_changed` | — | f2407da |
+| NG-094 备用读取 mtime | ✅ | core `batch.rs` | 备用读取同步记录 input_mtime，三项输入版本元数据完整 | `fallback_read_records_input_version`（含 mtime 断言） | — | f2407da |
+| NG-096/097 分句保护图片 | ✅ | core `preset/format.rs`/`epub.rs` | 新增 `image_ref_ranges` 整体图片区间，分句禁止在图片引用内部（含 alt 句号/引号/HTML）插换行；最终 XHTML 实测含 `<img>` | `split_sentences_preserves_image_with_punctuation_alt`、`multiple_refs_to_same_resource_all_preserved` | — | 8fde921 |
+| NG-099 CLI 字体定位 | ✅ | core `bin/ng-book.rs` | 字体固定从资源基准比较条件解耦，相对字体按实际基准固定（项目输入=原项目目录，TXT=调用 CWD），修复另存到资源基准目录/TXT 相对字体漂移 | `save_as_into_resource_base_still_pins_font_to_project_dir` | — | a69ab84 |
+| NG-102 零宽替换停止 | ✅ | app `workflow.rs` | replace_frontier 增加零宽边界判定，前瞻/后顾/行首尾末次替换停止无限扩写 | `zero_width_regex_replace_stops_no_infinite_expansion`、`replace_matrix_reaches_fixed_point` | — | a69ab84 |
+| NG-104 分类计数口径 | ✅ | core `review.rs`/app `review.rs` | `audit_hits_counted` 增返逐类别展开计数，分类计数与总数同一命中单位，各类别之和恒等于总数 | `audit_category_counts_share_total_unit`、`audit_hits_counted_reports_protected_exclusions` | — | 8817be4 |
+| NG-105 矩阵扩充 | ✅ | core/app tests | 增 EPUB 制作期间被替换/损坏身份/同资源多引用/替换不动点等组合场景 | 见上各测试 | — | e32800f |
+
+**四条硬性验收标准当前状态**：
+1. 不得将他书 EPUB/Kindle 作为当前书稿成功发布 → ✅ 完整身份/无摘要/历史/损坏身份场景均保守拒绝（`reconcile_kindle_without_recorded_hash_is_rejected`、`reconcile_rejects_legacy_dir_without_identity`、`reconcile_rejects_corrupt_identity_without_modifying`）。
+2. 空/损坏/不同版本/制作期间被替换的成品不得报告成功 → ✅ 验证即时绑定 + 发布前复查（`publish_rejects_txt_tampered_after_verification`、`publish_rejects_epub_tampered_after_verification`）；整 EPUB 内容摘要绑定覆盖图片字节差异。
+3. 自动校对不破坏图片/链接 → ✅ 普通审核/URL/图片标记/分句 alt 均保护，最终 XHTML 逐行校验 img src/alt（`verify::epub`）；`split_sentences_preserves_image_with_punctuation_alt` 实测渲染。
+4. 同一项目另存/重开/导出资源一致 → ✅ 桌面相对资源解析 + CLI 字体独立固定（`save_as_into_resource_base_still_pins_font_to_project_dir`）。
+
+**仍为 🟡 的架构方向（非本轮发布阻断项，诚实记录待续）**：
+- PublicationIdentity → 完整 PublicationManifest：已实现验证即时绑定/原子落盘/全格式内容摘要；独立任务/批次 ID、整理/导出配置版本、插图/字体资源版本指纹、Kindle 来源 EPUB 版本等字段尚未完整对象化（NG-074/NG-095 剩余）。当前以整产物内容摘要绑定保证同源，资源版本指纹待续。
+- 结构保护区域模型：已区分内容变换（alt 可字符转换）与结构变换（图片引用整段禁插换行）；用户**正则规则**管线（NG-040）仍对全文作用，未逐规则跳过保护区间——但 `verify::epub` 在发布前逐行校验 img/链接，破坏结构的成品会被阻断发布。逐规则保护与全区域模型待续。
+- 全部结构性变换（硬回车续行/段落拆分/空行整理）的统一区域权限模型待续；本轮已闭合可复现的分句破坏图片场景。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 73 项无头测试（40 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 76 项无头测试（43 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |
@@ -262,7 +294,7 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 规则引擎：PCRE2（.NET 平衡组等方言不支持）；EasyPub/txtFormat 的 .NET 正则只列候选，须人工确认。
 - ng 预设 33–51 全部为 highlight（定位）模式，不自动改书；catalog deferred 25 条待黑盒差分。
 - 自动恢复存档零克隆（含编辑态：草稿覆盖与全书克隆均在后台）；阅读分页；严禁 UI 线程跑全本正则。
-- 分支基线说明：第三/四/五/六/七轮已合并入 main（PR #5/#6/#7/#8/#9）；第八轮 `fix/analysis-round8` 在其上继续修复 NG-090…NG-105（架构收敛：成品归属/内容绑定、统一结构保护、统一资源解析）。
+- 分支基线说明：第三/四/五/六/七/八轮已合并入 main（PR #5/#6/#7/#8/#9/#10），开源文档整理 PR #11 亦已合并；第九轮 `fix/analysis-round9` 在其上重开 NG-090…NG-105 未闭环项，闭合成品归属保守原则/验证即时内容绑定/分句图片保护/零宽替换停止/统计口径统一。
 
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 

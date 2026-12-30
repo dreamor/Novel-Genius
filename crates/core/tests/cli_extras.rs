@@ -1008,3 +1008,48 @@ fn save_as_cross_dir_pins_font_to_project_dir_not_image_base() {
         "字体须基于项目目录固定（NG-099），而非图片资源目录：{fp}"
     );
 }
+
+/// NG-099：另存目标恰为插图资源基准目录时（target==资源基准），字体仍须基于
+/// 项目目录固定——字体固定不以「是否跨资源目录」为前提，否则相对字体漂移到新目录。
+#[test]
+fn save_as_into_resource_base_still_pins_font_to_project_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    fs::write(proj_dir.join("fonts/test.ttf"), b"dummy-font").unwrap();
+    let books = tmp.path().join("books");
+    fs::create_dir_all(&books).unwrap();
+    let src_txt = books.join("书.txt");
+    fs::write(&src_txt, "第1章 起\n你好世界\n").unwrap();
+    let book = OwnedBook::from_text("第1章 起\n你好世界\n", "字体书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        Some(src_txt.as_path()), // 插图基准 = books/
+    );
+    p.extras.embed_font = Some(false);
+    p.extras.font_path = Some("fonts/test.ttf".into());
+    let src = proj_dir.join("字体.ngproj");
+    p.save(&src).unwrap();
+    // 另存到 books/（恰为资源基准目录）：target==资源基准，但项目目录是 proj/。
+    let dst = books.join("字体.ngproj");
+    let out = tmp.path().join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(&proj_dir)
+        .arg(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&dst).unwrap();
+    let fp = loaded.extras.font_path.expect("字体路径须固定");
+    assert_eq!(
+        fs::canonicalize(&fp).unwrap(),
+        fs::canonicalize(proj_dir.join("fonts/test.ttf")).unwrap(),
+        "另存到资源基准目录时字体仍须基于项目目录固定（NG-099）：{fp}"
+    );
+}

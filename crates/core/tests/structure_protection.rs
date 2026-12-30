@@ -202,3 +202,131 @@ fn formatting_preserves_image_resource_count() {
     assert_eq!(report["images"]["embedded"], 1, "{report}");
     assert!(report["images"]["missing"].as_array().unwrap().is_empty());
 }
+
+/// NG-096/097（P0-04）：分句排版不得在图片引用内部（含 alt 描述）插入换行。
+/// alt 含句号/引号/HTML 时，字符转换允许，但结构性换行禁止——否则 `![…](…)`
+/// 被切断，报告嵌入成功而正文不显示图片。最终 EPUB XHTML 必须仍含 `<img>`。
+#[test]
+fn split_sentences_preserves_image_with_punctuation_alt() {
+    use novel_genius_core::epub::ExportOptions;
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("p.png"), png).unwrap();
+    // alt 内含句号、直引号、HTML；正文探针句号供分句确实生效。
+    let text = "第1章\n甲。![描述。\"引号\"<b>粗</b>](p.png)乙。\n";
+    let b = OwnedBook::from_text(text, "书", None, None).unwrap();
+    let plan = Plan {
+        split_sentences: true,
+        normalize_quotes: true,
+        normalize_ellipsis: true,
+        normalize_punct_runs: true,
+        compact_han: true,
+        ..Plan::default()
+    };
+    let out = Workflow::new(&plan, &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let formatted = out.book.to_text();
+    // 图片引用整段不得被插入换行（alt 字符转换允许，结构切断禁止）。
+    let start = formatted.find("![").expect("图片引用起始须保留");
+    let end = formatted.find("](p.png)").expect("图片路径须保留") + "](p.png)".len();
+    assert!(
+        !formatted[start..end].contains('\n'),
+        "分句不得在图片引用内部插换行：{formatted}"
+    );
+    assert!(
+        formatted.contains("](p.png)"),
+        "图片路径须保留：{formatted}"
+    );
+    // 正文探针确实被分句（证明分句生效，而非整体关闭）。
+    assert!(
+        formatted.contains("甲。\n"),
+        "普通正文句号须分句：{formatted}"
+    );
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    let dir = tmp.path().join("out");
+    out.publish(&dir, &[], None, &opts).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["images"]["embedded"], 1, "{report}");
+    // 最终 XHTML 必须真正渲染图片（报告嵌入成功 ≠ 正文显示，须实测）。
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
+    let mut html = String::new();
+    {
+        use std::io::Read;
+        zip.by_name("OEBPS/chapter0.html")
+            .unwrap()
+            .read_to_string(&mut html)
+            .unwrap();
+    }
+    assert!(html.contains("<img"), "最终 XHTML 须含 <img>：{html}");
+}
+
+/// NG-097/NG-105（§7.2）：同一资源多次引用——资源去重嵌入一次，但每处引用都
+/// 完整保留并在 XHTML 渲染（引用数量不因去重而丢失）。
+#[test]
+fn multiple_refs_to_same_resource_all_preserved() {
+    use novel_genius_core::epub::ExportOptions;
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("p.png"), png).unwrap();
+    let text = "第1章\n甲。![一](p.png)乙。\n丙。![二](p.png)丁。\n";
+    let b = OwnedBook::from_text(text, "书", None, None).unwrap();
+    let plan = Plan {
+        split_sentences: true,
+        normalize_punct_runs: true,
+        ..Plan::default()
+    };
+    let out = Workflow::new(&plan, &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let formatted = out.book.to_text();
+    assert_eq!(
+        formatted.matches("](p.png)").count(),
+        2,
+        "两处引用都须保留：{formatted}"
+    );
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    let dir = tmp.path().join("out");
+    out.publish(&dir, &[], None, &opts).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    // 资源去重：同一图片只嵌入一次。
+    assert_eq!(report["images"]["embedded"], 1, "{report}");
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
+    let mut html = String::new();
+    {
+        use std::io::Read;
+        zip.by_name("OEBPS/chapter0.html")
+            .unwrap()
+            .read_to_string(&mut html)
+            .unwrap();
+    }
+    assert_eq!(html.matches("<img").count(), 2, "两处引用都须渲染：{html}");
+}

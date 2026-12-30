@@ -433,6 +433,10 @@ pub struct PublishProgress {
     txt_roundtrip: Option<TxtRoundTrip>,
     warnings: Vec<String>,
     verified: BTreeMap<&'static str, &'static str>,
+    /// NG-095：每个产物在**验证那一刻**绑定的内容摘要（文件名 → FNV-1a）。
+    /// 发布结束前据此复查磁盘文件是否仍是验证过的那份；身份标记也由此写入，
+    /// 绝不事后重读磁盘重新认证被替换的内容。
+    verified_hashes: BTreeMap<String, u64>,
 }
 
 /// 可持久化的发布进度快照（P1-05 批处理断点续跑）：跨进程恢复阶段状态，
@@ -447,6 +451,9 @@ pub struct PublishSnapshot {
     pub formats_done: Vec<KindleFormat>,
     pub warnings: Vec<String>,
     pub verified: Vec<(String, String)>,
+    /// NG-095：验证时绑定的产物内容摘要，跨进程续跑沿用（旧会话缺省为空）。
+    #[serde(default)]
+    pub verified_hashes: BTreeMap<String, u64>,
 }
 
 impl PublishProgress {
@@ -463,6 +470,7 @@ impl PublishProgress {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            verified_hashes: self.verified_hashes.clone(),
         }
     }
 
@@ -499,7 +507,14 @@ impl PublishProgress {
             txt_roundtrip: None,
             warnings: s.warnings,
             verified,
+            verified_hashes: s.verified_hashes,
         }
+    }
+
+    /// NG-095：取某产物在验证那一刻绑定的内容摘要（供 Done 续跑记录 EPUB 版本，
+    /// 而非发布结束后重读磁盘——避免把制作期间被替换的内容认证为正确）。
+    pub fn verified_hash(&self, name: &str) -> Option<u64> {
+        self.verified_hashes.get(name).copied()
     }
 
     /// NG-063/066/073：恢复时按磁盘实际产物校验已完成阶段——文件缺失的阶段失效；
@@ -578,30 +593,40 @@ impl Outcome {
             return false;
         }
         let identity = crate::batch::publication_identity(dir);
-        if let Some(id) = &identity {
-            if id.book_id != book_id || id.input_hash != input_hash {
+        match &identity {
+            // NG-091：无完整身份的历史目录无法证明归属 → 不接管/不隔离/不改写，
+            // 另配新目录。宁可重复生成，也不在无法证明归属时重命名/隔离/改写用户文件。
+            None => {
                 *progress = PublishProgress::default();
                 return false;
             }
-        } else if !self.legacy_content_matches(dir, formats, export_epub, options) {
-            // 历史无身份目录：已有产物与当前书稿不符 → 不修改，另配新目录。
-            *progress = PublishProgress::default();
-            return false;
+            Some(id) if id.book_id != book_id || id.input_hash != input_hash => {
+                *progress = PublishProgress::default();
+                return false;
+            }
+            Some(_) => {}
         }
         // 归属确认（身份相符或历史内容一致）。按当前书稿逐产物核对并接管。
         progress.dir_created = true;
         if !export_epub && formats.is_empty() {
             return true;
         }
-        // TXT：内容与当前书稿一致才接管，否则隔离重做。
+        // TXT：内容与当前书稿一致才接管，否则隔离重做。接管时绑定验证内容摘要。
+        let expected_txt = self.book.to_text();
         let txt_path = dir.join("book.txt");
         let txt_ok = fs::read_to_string(&txt_path)
-            .map(|s| s == self.book.to_text())
+            .map(|s| s == expected_txt)
             .unwrap_or(false);
         progress.txt_checked = txt_ok;
-        if !txt_ok {
+        if txt_ok {
+            progress.verified_hashes.insert(
+                "book.txt".to_owned(),
+                crate::batch::hash_bytes(expected_txt.as_bytes()),
+            );
+        } else {
             quarantine(&txt_path);
             progress.verified.remove("book.txt");
+            progress.verified_hashes.remove("book.txt");
         }
         // EPUB：内容回读校验通过才接管；损坏/不符/缺失则失效，依赖它的 Kindle
         // 一并失效并隔离（它们由旧/他书 EPUB 转换而来，NG-092）。
@@ -609,6 +634,11 @@ impl Outcome {
         let epub_ok = epub_path.is_file() && verify::epub(&epub_path, &self.book, options).is_ok();
         if epub_ok {
             progress.epub_done = true;
+            if let Ok(bytes) = fs::read(&epub_path) {
+                progress
+                    .verified_hashes
+                    .insert("book.epub".to_owned(), crate::batch::hash_bytes(&bytes));
+            }
         } else {
             if epub_path.is_file() {
                 quarantine(&epub_path);
@@ -616,11 +646,14 @@ impl Outcome {
             progress.epub_done = false;
             progress.formats_done.clear();
             progress.verified.remove("book.epub");
+            progress.verified_hashes.remove("book.epub");
             for &f in formats {
-                let p = dir.join(crate::publication::filename(f));
+                let name = crate::publication::filename(f);
+                let p = dir.join(name);
                 if p.is_file() {
                     quarantine(&p);
                 }
+                progress.verified_hashes.remove(name);
             }
         }
         // Kindle：仅在 EPUB 已验证为当前书稿后接管（NG-092 依赖）。逐格式容器
@@ -636,59 +669,26 @@ impl Outcome {
                         .and_then(|b| crate::kindle::inspect(&b).ok())
                         .map(|i| i.format == f)
                         .unwrap_or(false);
-                let hash_ok = match identity.as_ref().and_then(|id| id.files.get(name)) {
-                    Some(&h) => crate::batch::content_hash(&p) == Some(h),
-                    None => true,
+                let recorded = identity.as_ref().and_then(|id| id.files.get(name)).copied();
+                let hash_ok = match recorded {
+                    Some(h) => crate::batch::content_hash(&p) == Some(h),
+                    // NG-092：身份标记未记录该 Kindle 摘要 → 无法证明属于当前书稿，
+                    // 保守拒绝（容器正确只证明是 AZW3，不证明是本书的 AZW3）。
+                    None => false,
                 };
                 if container_ok && hash_ok {
                     if !progress.formats_done.contains(&f) {
                         progress.formats_done.push(f);
                     }
+                    if let Some(h) = recorded {
+                        progress.verified_hashes.insert(name.to_owned(), h);
+                    }
                 } else {
                     progress.formats_done.retain(|x| *x != f);
+                    progress.verified_hashes.remove(name);
                     if p.is_file() {
                         quarantine(&p);
                     }
-                }
-            }
-        }
-        true
-    }
-
-    /// 历史无身份目录的内容门禁：全部**已有**预期产物都须与当前书稿一致
-    /// （缺失的允许重新生成）。任一已有产物不符即返回 false，调用方另配新目录，
-    /// 绝不隔离/改写归属不明目录中的文件。
-    fn legacy_content_matches(
-        &self,
-        dir: &Path,
-        formats: &[KindleFormat],
-        export_epub: bool,
-        options: &ExportOptions,
-    ) -> bool {
-        let txt = dir.join("book.txt");
-        if txt.is_file()
-            && fs::read_to_string(&txt)
-                .map(|s| s != self.book.to_text())
-                .unwrap_or(true)
-        {
-            return false;
-        }
-        if export_epub || !formats.is_empty() {
-            let epub = dir.join("book.epub");
-            if epub.is_file() && verify::epub(&epub, &self.book, options).is_err() {
-                return false;
-            }
-        }
-        for &f in formats {
-            let p = dir.join(crate::publication::filename(f));
-            if p.is_file() {
-                let ok = fs::read(&p)
-                    .ok()
-                    .and_then(|b| crate::kindle::inspect(&b).ok())
-                    .map(|i| i.format == f)
-                    .unwrap_or(false);
-                if !ok {
-                    return false;
                 }
             }
         }
@@ -746,7 +746,7 @@ impl Outcome {
             // 输出标记：批处理递归扫描据此跳过历史产物目录（P1-06）。
             let _ = crate::batch::mark_output_dir(dir);
         }
-        let result = (|| -> Result<()> {
+        let mut result = (|| -> Result<()> {
             if !progress.txt_checked {
                 let txt = self.book.to_text();
                 let path = dir.join("book.txt");
@@ -757,6 +757,11 @@ impl Outcome {
                 }
                 drop(txt);
                 progress.verified.insert("book.txt", "UTF-8 逐字节回读");
+                // NG-095：绑定本次回读验证的内容摘要（非发布结束后重读磁盘）。
+                progress.verified_hashes.insert(
+                    "book.txt".to_owned(),
+                    crate::batch::hash_bytes(read.as_bytes()),
+                );
                 let check = check_txt(&self.book, &read);
                 if !check.boundaries_match {
                     progress.warnings.push(format!(
@@ -796,6 +801,12 @@ impl Outcome {
                 progress
                     .verified
                     .insert("book.epub", "元数据、目录、章节与段落回读");
+                // NG-095：绑定本阶段验证的 EPUB 内容摘要。
+                if let Ok(bytes) = fs::read(&epub) {
+                    progress
+                        .verified_hashes
+                        .insert("book.epub".to_owned(), crate::batch::hash_bytes(&bytes));
+                }
                 progress.epub_done = true;
                 if let Some(cb) = on_stage {
                     cb(&progress.snapshot());
@@ -812,6 +823,12 @@ impl Outcome {
                 match convert_and_check(&exe, &epub, &dir.join(name), format, cancel) {
                     Ok(()) => {
                         progress.verified.insert(name, "仅检查容器结构与版本");
+                        // NG-095：绑定本阶段转换复查通过的 Kindle 内容摘要。
+                        if let Ok(bytes) = fs::read(dir.join(name)) {
+                            progress
+                                .verified_hashes
+                                .insert(name.to_owned(), crate::batch::hash_bytes(&bytes));
+                        }
                         progress.formats_done.push(format);
                         if let Some(cb) = on_stage {
                             cb(&progress.snapshot());
@@ -825,30 +842,52 @@ impl Outcome {
             }
             Ok(())
         })();
-        // NG-090/091：把本次已验证阶段的产物内容摘要写入成书身份标记（含部分
-        // 失败时已完成的 TXT/EPUB），供恢复绑定内容、核对归属。写入失败不阻断
-        // 发布——恢复会退回内容门禁，仍然安全。
+        // NG-095：发布前复查磁盘产物仍与**验证时绑定**的摘要一致。制作期间（如
+        // 耗时 Kindle 转换时）被用户/同步程序替换的文件判该阶段失效并报错，绝不
+        // 重算一个摘要后直接认可被替换的内容。
+        let mut tampered = Vec::new();
+        for (name, &h) in &progress.verified_hashes {
+            if crate::batch::content_hash(&dir.join(name)) != Some(h) {
+                tampered.push(name.clone());
+            }
+        }
+        if !tampered.is_empty() {
+            result = Err(Error::Book(format!(
+                "产物在制作期间被修改，已判失效：{}",
+                tampered.join("、")
+            )));
+        }
+        // NG-090/091/095：身份标记只记录验证那一刻绑定的摘要（verified_hashes，
+        // 非事后重读磁盘），原子落盘；写入失败不再忽略——避免恢复退回弱校验。
         if let Some((book_id, input_hash)) = identity {
             let mut files = BTreeMap::new();
             if progress.txt_checked {
-                if let Some(h) = crate::batch::content_hash(&dir.join("book.txt")) {
+                if let Some(&h) = progress.verified_hashes.get("book.txt") {
                     files.insert("book.txt".to_owned(), h);
                 }
             }
             if progress.epub_done {
-                if let Some(h) = crate::batch::content_hash(&dir.join("book.epub")) {
+                if let Some(&h) = progress.verified_hashes.get("book.epub") {
                     files.insert("book.epub".to_owned(), h);
                 }
             }
             for &f in formats {
                 if progress.formats_done.contains(&f) {
                     let name = crate::publication::filename(f);
-                    if let Some(h) = crate::batch::content_hash(&dir.join(name)) {
+                    if let Some(&h) = progress.verified_hashes.get(name) {
                         files.insert(name.to_owned(), h);
                     }
                 }
             }
-            let _ = crate::batch::write_publication_identity(dir, book_id, input_hash, &files);
+            if let Err(e) =
+                crate::batch::write_publication_identity(dir, book_id, input_hash, &files)
+            {
+                let msg = format!("成书身份标记写入失败：{e}");
+                result = match result {
+                    Err(prev) => Err(Error::Book(format!("{prev}；{msg}"))),
+                    Ok(()) => Err(Error::Book(msg)),
+                };
+            }
         }
         let images =
             crate::epub::collect_images(&self.book.as_book(), options.image_base.as_deref());
@@ -1313,5 +1352,199 @@ mod tests {
             "摘要不符的 Kindle 不得接管"
         );
         assert!(!dir.join("book.azw3").exists(), "摘要不符的 Kindle 须隔离");
+    }
+
+    /// NG-092（P0-01）：身份未记录 Kindle 摘要（取消于转换前）时，容器有效的
+    /// 他书 AZW3 不得被默认接管——无正向证据即保守拒绝并隔离。
+    #[test]
+    fn reconcile_kindle_without_recorded_hash_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n乙书。\n", "乙");
+        // 仅制作 TXT/EPUB（Kindle 之前取消），身份只记录 txt/epub。
+        outcome
+            .publish_staged(
+                &dir,
+                &[],
+                None,
+                &opts,
+                &mut PublishProgress::default(),
+                None,
+                None,
+                Some(("乙", 222)),
+            )
+            .unwrap();
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        assert!(
+            !id.files.contains_key("book.azw3"),
+            "前置：身份未记录 Kindle"
+        );
+        // 混入一个容器有效但来源不明的 KF8。
+        fs::write(dir.join("book.azw3"), kf8_container()).unwrap();
+        let mut prog = PublishProgress {
+            dir_created: true,
+            ..PublishProgress::default()
+        };
+        let owned = outcome.reconcile_progress(
+            &mut prog,
+            &dir,
+            &[KindleFormat::Kf8],
+            true,
+            &opts,
+            "乙",
+            222,
+        );
+        assert!(owned && prog.epub_done, "本书 TXT/EPUB 仍可沿用");
+        assert!(
+            !prog.formats_done.contains(&KindleFormat::Kf8),
+            "无摘要记录的 Kindle 不得接管（NG-092）"
+        );
+        assert!(!dir.join("book.azw3").exists(), "来源不明的 Kindle 须隔离");
+    }
+
+    /// NG-091（P0-02）：仅有输出标记、无身份的历史目录不得接管/隔离/改写，
+    /// 其中他书正常成品原样保留，另配新目录由调用方处理。
+    #[test]
+    fn reconcile_rejects_legacy_dir_without_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        crate::batch::mark_output_dir(&dir).unwrap();
+        let kf8 = kf8_container();
+        fs::write(dir.join("book.azw3"), &kf8).unwrap(); // 他书正常成品
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n另一书。\n", "另");
+        let mut prog = PublishProgress::default();
+        let owned = outcome.reconcile_progress(
+            &mut prog,
+            &dir,
+            &[KindleFormat::Kf8],
+            true,
+            &opts,
+            "另",
+            999,
+        );
+        assert!(!owned, "无身份历史目录不得接管");
+        assert_eq!(
+            fs::read(dir.join("book.azw3")).unwrap(),
+            kf8,
+            "他书正常成品不得被隔离/改写"
+        );
+        assert!(!dir.join("book.txt").exists(), "不得在来源不明目录生成产物");
+        assert!(
+            crate::batch::publication_identity(&dir).is_none(),
+            "不得向来源不明目录写入身份标记"
+        );
+    }
+
+    /// NG-095（P0-03）：EPUB 验证后 TXT 在制作期间被替换 → 发布判失效，
+    /// 身份标记绑定的是验证时的原始内容摘要，绝不事后认证被替换的内容。
+    #[test]
+    fn publish_rejects_txt_tampered_after_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n本书正文。\n", "书");
+        let mut prog = PublishProgress::default();
+        let tamper_dir = dir.clone();
+        let cb = |snap: &PublishSnapshot| {
+            // EPUB 验证完成后（相当于耗时 Kindle 转换期间）模拟 TXT 被替换。
+            if snap.epub_done {
+                let _ = fs::write(tamper_dir.join("book.txt"), "另一册书稿。");
+            }
+        };
+        let res = outcome.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut prog,
+            None,
+            Some(&cb),
+            Some(("书", 777)),
+        );
+        assert!(res.is_err(), "制作期间被替换的 TXT 须判失效");
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        assert_eq!(
+            id.files.get("book.txt").copied(),
+            prog.verified_hash("book.txt"),
+            "身份摘要须等于验证时绑定的内容"
+        );
+        assert_ne!(
+            id.files.get("book.txt").copied(),
+            Some(crate::batch::hash_bytes("另一册书稿。".as_bytes())),
+            "不得把被替换内容认证为正确"
+        );
+    }
+
+    /// NG-095（P0-03）：EPUB 验证后在制作期间被替换 → 同样判失效，不事后认证。
+    #[test]
+    fn publish_rejects_epub_tampered_after_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n本书正文。\n", "书");
+        let mut prog = PublishProgress::default();
+        let tamper_dir = dir.clone();
+        let cb = |snap: &PublishSnapshot| {
+            if snap.epub_done {
+                let _ = fs::write(tamper_dir.join("book.epub"), b"not-the-verified-epub");
+            }
+        };
+        let res = outcome.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut prog,
+            None,
+            Some(&cb),
+            Some(("书", 888)),
+        );
+        assert!(res.is_err(), "制作期间被替换的 EPUB 须判失效");
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], false);
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        assert_eq!(
+            id.files.get("book.epub").copied(),
+            prog.verified_hash("book.epub"),
+            "身份摘要须等于验证时绑定的 EPUB 内容"
+        );
+    }
+
+    /// NG-091（P0-02）：身份标记损坏视同无身份 → 不接管/不隔离/不改写来源不明目录。
+    #[test]
+    fn reconcile_rejects_corrupt_identity_without_modifying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        crate::batch::mark_output_dir(&dir).unwrap();
+        let kf8 = kf8_container();
+        fs::write(dir.join("book.azw3"), &kf8).unwrap();
+        fs::write(dir.join(crate::batch::PUBLICATION_MARKER), "{损坏的身份").unwrap();
+        let opts = ExportOptions::default();
+        let outcome = outcome_of("第1章\n另一书。\n", "另");
+        let mut prog = PublishProgress::default();
+        let owned = outcome.reconcile_progress(
+            &mut prog,
+            &dir,
+            &[KindleFormat::Kf8],
+            true,
+            &opts,
+            "另",
+            999,
+        );
+        assert!(!owned, "损坏身份视同无身份，不得接管");
+        assert_eq!(
+            fs::read(dir.join("book.azw3")).unwrap(),
+            kf8,
+            "他书正常成品不得被隔离/改写"
+        );
+        assert!(!dir.join("book.txt").exists(), "不得在来源不明目录生成产物");
     }
 }

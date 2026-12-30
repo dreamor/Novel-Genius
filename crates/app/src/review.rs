@@ -24,14 +24,24 @@ impl AppView {
             cx,
             move || {
                 let findings = core::review::quick_audit(&book.to_text());
-                let (hits, protected) = core::review::audit_hits_counted(&book);
-                Ok((findings, hits, protected))
+                let (hits, protected, by_label) = core::review::audit_hits_counted(&book);
+                Ok((findings, hits, protected, by_label))
             },
-            |v, (findings, hits, protected), cx| {
+            |v, (findings, hits, protected, by_label), cx| {
+                // 修复建议仍按 quick_audit 原始检测生成（可用性不变）。
                 v.audit.fixes = core::review::audit_fixes(&findings);
+                // NG-104：分类计数与总数同一口径——按展开 span 数（含受保护排除），
+                // 而非 quick_audit 的字符/行计数，使各类别之和恒等于检测总数。
                 v.audit.findings = findings
                     .into_iter()
-                    .map(|f| (f.label.to_owned(), f.count, f.samples))
+                    .enumerate()
+                    .map(|(i, f)| {
+                        (
+                            f.label.to_owned(),
+                            by_label.get(i).copied().unwrap_or(0),
+                            f.samples,
+                        )
+                    })
                     .collect();
                 let loaded = hits.len();
                 v.audit.hits = hits
