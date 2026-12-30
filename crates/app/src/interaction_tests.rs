@@ -1828,3 +1828,58 @@ fn recovery_snapshot_absolutizes_resource_paths(cx: &mut TestAppContext) {
     assert!(std::path::Path::new(&fp).is_absolute(), "恢复字体须绝对：{fp}");
     assert!(std::path::Path::new(&fp).is_file(), "恢复字体须仍可读：{fp}");
 }
+
+/// R10：图片封面切回文字封面须标脏并触发恢复（不再编辑便关闭也不丢改动）。
+#[gpui::test]
+fn switching_to_text_cover_marks_dirty(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "封面.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.export.cover = Cover::Image {
+            bytes: vec![0x89, 0x50, 0x4e, 0x47],
+            mime: "image/png".into(),
+        };
+        v.project.dirty = false;
+        v.project.recovery_pending = false;
+    });
+    view.update(cx, |v, cx| v.set_text_cover(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(matches!(v.export.cover, Cover::Text));
+        assert!(v.project.dirty, "切文字封面须标脏");
+        assert!(v.project.recovery_pending, "切文字封面须触发恢复");
+    });
+}
+
+/// R10：CLI 保存的 MOBI7 单格式项目，桌面打开须映射 MOBI7（而非「全部」），
+/// 再保存不把错误选择写回。
+#[gpui::test]
+fn cli_mobi7_project_loads_as_mobi7_not_all(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.kindle_format = Some("mobi7".into());
+    let proj = home.path().join("m.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert_eq!(v.export.format, Format::Mobi7, "CLI mobi7 须映射 MOBI7 而非全部");
+        assert_eq!(
+            v.export.format.kinds(),
+            &[novel_genius_core::kindle::KindleFormat::Mobi7]
+        );
+    });
+}

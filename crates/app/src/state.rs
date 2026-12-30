@@ -3,10 +3,11 @@
 //! 业务操作在各职责模块（workflow/review/rules/batch/storage 等），这里只放数据。
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Format {
     Epub,
     Mobi,
+    Mobi7,
     Azw3,
     All,
 }
@@ -15,6 +16,7 @@ impl Format {
         match self {
             Self::Epub => "EPUB",
             Self::Mobi => "MOBI 双格式",
+            Self::Mobi7 => "MOBI7",
             Self::Azw3 => "AZW3",
             Self::All => "全部",
         }
@@ -23,15 +25,18 @@ impl Format {
         match self {
             Self::Epub => &[],
             Self::Mobi => &[KindleFormat::Dual],
+            Self::Mobi7 => &[KindleFormat::Mobi7],
             Self::Azw3 => &[KindleFormat::Kf8],
             Self::All => &[KindleFormat::Dual, KindleFormat::Mobi7, KindleFormat::Kf8],
         }
     }
     /// 核心格式列表 → 界面枚举（[`Self::kinds`] 的逆；未知组合归入「全部」）。
+    /// MOBI7 单格式须精确映射，不得归入「全部」再保存写回错误选择。
     pub(crate) fn from_kinds(kinds: &[KindleFormat]) -> Self {
         match kinds {
             [] => Self::Epub,
             [KindleFormat::Dual] => Self::Mobi,
+            [KindleFormat::Mobi7] => Self::Mobi7,
             [KindleFormat::Kf8] => Self::Azw3,
             _ => Self::All,
         }

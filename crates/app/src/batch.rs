@@ -83,7 +83,14 @@ impl AppView {
                         .unwrap_or(0),
                     options,
                     converter: self.converter_path(cx),
-                    font_path: self.export.font_path.as_ref().map(PathBuf::from),
+                    // 字体相对路径按项目目录解析为绝对（与单本导出同口径），
+                    // 避免后台按进程 CWD 重读相对路径找错字体。
+                    font_path: self.export.font_path.as_ref().map(|p| {
+                        let dir = std::path::Path::new(&self.project.label)
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty());
+                        novel_genius_core::project::resolve_project_path(p, dir)
+                    }),
                 }
             }
         };
@@ -97,7 +104,17 @@ impl AppView {
             .as_ref()
             .is_some_and(|bytes| bytes.is_empty())
         {
-            options.embed_font = config.font_path.as_ref().and_then(|p| fs::read(p).ok());
+            // 读取失败明确告警，不静默当作不嵌入（与 CLI NG-088 同口径）。
+            options.embed_font = config.font_path.as_ref().and_then(|p| match fs::read(p) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    eprintln!(
+                        "注意：批处理已启用字体内嵌但读取字体失败（{}）：{e}；本次不嵌入字体。",
+                        p.display()
+                    );
+                    None
+                }
+            });
         }
         // 与单本导出一致：使用用户指定的 Calibre 路径（留空自动探测）。
         let converter = config.converter.clone().or_else(|| self.converter_path(cx));

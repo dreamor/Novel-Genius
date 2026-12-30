@@ -8,7 +8,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 APP="target/NovelGenius.app"
-BIN="target/release/novel-genius"
+# 二进制取自实际 Cargo 产物目录（尊重 CARGO_TARGET_DIR），避免自定义产物目录时
+# 误从默认 target/release 复制旧二进制装进新包。
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+BIN="$TARGET_DIR/release/novel-genius"
 
 if [[ "${1:-}" != "--no-build" ]]; then
   echo "==> 构建 release（novel-genius-app）…"
