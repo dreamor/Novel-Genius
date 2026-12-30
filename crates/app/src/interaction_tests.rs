@@ -1956,3 +1956,115 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "重做键须恢复文本"));
 }
+
+/// R11：整理（规则）预览文本 == 提交文本，含非末章边界换行保护。
+#[gpui::test]
+fn organize_preview_equals_commit_with_boundary_protection(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let mut book =
+        OwnedBook::from_text("第1章\n甲乙\n第2章\n丙丁\n", "书", None, None).unwrap();
+    book.chapters[0].body = "甲乙".into(); // 非末章无尾换行，触发边界保护
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    let proj = home.path().join("边界.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, cx| v.rule_preview(cx));
+    cx.run_until_parked();
+    let preview_text =
+        view.update(cx, |v, _| v.preview.as_ref().expect("应有预览").next.to_text());
+    assert!(preview_text.contains("甲乙\n"), "预览须已补边界换行：{preview_text:?}");
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let committed = v.loaded.as_ref().unwrap().doc.book().to_text();
+        assert_eq!(committed, preview_text, "整理预览文本须等于提交文本");
+    });
+}
+
+/// R11：相对 source_path 按项目目录解析后，导出须拒绝覆盖真实源稿（CWD 不同）。
+#[gpui::test]
+fn dictionary_export_refuses_relative_source_via_project_dir(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let src = proj_dir.join("源.txt");
+    std::fs::write(&src, "第1章\n甲\n").unwrap();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.source_path = Some("源.txt".into()); // 项目记录相对源路径（可移植项目）
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    let original = std::fs::read(&src).unwrap();
+    view.update(cx, |v, _| {
+        v.processing.review_terms = vec!["词".into()];
+        assert!(
+            v.write_dict_export(&src, "词\n").is_err(),
+            "相对源稿按项目目录解析后须拒绝覆盖"
+        );
+    });
+    assert_eq!(std::fs::read(&src).unwrap(), original, "源 TXT 字节须不变");
+}
+
+/// R11：相对参数启动（CWD 下 书包/p.ngproj）时，恢复快照路径须真正绝对化，
+/// 而非仅拼接相对目录；恢复副本写进配置目录后仍读到原图。
+#[gpui::test]
+fn recovery_absolutizes_under_relative_launch(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("pkg");
+    let assets = proj_dir.join("illustrations");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("x.png"), b"png").unwrap();
+    let book = OwnedBook::from_text("第1章\n![图](x.png)\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.resource_base = Some("illustrations".into());
+    p.save(&proj_dir.join("p.ngproj")).unwrap();
+    // 相对参数启动：CWD=home，项目路径相对。
+    let old_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(home.path()).unwrap();
+    open_book(&view, cx, std::path::PathBuf::from("pkg/p.ngproj"));
+    let parts = view.update(cx, |v, cx| v.recovery_parts(cx).expect("恢复快照").1);
+    std::env::set_current_dir(old_cwd).unwrap();
+    let rb = parts.extras.resource_base.expect("恢复须带资源基准");
+    assert!(
+        std::path::Path::new(&rb).is_absolute(),
+        "相对启动下恢复基准须真正绝对：{rb}"
+    );
+    assert!(
+        std::path::Path::new(&rb).join("x.png").is_file(),
+        "恢复基准须仍指向原图：{rb}"
+    );
+}

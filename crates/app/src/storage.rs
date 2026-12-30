@@ -638,18 +638,42 @@ impl AppView {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
         let absolutize = |p: &Path| -> PathBuf {
-            if p.is_absolute() {
+            let joined = if p.is_absolute() {
                 p.to_path_buf()
             } else {
                 project_dir
                     .as_ref()
                     .map(|d| d.join(p))
                     .unwrap_or_else(|| p.to_path_buf())
-            }
+            };
+            // 相对参数启动（如 书包/p.ngproj）时 project_dir 仍相对，拼接后还是
+            // 相对路径；须真正绝对化——存在的资源 canonicalize，否则按 CWD 补全。
+            fs::canonicalize(&joined).unwrap_or_else(|_| {
+                if joined.is_absolute() {
+                    joined
+                } else {
+                    std::env::current_dir()
+                        .map(|c| c.join(&joined))
+                        .unwrap_or(joined)
+                }
+            })
+        };
+        // image_base() 已按项目目录解析过资源基准，直接绝对化即可（不能再拼项目
+        // 目录，否则相对启动下会重复拼接成 书包/书包/…）。
+        let canonical = |p: &Path| -> PathBuf {
+            fs::canonicalize(p).unwrap_or_else(|_| {
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map(|c| c.join(p))
+                        .unwrap_or_else(|_| p.to_path_buf())
+                }
+            })
         };
         let mut extras = self.build_extras(cx);
         if let Some(base) = self.image_base() {
-            extras.resource_base = Some(absolutize(&base).display().to_string());
+            extras.resource_base = Some(canonical(&base).display().to_string());
         }
         if let Some(fp) = extras.font_path.as_deref() {
             extras.font_path = Some(absolutize(Path::new(fp)).display().to_string());

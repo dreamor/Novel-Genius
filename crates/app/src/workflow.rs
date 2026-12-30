@@ -1663,6 +1663,10 @@ impl AppView {
                     v.report("文档已变化，未提交旧快照", cx);
                     return;
                 }
+                // 预览/导出/提交同一份最终书稿：提交（Document::commit）会补非末章
+                // 边界换行，候选先做同样保护，避免无变换候选预览≠提交（changed=true）。
+                let mut result = result;
+                result.book.protect_boundaries();
                 if preview {
                     let structural = result.report.formatting.moved != 0;
                     v.start_preview(result.book, summary, result.examples, structural, cx);

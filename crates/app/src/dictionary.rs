@@ -322,7 +322,19 @@ impl AppView {
         let target = norm(path);
         let hits = |p: &Path| norm(p) == target;
         if let Some(src) = self.loaded.as_ref().and_then(|l| l.source.as_deref()) {
-            if hits(src) {
+            // 项目记录的相对 source_path 以**项目目录**解释（非进程 CWD），
+            // 否则项目目录与 CWD 不同时真正的源稿未被识别。
+            let project_dir = Path::new(&self.project.label)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty());
+            let resolved = if src.is_absolute() {
+                src.to_path_buf()
+            } else {
+                project_dir
+                    .map(|d| d.join(src))
+                    .unwrap_or_else(|| src.to_path_buf())
+            };
+            if hits(&resolved) {
                 return Err(core::Error::Book(
                     "拒绝覆盖当前源 TXT（源稿只读）；请另选导出路径".into(),
                 ));
