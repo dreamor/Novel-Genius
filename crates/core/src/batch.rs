@@ -2186,7 +2186,7 @@ mod tests {
             assert_eq!(reports.len(), 1);
             assert!(reports[0].ok, "{}", reports[0].message);
 
-            // 原稿始终只导出一份；旧产物目录��输出标记，即使不带输出目录
+            // 原稿始终只导出一份；旧产物目录的输出标记，即使不带输出目录
             // 参数的普通递归扫描也不会把它们当作输入（P1-06）。
             let all_txt = collect_inputs(std::slice::from_ref(&root), true).unwrap();
             assert_eq!(all_txt, vec![original.clone()]);

@@ -1036,7 +1036,7 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        // 转换阶段失败（转换器不存在）：沿用同一目录，TXT/EPUB 不重写��
+        // 转换阶段失败（转换器不存在）：沿用同一目录，TXT/EPUB 不重写。
         let missing = tmp.path().join("不存在-ebook-convert");
         let err = outcome
             .publish_staged(
