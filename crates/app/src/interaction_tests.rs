@@ -1607,7 +1607,7 @@ fn audit_stats_same_source_as_span_expansion(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.update(cx, |v, _| {
         let book = v.loaded.as_ref().unwrap().doc.snapshot();
-        let (hits, protected) = core::review::audit_hits_counted(&book);
+        let (hits, protected, _by_label) = core::review::audit_hits_counted(&book);
         // 结构保护排除与核心同源展开一致，且确实排除了图片路径句号。
         assert_eq!(v.audit.protected, protected, "保护排除须取同源展开计数");
         assert!(protected >= 1, "图片路径句号须计入结构保护排除");
@@ -1617,17 +1617,44 @@ fn audit_stats_same_source_as_span_expansion(cx: &mut TestAppContext) {
             v.audit.total,
             v.audit.hits.len() + v.audit.ignored + v.audit.protected + v.audit.not_loaded
         );
-        // 快速审核按行计数与展开总数不同源：旧「总数-命中数」会漏算保护排除。
+        // NG-104：分类计数已收敛到与总数同一口径（展开 span），各类别之和等于总数。
         let findings_sum: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
-        assert_ne!(
+        assert_eq!(
             findings_sum, v.audit.total,
-            "本例两种口径不同，正是 NG-103/104 要消除的相减误算"
+            "分类计数之和须等于检测总数（NG-104 同一口径）"
         );
         // 旧「快速审核总数 - 命中数」把计数单位差异误算成保护排除（本例 4 ≠ 真实 1）。
+        let quick_sum: usize = core::review::quick_audit(&book.to_text())
+            .iter()
+            .map(|f| f.count)
+            .sum();
         assert_ne!(
             v.audit.protected,
-            findings_sum.saturating_sub(hits.len()),
+            quick_sum.saturating_sub(hits.len()),
             "同源保护排除不得等于两种口径相减（NG-103/104 误算）"
+        );
+    });
+}
+
+/// NG-104（P2-02）：分类计数与总数同一命中单位。括号样例总数=1 时，分类不再
+/// 显示字符计数 4，而是与总数一致的展开命中数；各类别之和恒等于检测总数。
+#[gpui::test]
+fn audit_category_counts_share_total_unit(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "括号.txt", "第1章\n甲（乙）丙（丁）。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let sum: usize = v.audit.findings.iter().map(|(_, n, _)| n).sum();
+        assert_eq!(
+            sum, v.audit.total,
+            "分类计数之和须等于检测总数（同一口径，NG-104）"
+        );
+        assert_eq!(
+            v.audit.total,
+            v.audit.hits.len() + v.audit.ignored + v.audit.protected + v.audit.not_loaded
         );
     });
 }

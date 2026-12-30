@@ -895,12 +895,19 @@ pub fn audit_hits(book: &crate::model::OwnedBook) -> Vec<AuditHit> {
     audit_hits_counted(book).0
 }
 
-/// 与 [`audit_hits`] 同一展开，另返回**受保护结构排除的命中数**（NG-103/104）。
-/// 排除数与命中清单出自同一次逐 span 展开（同一口径），供界面统计
-/// 「结构保护排除」时直接消费，而非用快速审核计数减去命中数（两种口径相减）。
-pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usize) {
+/// 与 [`audit_hits`] 同一展开，另返回**受保护结构排除的命中数**与**逐类别展开
+/// 命中数**（NG-103/104）。三者出自同一次逐 span 展开（同一口径）：
+/// 返回 `(命中清单, 受保护排除数, 按 LABELS 对齐的类别计数)`，类别计数含受保护
+/// 排除，其总和恒等于 命中数 + 排除数。供界面「结构保护排除」与分类计数直接消费，
+/// 而非用快速审核（字符/行计数）减去命中数（两种口径相减）。
+pub fn audit_hits_counted(
+    book: &crate::model::OwnedBook,
+) -> (Vec<AuditHit>, usize, Vec<usize>) {
     let mut out = Vec::new();
     let mut protected_excluded = 0usize;
+    // NG-104：逐类别展开命中数（含受保护排除），与总数同一口径（按可定位 span，
+    // 非 quick_audit 的字符/行计数），供界面分类计数与总数统一单位。对齐 LABELS。
+    let mut by_label = vec![0usize; LABELS.len()];
     let mut titles: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     for (ci, c) in book.chapters.iter().enumerate() {
         let heading = c.heading.clone().unwrap_or_default();
@@ -925,6 +932,7 @@ pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usi
                 // NG-023：同一行多处同类命中全部展开，供同类修复全覆盖。
                 let spans = locate_all(LABELS[i], txt);
                 if spans.is_empty() {
+                    by_label[i] += 1;
                     out.push(AuditHit {
                         label: LABELS[i],
                         chapter: ci,
@@ -936,6 +944,8 @@ pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usi
                     });
                 } else {
                     for sp in spans {
+                        // NG-104：每个展开 span 都计入类别总数（含受保护排除）。
+                        by_label[i] += 1;
                         let (field, range) = field_range(heading_len, line_start, raw, sp.clone());
                         // NG-064：跳过落在资源路径/URL/HTML 内的命中。
                         if field == TextField::Body && in_protected(&range) {
@@ -973,6 +983,7 @@ pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usi
             let line_start = starts.get(ln - 1).copied().unwrap_or(0);
             let span = 0..title.len();
             let (field, range) = field_range(heading.len(), line_start, raw, span.clone());
+            by_label[I_DUP] += 1;
             out.push(AuditHit {
                 label: "重复章节名",
                 chapter: ci,
@@ -991,7 +1002,7 @@ pub fn audit_hits_counted(book: &crate::model::OwnedBook) -> (Vec<AuditHit>, usi
             h.range.as_ref().map(|r| r.start).unwrap_or(0),
         )
     });
-    (out, protected_excluded)
+    (out, protected_excluded, by_label)
 }
 
 /// 命中所在字段（NG-021）：标题或正文。界面据此直接取字节区间，
@@ -1540,12 +1551,20 @@ mod tests {
         let book =
             crate::model::OwnedBook::from_text("第1章\n甲,乙。![图](插图.png)\n", "书", None, None)
                 .unwrap();
-        let (hits, protected) = audit_hits_counted(&book);
+        let (hits, protected, by_label) = audit_hits_counted(&book);
         let half: Vec<_> = hits.iter().filter(|h| h.label == "半角标点符号").collect();
         assert_eq!(half.len(), 1, "只命中正文逗号");
         assert_eq!(protected, 1, "图片路径句号计入同源保护排除");
         // 包装函数与计数版命中一致。
         assert_eq!(audit_hits(&book).len(), hits.len());
+        // NG-104：类别计数之和 = 保护后命中 + 受保护排除（同一口径）。
+        let half_idx = LABELS.iter().position(|&l| l == "半角标点符号").unwrap();
+        assert_eq!(by_label[half_idx], 2, "逗号 1 + 受保护句号 1");
+        assert_eq!(
+            by_label.iter().sum::<usize>(),
+            hits.len() + protected,
+            "类别计数之和须等于检测总数"
+        );
     }
 
     /// NG-079：图片引用整体语法保护——紧邻中文的感叹号 `!` 不被当作半角标点修复。
