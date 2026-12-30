@@ -1528,6 +1528,42 @@ fn replace_last_with_query_in_replacement_stops(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-102：零宽正则（前瞻）替换不得在同一逻辑位置无限扩写。插入文本后零宽命中
+/// 停在插入结束边界，再次替换须停止，而非不断插入「X」展开成「XXX…甲」。
+#[gpui::test]
+fn zero_width_regex_replace_stops_no_infinite_expansion(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "零宽.txt", "第1章\n甲。\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "(?=甲)");
+    set_field(&replace, cx, "X");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| assert!(v.search.matches.len() >= 1, "前瞻须有命中"));
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲。\n"
+        );
+    });
+    // 再次替换须停止：零宽命中停在插入边界，不得展开成「XX甲」。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲。\n",
+            "零宽正则末次替换须停止，不无限扩写（NG-102）"
+        );
+    });
+}
+
 /// NG-070：超出加载上限的命中计为「尚未加载」，不误认为用户忽略。
 #[gpui::test]
 fn audit_truncated_hits_not_counted_as_ignored(cx: &mut TestAppContext) {

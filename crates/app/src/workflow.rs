@@ -1019,8 +1019,14 @@ impl AppView {
         };
         // NG-102：当前命中落在最近一次替换实际插入的区间内（末处替换重新引入查询词）
         // 时停止替换，避免对刚插入的内容反复展开；区间之前的真实命中仍可正常替换。
+        // 零宽命中（前瞻/后顾/行首尾）停在插入结束边界时同样停止——再替换会在同一
+        // 逻辑位置不断插入文本无限扩写；区间之后真正的 consuming 命中仍可继续。
         if let Some((ch, start, end)) = self.search.replace_frontier {
-            if m.chapter == ch && m.range.start >= start && m.range.start < end {
+            if m.chapter == ch
+                && m.range.start >= start
+                && m.range.start <= end
+                && (m.range.start < end || m.range.is_empty())
+            {
                 self.report("已到最后一处匹配，替换完成", cx);
                 return;
             }
