@@ -253,9 +253,14 @@ pub fn run_controlled_with_hooks(
         // 上次已完成的书：NG-035/045 按执行配置校验全部预期产物仍存在才沿用，
         // 缺失（TXT/EPUB/各 Kindle 格式/报告）则重新处理。
         if books.borrow()[i].stage == BookStage::Done {
-            let (dir, input_hash, epub_hash) = {
+            let (dir, input_hash, epub_hash, session_pid) = {
                 let b = books.borrow();
-                (b[i].dir.clone(), b[i].input_hash, b[i].epub_hash)
+                (
+                    b[i].dir.clone(),
+                    b[i].input_hash,
+                    b[i].epub_hash,
+                    b[i].publish.publication_id,
+                )
             };
             // NG-090：Done 续跑须重新确认输入版本——排队/处理期间原始小说被修改
             // 即重做，不能仅凭上次记录的摘要沿用（输入哈希为 0 的旧会话也重做）。
@@ -272,9 +277,16 @@ pub fn run_controlled_with_hooks(
                             return true;
                         }
                         // NG-090：Done 与其他状态同一内容标准——绑定身份与产物摘要。
-                        done_artifacts_bound(d, &job.formats, &file, input_hash, epub_hash)
-                            // R13/NG-074：资源内容版本变化（图片/字体/封面）须重做。
-                            && done_resources_unchanged(d, input, options)
+                        done_artifacts_bound(
+                            d,
+                            &job.formats,
+                            &file,
+                            input_hash,
+                            epub_hash,
+                            session_pid,
+                        )
+                        // R13/NG-074：资源内容版本变化（图片/字体/封面）须重做。
+                        && done_resources_unchanged(d, input, options)
                     })
                     .unwrap_or(false);
             if artifacts_ok {
@@ -681,9 +693,14 @@ pub struct PublicationIdentity {
     /// R13/NG-095：Kindle 文件名 → 来源 EPUB 内容摘要。恢复时核对 Kindle 是否由
     /// 当前 EPUB 转换而来；上游 EPUB 变化则依赖它的 Kindle 失效（旧标记缺省为空）。
     pub sources: std::collections::BTreeMap<String, u64>,
-    /// R13/NG-074：资源内容版本清单（插图/字体/封面 → 内容摘要）。资源变化后恢复/
-    /// 续跑须重做对应成品（旧标记缺省为空，退回仅产物摘要校验）。
-    pub resources: std::collections::BTreeMap<String, u64>,
+    /// R14/NG-074：资源内容版本清单（插图/字体/封面 → 内容摘要）。
+    /// None=旧版标记无资源清单（未知，退回仅产物摘要校验）；Some(空)=确认未使用
+    /// 资源；Some(清单)=确认使用了具体资源。新版含空→非空变化也须比较重做。
+    pub resources: Option<std::collections::BTreeMap<String, u64>>,
+    /// R14/NG-091：独立制作任务身份（每次制作唯一，独立于 book_id/input_hash）。
+    /// None=旧版标记无任务身份；Some=该目录归属此制作任务。恢复时会话任务身份
+    /// 与目录不符则不接管，避免同一书稿不同制作任务相互改写成品。
+    pub publication_id: Option<u64>,
 }
 
 /// 写入成书身份标记（幂等覆盖）：book_id（输入文件标识）、input_hash（输入内容
@@ -718,6 +735,7 @@ pub fn write_publication_identity_with_sources(
         files,
         sources,
         &std::collections::BTreeMap::new(),
+        None,
     )
 }
 
@@ -729,6 +747,7 @@ pub fn write_publication_identity_full(
     files: &std::collections::BTreeMap<String, u64>,
     sources: &std::collections::BTreeMap<String, u64>,
     resources: &std::collections::BTreeMap<String, u64>,
+    publication_id: Option<u64>,
 ) -> Result<()> {
     let json = serde_json::json!({
         "tool": "novel-genius",
@@ -738,6 +757,7 @@ pub fn write_publication_identity_full(
         "files": files,
         "sources": sources,
         "resources": resources,
+        "publication_id": publication_id,
     });
     let bytes = serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?;
     // NG-095：原子落盘（同目录临时文件 + 改名），中途失败不留半份身份标记，
@@ -772,20 +792,25 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
             }
         }
     }
-    let mut resources = std::collections::BTreeMap::new();
-    if let Some(obj) = v.get("resources").and_then(|f| f.as_object()) {
+    // None=旧版无 resources 字段；Some=新版（含空清单）。
+    let resources = v.get("resources").and_then(|f| f.as_object()).map(|obj| {
+        let mut m = std::collections::BTreeMap::new();
         for (name, val) in obj {
             if let Some(h) = val.as_u64() {
-                resources.insert(name.clone(), h);
+                m.insert(name.clone(), h);
             }
         }
-    }
+        m
+    });
+    // None=旧版无 publication_id 字段；Some=该目录归属此制作任务。
+    let publication_id = v.get("publication_id").and_then(|f| f.as_u64());
     Some(PublicationIdentity {
         book_id,
         input_hash,
         files,
         sources,
         resources,
+        publication_id,
     })
 }
 
@@ -1047,6 +1072,7 @@ fn done_artifacts_bound(
     book_id: &str,
     input_hash: u64,
     epub_hash: u64,
+    session_publication_id: Option<u64>,
 ) -> bool {
     // NG-093：Done 与其他状态同一归属门禁——无本工具输出标记的目录不接管。
     if !d.join(OUTPUT_MARKER).is_file() {
@@ -1060,6 +1086,13 @@ fn done_artifacts_bound(
     };
     if id.book_id != book_id || id.input_hash != input_hash {
         return false;
+    }
+    // R14/NG-091：Done 与 Running/Cancelled 同一任务身份门禁——会话与目录都记录
+    // 了独立制作任务身份且不符→目录属另一次制作，不沿用（旧会话/旧标记 None 跳过）。
+    if let (Some(session_pid), Some(dir_pid)) = (session_publication_id, id.publication_id) {
+        if session_pid != dir_pid {
+            return false;
+        }
     }
     // 会话记录与身份标记双重绑定 EPUB 摘要（标记连同产物被整体替换也能识别）。
     if epub_hash == 0 || id.files.get("book.epub").copied() != Some(epub_hash) {
@@ -1076,6 +1109,16 @@ fn done_artifacts_bound(
             return false;
         }
     }
+    // R14/P1-03：Done 同步检查 Kindle 来源 EPUB（与 Failed/Running/Cancelled 同标准），
+    // 来源与当前 EPUB 不一致不得跳过。
+    for f in formats {
+        let name = publication::filename(*f);
+        if let Some(&src) = id.sources.get(name) {
+            if src != epub_hash {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -1085,9 +1128,10 @@ fn done_resources_unchanged(d: &Path, input: &Path, options: &ExportOptions) -> 
     let Some(id) = publication_identity(d) else {
         return true;
     };
-    if id.resources.is_empty() {
+    // None=旧版无资源清单（未知）跳过；Some（含空）须实际比较。
+    let Some(recorded) = &id.resources else {
         return true;
-    }
+    };
     let Ok(bytes) = fs::read(input) else {
         return false;
     };
@@ -1095,12 +1139,19 @@ fn done_resources_unchanged(d: &Path, input: &Path, options: &ExportOptions) -> 
         return false;
     };
     let normalized = text::normalize_to_lf(&decoded);
-    let Ok(book) = OwnedBook::from_text(&normalized, "", None, None) else {
+    // 书名须非空（核心分章拒绝空书名）；资源检测只关心正文插图引用，用输入文件名
+    // 作占位书名即可，不能因空书名构造失败而误判资源变化导致带资源书籍永远重做。
+    let title = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "资源校验".to_owned());
+    let Ok(book) = OwnedBook::from_text(&normalized, &title, None, None) else {
         return false;
     };
     let mut opts = options.clone();
     opts.image_base = input.parent().map(Path::to_path_buf);
-    crate::epub::resource_manifest(&book, &opts) == id.resources
+    crate::epub::resource_manifest(&book, &opts) == *recorded
 }
 
 pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {
@@ -1539,6 +1590,186 @@ mod tests {
         assert!(reports[0].ok && reports[1].ok, "{reports:?}");
         assert!(!out_dir.join("a-2").exists());
         assert!(out_dir.join("b").join("book.epub").exists());
+    }
+
+    /// R14 P1-01：带插图书籍 Done 续跑无修改须跳过（修复空书名资源检查回归）。
+    #[test]
+    fn resume_skips_done_book_with_illustration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = in_dir.join("a.txt");
+        fs::write(&a, "第1章\n![图](p.png)\n").unwrap();
+        fs::write(in_dir.join("p.png"), b"image-bytes").unwrap();
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |b: &[BookProgress]| {
+                *sink.lock().unwrap() = b.to_vec();
+            })),
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok);
+        let books = saved.lock().unwrap().clone();
+        assert_eq!(books[0].stage, BookStage::Done);
+        // 无任何修改续跑：须跳过，不重做、不产生 -2 目录。
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let mut seen = Vec::new();
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |i, _, f| seen.push((i, f.to_owned())),
+        );
+        assert!(reports[0].ok);
+        assert!(
+            seen.is_empty(),
+            "带资源 Done 无修改须跳过，不得重做：{seen:?}"
+        );
+        assert!(!out_dir.join("a-2").exists(), "不得产生重复目录");
+    }
+
+    /// R14/P1-03：Done 快速路径同步检查 Kindle 来源 EPUB，来源不一致须拒绝。
+    #[test]
+    fn done_rejects_kindle_source_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
+        let epub_hash = content_hash(&dir.join("book.epub")).unwrap();
+        let input_hash = 123u64;
+        fs::write(dir.join("book.azw3"), b"fake-azw3").unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "book.txt".to_owned(),
+            content_hash(&dir.join("book.txt")).unwrap(),
+        );
+        files.insert("book.epub".to_owned(), epub_hash);
+        files.insert(
+            "book.azw3".to_owned(),
+            content_hash(&dir.join("book.azw3")).unwrap(),
+        );
+        let mut sources = std::collections::BTreeMap::new();
+        sources.insert("book.azw3".to_owned(), epub_hash + 1); // 来源不一致
+        write_publication_identity_full(
+            &dir,
+            "书",
+            input_hash,
+            &files,
+            &sources,
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !done_artifacts_bound(
+                &dir,
+                &[KindleFormat::Kf8],
+                "书",
+                input_hash,
+                epub_hash,
+                None
+            ),
+            "Kindle 来源与当前 EPUB 不一致 Done 须拒绝"
+        );
+        // 来源一致则通过。
+        sources.insert("book.azw3".to_owned(), epub_hash);
+        write_publication_identity_full(
+            &dir,
+            "书",
+            input_hash,
+            &files,
+            &sources,
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(done_artifacts_bound(
+            &dir,
+            &[KindleFormat::Kf8],
+            "书",
+            input_hash,
+            epub_hash,
+            None
+        ));
+    }
+
+    /// R14/NG-091：Done 快速路径同步检查独立制作任务身份——会话任务身份与目录
+    /// 不符须拒绝（同书稿不同制作任务不得相互沿用）；相符或旧会话 None 则通过。
+    #[test]
+    fn done_rejects_other_publication_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
+        let epub_hash = content_hash(&dir.join("book.epub")).unwrap();
+        let input_hash = 123u64;
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "book.txt".to_owned(),
+            content_hash(&dir.join("book.txt")).unwrap(),
+        );
+        files.insert("book.epub".to_owned(), epub_hash);
+        write_publication_identity_full(
+            &dir,
+            "书",
+            input_hash,
+            &files,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            Some(42),
+        )
+        .unwrap();
+        assert!(
+            done_artifacts_bound(&dir, &[], "书", input_hash, epub_hash, Some(42)),
+            "同一制作任务 Done 须沿用"
+        );
+        assert!(
+            !done_artifacts_bound(&dir, &[], "书", input_hash, epub_hash, Some(43)),
+            "不同制作任务 Done 须拒绝"
+        );
+        assert!(
+            done_artifacts_bound(&dir, &[], "书", input_hash, epub_hash, None),
+            "旧会话无任务身份退回产物摘要校验"
+        );
     }
 
     /// NG-020：输入文件在上次处理后被修改，续跑必须整体重新处理该书，

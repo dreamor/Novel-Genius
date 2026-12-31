@@ -1348,6 +1348,57 @@ fn desktop_save_as_cross_dir_pins_resource_base(cx: &mut TestAppContext) {
     );
 }
 
+/// R14/NG-086：相对参数启动下跨目录另存，相对字体路径须真正绝对化到**原项目
+/// 目录**（CWD 补全 + canonicalize），绝不漂移到目标新目录的同名字体。
+#[gpui::test]
+fn desktop_save_as_font_absolute_under_relative_launch(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("pkg");
+    std::fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    std::fs::write(proj_dir.join("fonts/f.ttf"), b"font-original").unwrap();
+    let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.font_path = Some("fonts/f.ttf".into());
+    p.extras.embed_font = Some(true);
+    p.save(&proj_dir.join("p.ngproj")).unwrap();
+    // 目标新目录放同名但不同内容的字体，验证另存不漂移过去。
+    let target = home.path().join("target");
+    std::fs::create_dir_all(target.join("fonts")).unwrap();
+    std::fs::write(target.join("fonts/f.ttf"), b"font-other").unwrap();
+    // 相对参数启动：CWD=home，项目路径相对（项目目录解析为相对 "pkg"）。
+    let old_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(home.path()).unwrap();
+    open_book(&view, cx, std::path::PathBuf::from("pkg/p.ngproj"));
+    view.update(cx, |v, cx| v.save_project_to(target.join("b.ngproj"), cx));
+    cx.run_until_parked();
+    std::env::set_current_dir(old_cwd).unwrap();
+    let loaded = Project::load(&target.join("b.ngproj")).unwrap();
+    let fp = loaded.extras.font_path.expect("另存须带字体路径");
+    let fp_path = std::path::Path::new(&fp);
+    assert!(fp_path.is_absolute(), "相对启动另存字体须真正绝对：{fp}");
+    assert_eq!(
+        std::fs::canonicalize(fp_path).unwrap(),
+        std::fs::canonicalize(proj_dir.join("fonts/f.ttf")).unwrap(),
+        "字体须指向原项目目录而非目标新目录"
+    );
+    assert_eq!(
+        std::fs::read(fp_path).unwrap(),
+        b"font-original",
+        "另存后仍须读到原字体内容"
+    );
+}
+
 /// NG-098：桌面相对资源基准按**项目文件目录**解析，绝不依赖进程当前目录，
 /// 也不漂移到源 TXT 目录——与核心 `Project::resource_base` 同一解析。
 #[gpui::test]
