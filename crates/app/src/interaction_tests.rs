@@ -1958,10 +1958,13 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("x");
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "字符须输入"));
-    cx.dispatch_action(editor::Undo);
+    // 真实组合键投递（非直接 dispatch_action）：验证按键能解析为 Undo/Redo。
+    let undo_key = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+    let redo_key = if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-shift-z" };
+    cx.simulate_keystrokes(undo_key);
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "甲", "撤销键须还原文本"));
-    cx.dispatch_action(editor::Redo);
+    cx.simulate_keystrokes(redo_key);
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "重做键须恢复文本"));
 }
@@ -2134,4 +2137,49 @@ fn batch_font_read_failure_warns_in_ui(cx: &mut TestAppContext) {
         // 面板渲染含告警（不 panic）。
         let _ = v.batch_panel(cx);
     });
+}
+
+/// R12 P1-05：真实操作链——创建带字体配置的项目→字体路径不存在→保存→打开→
+/// 批处理。打开即缺失字体（font_bytes=None）时批处理仍须持续告警。
+#[gpui::test]
+fn batch_warns_when_project_font_missing_on_open(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("proj");
+    std::fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(true);
+    p.extras.font_path = Some("fonts/缺失.ttf".into());
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert!(v.export.embed_font, "用户要求内嵌");
+        assert!(v.export.font_bytes.is_none(), "打开即缺失字体");
+    });
+    let input = write_book(home.path(), "批处理书.txt", "第1章\n甲\n");
+    let out = home.path().join("out");
+    view.update(cx, |v, _| {
+        v.batch.inputs = vec![input];
+        v.batch.out = Some(out);
+    });
+    view.update(cx, |v, cx| v.batch_run(cx));
+    view.update(cx, |v, _| {
+        assert!(
+            v.batch.font_warning.is_some(),
+            "打开即缺失字体批处理须告警（font_bytes=None 场景）"
+        );
+    });
+    cx.run_until_parked();
 }

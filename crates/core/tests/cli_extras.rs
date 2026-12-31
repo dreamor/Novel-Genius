@@ -1053,3 +1053,44 @@ fn save_as_into_resource_base_still_pins_font_to_project_dir() {
         "另存到资源基准目录时字体仍须基于项目目录固定（NG-099）：{fp}"
     );
 }
+
+/// R12 P1-04：以相对路径打开项目（CWD 下 P/a.ngproj），跨目录另存时相对字体须
+/// 绝对指向原项目目录（工作目录/P/fonts/custom.ttf），而非相对拼接漂移。
+#[test]
+fn save_as_relative_project_open_pins_font_absolute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    let p_dir = work.join("P");
+    fs::create_dir_all(p_dir.join("fonts")).unwrap();
+    fs::write(p_dir.join("fonts/custom.ttf"), b"font").unwrap();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(false);
+    p.extras.font_path = Some("fonts/custom.ttf".into());
+    p.save(&p_dir.join("a.ngproj")).unwrap();
+    let b_dir = work.join("B");
+    fs::create_dir_all(&b_dir).unwrap();
+    let out = work.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(work)
+        .arg("P/a.ngproj") // 相对路径打开
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", "B/copy.ngproj"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&b_dir.join("copy.ngproj")).unwrap();
+    let fp = loaded.extras.font_path.expect("字体路径须固定");
+    assert_eq!(
+        fs::canonicalize(&fp).unwrap(),
+        fs::canonicalize(p_dir.join("fonts/custom.ttf")).unwrap(),
+        "相对打开项目另存字体须绝对指向原项目目录：{fp}"
+    );
+}

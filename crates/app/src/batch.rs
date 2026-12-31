@@ -62,8 +62,10 @@ impl AppView {
             Some(cfg) => cfg,
             None => {
                 let mut options = self.export_options(cx);
-                // 字体字节不随会话落盘：只留「启用内嵌」标记，续跑按 font_path 重载。
-                if options.embed_font.is_some() {
+                // 字体字节不随会话落盘：只要用户要求内嵌就清空字节，强制按 font_path
+                // 重载——不论当前是否已加载字体（打开即缺失字体 font_bytes=None 时
+                // 也要触发重载与告警，R12 P1-05）。
+                if self.export.embed_font {
                     options.embed_font = Some(Vec::new());
                 }
                 core::batch::BatchConfig {
@@ -100,11 +102,12 @@ impl AppView {
         let retry = config.retries;
         let mut options = config.options.clone();
         let mut font_warn = None;
-        if options
+        // 「用户要求内嵌」与「当前是否加载字体」分开判断：空字节标记代表要求内嵌。
+        let embed_requested = options
             .embed_font
             .as_ref()
-            .is_some_and(|bytes| bytes.is_empty())
-        {
+            .is_some_and(|bytes| bytes.is_empty());
+        if embed_requested {
             // 读取失败明确告警，不静默当作不嵌入（与 CLI NG-088 同口径）。
             options.embed_font = config.font_path.as_ref().and_then(|p| match fs::read(p) {
                 Ok(bytes) => Some(bytes),
@@ -116,6 +119,13 @@ impl AppView {
                     None
                 }
             });
+            // 要求内嵌但最终未加载字体（未指定路径或读取失败）：持续告警。
+            if options.embed_font.is_none() && font_warn.is_none() {
+                font_warn = Some(
+                    "批处理已启用字体内嵌但未加载字体（未指定字体路径或读取失败）；本次不嵌入字体。"
+                        .to_owned(),
+                );
+            }
         }
         // 告警持久展示在批处理面板：self.report 的状态会被随后的「正在批量处理…」
         // 运行状态覆盖，故同时存入 font_warning 字段供面板持续展示。
