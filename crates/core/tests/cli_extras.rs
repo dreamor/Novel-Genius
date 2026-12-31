@@ -1128,14 +1128,16 @@ fn save_as_bare_filename_missing_font_pins_absolute() {
     let fp = loaded.extras.font_path.expect("字体路径须固定");
     let fp_path = Path::new(&fp);
     assert!(fp_path.is_absolute(), "缺失字体也须绝对化：{fp}");
-    // 字体缺失无法 canonicalize 全路径；去掉 Windows verbatim 前缀后比较预期位置。
-    let norm = |p: &Path| -> PathBuf {
+    // 按路径分量比较（跨平台分隔符/verbatim 前缀一致）；字体缺失无法 canonicalize
+    // 全路径，CWD 已绝对化解析短名。
+    let expected = fs::canonicalize(work).unwrap().join("fonts/custom.ttf");
+    let strip_verbatim = |p: &Path| -> PathBuf {
         let s = p.to_string_lossy();
         PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
     };
     assert_eq!(
-        norm(fp_path),
-        norm(&fs::canonicalize(work).unwrap().join("fonts/custom.ttf")),
+        strip_verbatim(fp_path).components().collect::<Vec<_>>(),
+        strip_verbatim(&expected).components().collect::<Vec<_>>(),
         "须指向原工作目录的字体预期位置：{fp}"
     );
 }
