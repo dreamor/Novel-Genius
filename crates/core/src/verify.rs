@@ -20,33 +20,35 @@ fn mismatch(part: &str) -> Error {
 /// 把实际 XHTML 段落的行内结构序列化为规范串：文本/插图/强调/换行**按出现顺序**，
 /// 强调递归，相邻文本合并。与期望规范串逐字比较可识别「同文字、不同插图/强调位置」
 /// （R12 P1-03）——分离比较纯文本与元素列表会放过位置变化。
-fn actual_inline(node: Node<'_, '_>) -> String {
-    let mut s = String::new();
+fn actual_inline_tree(node: Node<'_, '_>) -> Vec<crate::epub::InlineNode> {
+    use crate::epub::InlineNode;
+    let mut nodes = Vec::new();
     let mut text = String::new();
     for child in node.children() {
         if child.is_text() {
             text.push_str(child.text().unwrap_or(""));
         } else if child.is_element() {
             if !text.is_empty() {
-                s.push_str(&format!("T({text})"));
-                text.clear();
+                nodes.push(InlineNode::Text(std::mem::take(&mut text)));
             }
             let name = child.tag_name().name();
             match name {
-                "img" => s.push_str(&format!(
-                    "I({},{})",
-                    child.attribute("src").unwrap_or(""),
-                    child.attribute("alt").unwrap_or("")
-                )),
-                "br" => s.push('B'),
-                _ => s.push_str(&format!("E({name},{})", actual_inline(child))),
+                "img" => nodes.push(InlineNode::Image {
+                    src: child.attribute("src").unwrap_or("").to_owned(),
+                    alt: child.attribute("alt").unwrap_or("").to_owned(),
+                }),
+                "br" => nodes.push(InlineNode::Break),
+                _ => nodes.push(InlineNode::Element {
+                    name: name.to_owned(),
+                    children: actual_inline_tree(child),
+                }),
             }
         }
     }
     if !text.is_empty() {
-        s.push_str(&format!("T({text})"));
+        nodes.push(InlineNode::Text(text));
     }
-    s
+    nodes
 }
 
 // 一次只解压、解析一个 XML 条目。错误只含固定文件名和位置，不带原文或解析器片段。
@@ -176,7 +178,13 @@ fn navigation(root: Node<'_, '_>, book: &OwnedBook, ncx: bool, front: bool) -> b
 /// 摘要读第二份（期间被替换）导致记录了未经验证的内容。读取/验证失败不返回摘要。
 pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<u64> {
     let bytes = fs::read(path)?;
-    let mut zip = ZipArchive::new(Cursor::new(bytes.clone()))?;
+    epub_bytes(&bytes, book, options)
+}
+
+/// 验证给定 EPUB 字节并返回这份内容的摘要（R13：验证与摘要同份数据，调用方可据此
+/// 建立不可变转换输入快照）。读取/验证失败不返回摘要。
+pub fn epub_bytes(bytes: &[u8], book: &OwnedBook, options: &ExportOptions) -> Result<u64> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes.to_vec()))?;
     {
         let mut first = zip.by_index(0)?;
         let mut mime = String::new();
@@ -241,16 +249,16 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<u6
             // 正文段：按完整行内结构（文本/插图/强调/换行的顺序与嵌套）逐字比较，
             // 插图/强调位置变化须失败（R12 P1-03）。
             let lines_ok = c.body.split_terminator('\n').all(|line| {
-                let expected = crate::epub::line_inline_canonical(line, &images);
+                let expected = crate::epub::line_inline_tree(line, &images);
                 let Some(p) = nodes.next() else {
                     return false;
                 };
-                p.has_tag_name("p") && actual_inline(p) == expected
+                p.has_tag_name("p") && actual_inline_tree(p) == expected
             });
             lines_ok && nodes.next().is_none()
         })?;
     }
-    Ok(crate::batch::hash_bytes(&bytes))
+    Ok(crate::batch::hash_bytes(bytes))
 }
 
 #[cfg(test)]

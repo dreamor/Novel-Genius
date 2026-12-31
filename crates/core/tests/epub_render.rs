@@ -283,3 +283,24 @@ fn reconcile_rejects_epub_with_changed_cover_same_text() {
         "封面变化（同文字）须拒绝接管 EPUB，不得仅凭结构回读覆盖历史摘要"
     );
 }
+
+/// R13 P2-02：正文本身含规范串特殊组合（甲)BT(乙）与 甲<br/>乙 不得误判相同。
+/// 强类型树形比较消除拼接字符串歧义。
+#[test]
+fn verify_distinguishes_text_that_looks_like_inline_encoding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = ExportOptions::default();
+    // 纯文本「甲)BT(乙」与「甲<br/>乙」结构不同，旧规范串都会序列化成 T(甲)BT(乙)。
+    let book1 = OwnedBook::from_text("第1章\n甲)BT(乙\n", "书", None, None).unwrap();
+    let book2 = OwnedBook::from_text("第1章\n甲<br/>乙\n", "书", None, None).unwrap();
+    let out1 = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book1)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    out1.publish(&dir, &[], None, &opts).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&dir.join("book.epub"), &book2, &opts).is_err(),
+        "纯文本与真实换行结构须区分，不得误判相同"
+    );
+}

@@ -95,6 +95,30 @@ pub(crate) struct Images {
     pub missing: Vec<String>,
 }
 
+/// 资源内容版本清单（R13/NG-074）：插图（按原始引用路径）、字体、封面的实际内容
+/// 摘要。资源变化（同名图片换内容、字体重装、封面更换）后清单变化，恢复/续跑据此
+/// 判断须重做对应成品，而非默认沿用旧资源。
+pub fn resource_manifest(
+    book: &crate::model::OwnedBook,
+    options: &ExportOptions,
+) -> std::collections::BTreeMap<String, u64> {
+    let mut m = std::collections::BTreeMap::new();
+    let images = collect_images(&book.as_book(), options.image_base.as_deref());
+    for (raw, &idx) in &images.by_path {
+        m.insert(
+            format!("image:{raw}"),
+            crate::batch::hash_bytes(&images.items[idx].bytes),
+        );
+    }
+    if let Some(font) = &options.embed_font {
+        m.insert("font".to_owned(), crate::batch::hash_bytes(font));
+    }
+    if let Cover::Image { bytes, .. } = &options.cover {
+        m.insert("cover".to_owned(), crate::batch::hash_bytes(bytes));
+    }
+    m
+}
+
 /// 按扩展名给出 EPUB 核心图片 MIME；非核心类型返回 None（保留字面，不嵌入）。
 fn image_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -390,40 +414,62 @@ fn line_html(line: &str, images: &Images) -> String {
 /// 回读校验用：一行正文的**完整行内结构**规范串（与 [`line_html`] 同一解析逻辑）。
 /// 文本/插图/强调/换行按出现顺序序列化，强调递归，相邻文本合并。比较规范串可识别
 /// 「同文字、不同插图/强调位置」——分离比较纯文本与元素列表会放过位置变化（R12 P1-03）。
-pub(crate) fn line_inline_canonical(line: &str, images: &Images) -> String {
-    segments_inline(&line_segments(line, images))
+/// 行内结构强类型节点（R13 P2-02）：用树形比较取代拼接规范串，消除正文本身含
+/// `T(…)`/`I(…)`/`B` 等组合时的序列化歧义。相邻文本合并。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlineNode {
+    Text(String),
+    Image {
+        src: String,
+        alt: String,
+    },
+    Break,
+    Element {
+        name: String,
+        children: Vec<InlineNode>,
+    },
 }
 
-fn segments_inline(segs: &[Segment]) -> String {
-    let mut s = String::new();
+pub(crate) fn line_inline_tree(line: &str, images: &Images) -> Vec<InlineNode> {
+    segments_inline_tree(&line_segments(line, images))
+}
+
+fn segments_inline_tree(segs: &[Segment]) -> Vec<InlineNode> {
+    let mut nodes = Vec::new();
     let mut text = String::new();
     for seg in segs {
-        let flush = |s: &mut String, text: &mut String| {
-            if !text.is_empty() {
-                s.push_str(&format!("T({text})"));
-                text.clear();
-            }
-        };
         match seg {
             Segment::Text(t) => text.push_str(t),
             Segment::Img { href, alt } => {
-                flush(&mut s, &mut text);
-                s.push_str(&format!("I({href},{alt})"));
+                if !text.is_empty() {
+                    nodes.push(InlineNode::Text(std::mem::take(&mut text)));
+                }
+                nodes.push(InlineNode::Image {
+                    src: href.clone(),
+                    alt: alt.clone(),
+                });
             }
             Segment::Tag { name, inner } => {
-                flush(&mut s, &mut text);
-                s.push_str(&format!("E({name},{})", segments_inline(inner)));
+                if !text.is_empty() {
+                    nodes.push(InlineNode::Text(std::mem::take(&mut text)));
+                }
+                nodes.push(InlineNode::Element {
+                    name: name.clone(),
+                    children: segments_inline_tree(inner),
+                });
             }
             Segment::Br => {
-                flush(&mut s, &mut text);
-                s.push('B');
+                if !text.is_empty() {
+                    nodes.push(InlineNode::Text(std::mem::take(&mut text)));
+                }
+                nodes.push(InlineNode::Break);
             }
         }
     }
     if !text.is_empty() {
-        s.push_str(&format!("T({text})"));
+        nodes.push(InlineNode::Text(text));
     }
-    s
+    nodes
 }
 
 /// EPUB 包版本。

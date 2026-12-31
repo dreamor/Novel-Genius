@@ -1072,18 +1072,37 @@ fn run(mut opts: Options) -> Result<()> {
                 // 区分字体来源（R12 P1-04）：显式 --embed-font 按调用 CWD 读取；
                 // 继承项目字体按原项目目录（相对打开项目时也绝对化）；TXT 直接成书
                 // 按 CWD。最终拼接结果再绝对化，避免相对项目目录导致字体路径漂移。
+                // CWD 绝对化（canonicalize 解析 Windows 短名等），字体缺失也保留
+                // 正确的绝对预期位置。
+                let cwd_canon = || {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| fs::canonicalize(&d).unwrap_or(d))
+                };
                 let font_base = if has("--embed-font") {
-                    std::env::current_dir().ok()
+                    cwd_canon()
                 } else if is_project {
-                    source
-                        .parent()
-                        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+                    // 仅文件名打开项目时 parent() 为空路径，项目目录即调用 CWD；
+                    // 非空父目录绝对化（相对打开也正确）。
+                    match source.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        Some(d) => fs::canonicalize(d).ok(),
+                        None => cwd_canon(),
+                    }
                 } else {
-                    std::env::current_dir().ok()
+                    cwd_canon()
                 }
                 .unwrap_or_else(|| target_parent.to_path_buf());
                 let joined = font_base.join(&fp);
-                let abs = fs::canonicalize(&joined).unwrap_or(joined);
+                // 不依赖字体文件存在才绝对化：缺失时保留正确的绝对预期位置。
+                let abs = fs::canonicalize(&joined).unwrap_or_else(|_| {
+                    if joined.is_absolute() {
+                        joined
+                    } else {
+                        std::env::current_dir()
+                            .map(|c| c.join(&joined))
+                            .unwrap_or(joined)
+                    }
+                });
                 project.extras.font_path = Some(abs.display().to_string());
             }
         }

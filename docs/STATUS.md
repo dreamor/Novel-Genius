@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 272 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵、`epub_render.rs` 独立成品断言与 `kindle_dependency.rs` 真实 Calibre Kindle 依赖测试；桌面 91 通过：58 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 274 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵、`epub_render.rs` 独立成品断言与 `kindle_dependency.rs` 真实 Calibre Kindle 依赖/不可变快照测试；桌面 91 通过：58 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -360,6 +360,36 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 （NG-040）、统一资源解析对象、批处理复用统一 preflight（NG-060）与运行前完整展开
 （NG-059）、白名单精确到单命中（NG-071）。
 
+## 4k. 第十三轮复核修复（不可变成书输入与资源版本，2026-12-31）
+
+第十三轮审查基于 2c3811b，核心 P0 是「EPUB 转换期间被替换又恢复」的时间窗口混用。
+逐项核实并修复，聚焦两个核心目标：不可变成书输入 + 明确产物依赖；统一资源版本管理。
+
+| 问题 | 当前状态 | 涉及模块 | 修复内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **P0-01 转换期间替换又恢复混用** | ✅ | core `workflow.rs`/`kindle/calibre.rs` | Calibre 从已验证 EPUB 字节的不可变临时快照（.epub）转换，而非公开 book.epub；快照须等于已验证摘要 | `epub_swapped_during_conversion_then_restored_kindle_still_correct`（真实 Calibre 反向读取） |
+| P1-01 Kindle 临时→发布重读 | ✅ | core `kindle/calibre.rs`/`workflow.rs` | convert_epub_controlled 临时阶段一次读取，容器复查与摘要同份字节返回 (info, hash)；发布后仅一致性复查；KindleArtifact 绑定来源 EPUB 摘要 | 上述成品测试 |
+| P1-02 恢复会话/身份不一致 | ✅ | core `workflow.rs` | reconcile 核对会话 verified_hashes 的 EPUB 摘要与目录身份，不一致→不接管另配新目录 | `reconcile_rejects_dir_when_session_epub_hash_differs` |
+| P1-03 资源更新续跑沿用旧图 | ✅ | core `epub.rs`/`workflow.rs`/`batch.rs` | resource_manifest（插图/字体/封面内容摘要）写入身份；reconcile 与 Done 续跑重算比较，资源变化→EPUB+Kindle 失效重做 | `reconcile_invalidates_epub_when_image_content_changes` |
+| P1-04 仅文件名+缺失字体绝对化 | ✅ | core `bin/ng-book.rs` | parent 空回退 CWD，字体缺失也绝对化保留预期位置 | `save_as_bare_filename_missing_font_pins_absolute` |
+| P2-01 批处理字体随启动目录漂移 | ✅ | app `batch.rs` | 会话字体路径真正绝对化 | 代码路径覆盖 |
+| P2-02 行内规范串歧义 | ✅ | core `epub.rs`/`verify.rs` | 改强类型 InlineNode 树比较（Text/Image/Break/Element），消除 T(…)/B 拼接歧义 | `verify_distinguishes_text_that_looks_like_inline_encoding` |
+| fmt | ✅ | core `workflow.rs` | is_none_or 格式修正 | cargo fmt --check |
+
+**Kindle 来源依赖**：PublicationIdentity 增 sources（Kindle→来源 EPUB 摘要）与 resources
+（资源内容版本）。恢复时核对 Kindle 来源等于当前 EPUB，上游变化则下游失效。
+
+**五条硬性验收标准当前状态**：
+1. 任何恢复不修改他书正常成品 → ✅。
+2. TXT/EPUB/Kindle 来自同一份最终书稿 → ✅（不可变快照转换 + 来源绑定 + 资源版本；真实 Calibre 反向读取验证转换期间替换又恢复仍正确）。
+3. 自动校对不破坏图片/链接结构 → 🟡（常规场景与行内顺序回读已保护；用户正则逐规则保护 NG-040 待续）。
+4. 同一项目保存/另存/恢复/导出资源一致 → 🟡（资源版本绑定/字体绝对化已修；统一资源解析对象化待续）。
+5. 非正式保存不覆盖原稿/项目/用户文件 → ✅。
+
+**仍待续**（非发布阻断）：用户正则及查找替换逐规则结构保护（NG-040）、批处理统一
+preflight（NG-060）与运行前完整展开（NG-059）、白名单单命中粒度（NG-071）、统一资源
+解析对象、Calibre 日志线程生命周期（P2-03，Kindling 替换规划中）、Kindling 可行性验证。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
@@ -384,7 +414,7 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 规则引擎：PCRE2（.NET 平衡组等方言不支持）；EasyPub/txtFormat 的 .NET 正则只列候选，须人工确认。
 - ng 预设 33–51 全部为 highlight（定位）模式，不自动改书；catalog deferred 25 条待黑盒差分。
 - 自动恢复存档零克隆（含编辑态：草稿覆盖与全书克隆均在后台）；阅读分页；严禁 UI 线程跑全本正则。
-- 分支基线说明：第三/四/五/六/七/八/九/十/十一轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16/#18/#19），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十二轮 `fix/analysis-round12` 基于 bd9e39f 修复两个发布阻断 P0（词典硬链接覆盖源稿、EPUB 异常遗留错误 Kindle）及验证摘要同份/恢复历史摘要/回读行内顺序/CLI 字体绝对化/批处理缺失字体告警/macOS Cmd+Z 真实按键/CLI 原子拒覆盖另存/Calibre stderr 限时等待。
+- 分支基线说明：第三/四/五/六/七/八/九/十/十一/十二轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16/#18/#19/#22），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十三轮 `fix/analysis-round13` 基于 2c3811b 以不可变 EPUB 转换快照彻底解决转换期间替换又恢复的 Kindle 混用，并绑定 Kindle 来源 EPUB 版本、资源内容版本（NG-074）、恢复会话/身份双重校验、行内强类型比较、字体绝对化遗漏。
 
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 
