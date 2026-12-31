@@ -479,7 +479,11 @@ fn deterministic_error(e: &Error) -> bool {
             true
         }
         Error::Book(m) => {
-            m.contains("规则编译失败") || m.contains("无法启动") || m.contains("插图无法嵌入")
+            m.contains("规则编译失败")
+                || m.contains("无法启动")
+                || m.contains("插图无法嵌入")
+                || m.contains("插图缺失")
+                || m.contains("制作前检查未通过")
         }
         _ => false,
     }
@@ -564,6 +568,50 @@ fn attempt_one(
     // 插图相对路径以该输入文件所在目录解析。
     let mut options = options.clone();
     options.image_base = input.parent().map(Path::to_path_buf);
+    // 批处理输出根目录按需创建（与 publish_staged 同一行为），使制作前检查的
+    // 输出目录可用性判断基于真实存在的上级目录。
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // NG-060：批处理复用与 CLI/桌面同一制作前检查（service::preflight）。阻断级
+    // （2）错误直接失败该书（此时尚未发布，不产生半成品目录）；风险级（1）计入
+    // 报告提示，统一所有成书入口的检查口径（空章/重号/缺作者/缺图/Calibre 等）。
+    let risky_rules = job
+        .rules
+        .rules
+        .iter()
+        .filter(|r| r.enabled && r.replacement.as_deref() == Some(""))
+        .count()
+        + usize::from(job.rules.literals_enabled && !job.rules.literals.is_empty());
+    let checks = crate::service::preflight(crate::service::PreflightInput {
+        book: &outcome.book,
+        image_base: options.image_base.as_deref(),
+        dir: &dir,
+        formats: &job.formats,
+        converter,
+        epub_version: options.version,
+        font_missing: false,
+        risky_rules,
+    });
+    // 插图缺失属 EPUB 阶段失败：由 publish_staged 在写出 TXT 后按阶段报错（保留
+    // 部分产物供 Failed 续跑校验，NG-063），不在此预先阻断；其余阻断级（书名/
+    // 输出目录不可用）才整本拒绝。插图缺失与风险级一并计入报告提示。
+    let blocks: Vec<&str> = checks
+        .iter()
+        .filter(|(lv, t)| *lv == 2 && !t.contains("插图缺失"))
+        .map(|(_, t)| t.as_str())
+        .collect();
+    if !blocks.is_empty() {
+        return Err(Error::Book(format!(
+            "制作前检查未通过：{}",
+            blocks.join("；")
+        )));
+    }
+    let preflight_warnings: Vec<String> = checks
+        .iter()
+        .filter(|(lv, t)| *lv == 1 || (*lv == 2 && t.contains("插图缺失")))
+        .map(|(_, t)| t.clone())
+        .collect();
     // NG-090/091/092/093：按当前书稿内容 + 目录归属验证磁盘已有产物，统一所有
     // 恢复状态。归属不符（他书/他版本）或无标记目录不接管、不修改，另配新目录。
     let book_id = input.display().to_string();
@@ -597,7 +645,15 @@ fn attempt_one(
         Some(&stage_cb),
         Some((&book_id, state.input_hash)),
     )?;
-    Ok((chapters, format!("{summary}；已导出到 {}", dir.display())))
+    let warning_suffix = if preflight_warnings.is_empty() {
+        String::new()
+    } else {
+        format!("；制作前检查注意：{}", preflight_warnings.join("、"))
+    };
+    Ok((
+        chapters,
+        format!("{summary}；已导出到 {}{warning_suffix}", dir.display()),
+    ))
 }
 
 /// 文件名自然排序：数字段按数值比较（「第2章」<「第10章」），其余按字符；
@@ -2066,6 +2122,47 @@ mod tests {
             .map(|e| e.unwrap().path())
             .any(|d| d.join("book.txt").is_file() && d.join("book.epub").is_file());
         assert!(complete, "须重新生成完整 TXT+EPUB");
+    }
+
+    /// NG-060：批处理复用统一制作前检查——风险项（空章/重号/缺作者）计入报告，
+    /// 与 CLI/桌面同一 service::preflight 口径；插图缺失按阶段失败不预先阻断。
+    #[test]
+    fn batch_report_includes_unified_preflight_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = in_dir.join("a.txt");
+        // 含空章 + 重号，文件名无作者署名。
+        fs::write(&a, "第1章 甲\n正文。\n第1章 乙\n \n").unwrap();
+        let job = BatchJob {
+            inputs: vec![a],
+            rules: RuleLibrary::default(),
+            out_dir: tmp.path().join("out"),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports = run(&job, None, |_, _, _| {});
+        assert!(reports[0].ok, "{}", reports[0].message);
+        assert!(
+            reports[0].message.contains("制作前检查注意"),
+            "报告须含统一制作前检查提示：{}",
+            reports[0].message
+        );
+        assert!(
+            reports[0].message.contains("空章"),
+            "{}",
+            reports[0].message
+        );
+        assert!(
+            reports[0].message.contains("重号"),
+            "{}",
+            reports[0].message
+        );
+        assert!(
+            reports[0].message.contains("作者"),
+            "{}",
+            reports[0].message
+        );
     }
 
     /// NG-076/091：中断目录中混入他书 EPUB，续跑须按归属/内容识别，不接管、

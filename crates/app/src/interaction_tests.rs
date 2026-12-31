@@ -449,6 +449,40 @@ fn batch_cancel_uses_unified_task_state(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-059：运行前完整展开目录输入供核对——递归展开嵌套 TXT（自然排序、排除非
+/// TXT 与输出目录），输入变化后清除过期预览。
+#[gpui::test]
+fn batch_preview_expansion_lists_nested_txt_before_run(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let src = home.path().join("src");
+    let sub = src.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(src.join("a.txt"), "第1章\n甲\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "第1章\n乙\n").unwrap();
+    std::fs::write(src.join("note.md"), "非 TXT").unwrap();
+    let out = home.path().join("out");
+    view.update(cx, |v, _| {
+        v.batch.inputs = vec![src.clone()];
+        v.batch.recursive = true;
+        v.batch.out = Some(out.clone());
+    });
+    view.update(cx, |v, cx| v.batch_preview_expansion(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let files = v.batch.expanded_preview.as_ref().expect("须有展开预览");
+        assert_eq!(files.len(), 2, "递归展开两个 TXT：{files:?}");
+        assert!(files.iter().any(|p| p.ends_with("a.txt")));
+        assert!(files.iter().any(|p| p.ends_with("b.txt")));
+        assert!(!files.iter().any(|p| p.ends_with("note.md")));
+    });
+    // 输入变化后预览清除（避免展示过期展开）。
+    view.update(cx, |v, cx| v.batch_remove_input(0, cx));
+    view.update(cx, |v, _| {
+        assert!(v.batch.expanded_preview.is_none(), "输入变化须清除过期预览");
+    });
+}
+
 /// #21 启动恢复批处理会话：输入/输出/结果与中断标记跨重启保留。
 #[gpui::test]
 fn batch_session_restored_on_startup(cx: &mut TestAppContext) {
