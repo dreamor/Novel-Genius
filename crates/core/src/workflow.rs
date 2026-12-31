@@ -434,27 +434,40 @@ fn check_txt(book: &OwnedBook, text: &str) -> TxtRoundTrip {
 }
 
 /// 转换并复查容器，返回**实际复查那份内容**的摘要（R12 P1-02：验证与摘要同份数据）。
+/// Kindle 成品验证结果（R13 P1-01/NG-095）：内容摘要在临时文件阶段与容器复查绑定
+/// 同份字节，并记录来源 EPUB 摘要。发布后仅一致性复查，不重新认定产物来源。
+struct KindleArtifact {
+    content_hash: u64,
+    source_epub_hash: u64,
+}
+
+/// 从**不可变 EPUB 快照**转换并复查容器。摘要取自临时阶段验证的字节；发布到正式
+/// 路径后只做一致性复查（dest 内容须等于已验证字节），不依赖转换前后公开文件恰好相同。
 fn convert_and_check(
     exe: &Path,
-    epub: &Path,
+    epub_snapshot: &Path,
     dest: &Path,
     format: KindleFormat,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<u64> {
-    kindle::calibre::convert_epub_controlled(
+    source_epub_hash: u64,
+) -> Result<KindleArtifact> {
+    let (_info, temp_hash) = kindle::calibre::convert_epub_controlled(
         exe,
-        epub,
+        epub_snapshot,
         dest,
         format,
         cancel,
         kindle::calibre::DEFAULT_TIMEOUT,
     )?;
-    let bytes = fs::read(dest)?;
-    let info = kindle::inspect(&bytes).map_err(|e| Error::Book(format!("容器复查失败：{e}")))?;
-    if info.format != format {
-        return Err(Error::Book("实际版本与请求不符".into()));
+    // 发布后一致性复查：正式文件内容须与临时阶段验证的字节一致。
+    let dest_bytes = fs::read(dest)?;
+    if crate::batch::hash_bytes(&dest_bytes) != temp_hash {
+        return Err(Error::Book("Kindle 发布后内容与验证不符".into()));
     }
-    Ok(crate::batch::hash_bytes(&bytes))
+    Ok(KindleArtifact {
+        content_hash: temp_hash,
+        source_epub_hash,
+    })
 }
 
 /// 单本书的发布进度。失败重试复用同一输出目录：已完成的阶段不重做，
@@ -472,6 +485,9 @@ pub struct PublishProgress {
     /// 发布结束前据此复查磁盘文件是否仍是验证过的那份；身份标记也由此写入，
     /// 绝不事后重读磁盘重新认证被替换的内容。
     verified_hashes: BTreeMap<String, u64>,
+    /// R13/NG-095：Kindle 成品绑定的来源 EPUB 摘要（Kindle 文件名 → EPUB 摘要）。
+    /// 恢复时据此核对 Kindle 是否由当前 EPUB 转换而来，上游变化则下游失效。
+    kindle_sources: BTreeMap<String, u64>,
 }
 
 /// 可持久化的发布进度快照（P1-05 批处理断点续跑）：跨进程恢复阶段状态，
@@ -489,6 +505,9 @@ pub struct PublishSnapshot {
     /// NG-095：验证时绑定的产物内容摘要，跨进程续跑沿用（旧会话缺省为空）。
     #[serde(default)]
     pub verified_hashes: BTreeMap<String, u64>,
+    /// R13：Kindle 来源 EPUB 摘要，跨进程续跑沿用（旧会话缺省为空）。
+    #[serde(default)]
+    pub kindle_sources: BTreeMap<String, u64>,
 }
 
 impl PublishProgress {
@@ -506,6 +525,7 @@ impl PublishProgress {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             verified_hashes: self.verified_hashes.clone(),
+            kindle_sources: self.kindle_sources.clone(),
         }
     }
 
@@ -543,6 +563,7 @@ impl PublishProgress {
             warnings: s.warnings,
             verified,
             verified_hashes: s.verified_hashes,
+            kindle_sources: s.kindle_sources,
         }
     }
 
@@ -721,16 +742,29 @@ impl Outcome {
                     // 保守拒绝（容器正确只证明是 AZW3，不证明是本书的 AZW3）。
                     None => false,
                 };
-                if container_ok && hash_ok {
+                // R13/NG-095：Kindle 来源 EPUB 须等于当前已验证 EPUB；上游 EPUB
+                // 变化则依赖它的 Kindle 失效。旧标记无来源记录时以内容摘要为准。
+                let current_epub = progress.verified_hashes.get("book.epub").copied();
+                let recorded_source =
+                    identity.as_ref().and_then(|id| id.sources.get(name)).copied();
+                let source_ok = match recorded_source {
+                    Some(src) => current_epub == Some(src),
+                    None => true,
+                };
+                if container_ok && hash_ok && source_ok {
                     if !progress.formats_done.contains(&f) {
                         progress.formats_done.push(f);
                     }
                     if let Some(h) = recorded {
                         progress.verified_hashes.insert(name.to_owned(), h);
                     }
+                    if let Some(src) = recorded_source {
+                        progress.kindle_sources.insert(name.to_owned(), src);
+                    }
                 } else {
                     progress.formats_done.retain(|x| *x != f);
                     progress.verified_hashes.remove(name);
+                    progress.kindle_sources.remove(name);
                     if p.is_file() {
                         quarantine(&p);
                     }
@@ -842,8 +876,9 @@ impl Outcome {
             if !progress.epub_done {
                 publication::write_outputs(&self.book.as_book(), dir, &[], None, options)?;
                 let epub = dir.join("book.epub");
-                // NG-095/P1-02：验证与摘要同份数据——verify::epub 返回所验证内容的摘要。
-                let h = verify::epub(&epub, &self.book, options)?;
+                // NG-095/P1-02：一次读取，验证与摘要同份数据。
+                let bytes = fs::read(&epub)?;
+                let h = verify::epub_bytes(&bytes, &self.book, options)?;
                 progress
                     .verified
                     .insert("book.epub", "元数据、目录、章节与段落回读");
@@ -856,23 +891,60 @@ impl Outcome {
             let epub = dir.join("book.epub");
             let exe = kindle::calibre::executable(converter);
             let mut failures = Vec::new();
-            for &format in formats {
-                if progress.formats_done.contains(&format) {
-                    continue;
-                }
-                let name = publication::filename(format);
-                match convert_and_check(&exe, &epub, &dir.join(name), format, cancel) {
-                    Ok(h) => {
-                        progress.verified.insert(name, "仅检查容器结构与版本");
-                        // NG-095/P1-02：绑定本阶段复查通过的 Kindle 内容摘要（同份数据）。
-                        progress.verified_hashes.insert(name.to_owned(), h);
-                        progress.formats_done.push(format);
-                        if let Some(cb) = on_stage {
-                            cb(&progress.snapshot());
-                        }
+            if !formats.is_empty() {
+                // 不可变转换输入快照（R13 P0-01）：从已验证 EPUB 字节建立临时快照，
+                // Calibre 从快照转换而非公开 book.epub——转换期间公开文件被替换又
+                // 恢复也不混用。快照内容须等于已验证摘要，否则拒绝转换。
+                let epub_hash = progress
+                    .verified_hashes
+                    .get("book.epub")
+                    .copied()
+                    .unwrap_or(0);
+                // 快照须带 .epub 扩展名（Calibre 要求输入文件有扩展名）。
+                let mut snapshot = tempfile::Builder::new()
+                    .prefix(".ng-epub-snapshot-")
+                    .suffix(".epub")
+                    .tempfile_in(dir)?;
+                {
+                    let bytes = fs::read(&epub)?;
+                    if crate::batch::hash_bytes(&bytes) != epub_hash {
+                        return Err(Error::Book("EPUB 与已验证内容不符，拒绝转换".into()));
                     }
-                    Err(e) => failures.push(format!("{name}：{e}")),
+                    snapshot.write_all(&bytes)?;
+                    snapshot.flush()?;
                 }
+                let snap_path = snapshot.path().to_path_buf();
+                for &format in formats {
+                    if progress.formats_done.contains(&format) {
+                        continue;
+                    }
+                    let name = publication::filename(format);
+                    match convert_and_check(
+                        &exe,
+                        &snap_path,
+                        &dir.join(name),
+                        format,
+                        cancel,
+                        epub_hash,
+                    ) {
+                        Ok(artifact) => {
+                            progress.verified.insert(name, "仅检查容器结构与版本");
+                            progress
+                                .verified_hashes
+                                .insert(name.to_owned(), artifact.content_hash);
+                            // 绑定来源 EPUB 版本（R13/NG-095）。
+                            progress
+                                .kindle_sources
+                                .insert(name.to_owned(), artifact.source_epub_hash);
+                            progress.formats_done.push(format);
+                            if let Some(cb) = on_stage {
+                                cb(&progress.snapshot());
+                            }
+                        }
+                        Err(e) => failures.push(format!("{name}：{e}")),
+                    }
+                }
+                drop(snapshot);
             }
             if !failures.is_empty() {
                 return Err(Error::Book(failures.join("；")));
@@ -948,17 +1020,25 @@ impl Outcome {
                     files.insert("book.epub".to_owned(), h);
                 }
             }
+            let mut sources = BTreeMap::new();
             for &f in formats {
                 if progress.formats_done.contains(&f) {
                     let name = crate::publication::filename(f);
                     if let Some(&h) = progress.verified_hashes.get(name) {
                         files.insert(name.to_owned(), h);
                     }
+                    if let Some(&src) = progress.kindle_sources.get(name) {
+                        sources.insert(name.to_owned(), src);
+                    }
                 }
             }
-            if let Err(e) =
-                crate::batch::write_publication_identity(dir, book_id, input_hash, &files)
-            {
+            if let Err(e) = crate::batch::write_publication_identity_with_sources(
+                dir,
+                book_id,
+                input_hash,
+                &files,
+                &sources,
+            ) {
                 let msg = format!("成书身份标记写入失败：{e}");
                 result = match result {
                     Err(prev) => Err(Error::Book(format!("{prev}；{msg}"))),

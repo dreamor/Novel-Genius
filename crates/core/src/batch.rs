@@ -676,6 +676,9 @@ pub struct PublicationIdentity {
     pub input_hash: u64,
     /// 文件名 → 已验证内容 FNV-1a 摘要（book.txt/book.epub/book.azw3…）。
     pub files: std::collections::BTreeMap<String, u64>,
+    /// R13/NG-095：Kindle 文件名 → 来源 EPUB 内容摘要。恢复时核对 Kindle 是否由
+    /// 当前 EPUB 转换而来；上游 EPUB 变化则依赖它的 Kindle 失效（旧标记缺省为空）。
+    pub sources: std::collections::BTreeMap<String, u64>,
 }
 
 /// 写入成书身份标记（幂等覆盖）：book_id（输入文件标识）、input_hash（输入内容
@@ -686,12 +689,30 @@ pub fn write_publication_identity(
     input_hash: u64,
     files: &std::collections::BTreeMap<String, u64>,
 ) -> Result<()> {
+    write_publication_identity_with_sources(
+        dir,
+        book_id,
+        input_hash,
+        files,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// 写成书身份标记，附 Kindle 来源 EPUB 摘要（R13/NG-095）。
+pub fn write_publication_identity_with_sources(
+    dir: &Path,
+    book_id: &str,
+    input_hash: u64,
+    files: &std::collections::BTreeMap<String, u64>,
+    sources: &std::collections::BTreeMap<String, u64>,
+) -> Result<()> {
     let json = serde_json::json!({
         "tool": "novel-genius",
         "kind": "publication",
         "book_id": book_id,
         "input_hash": input_hash,
         "files": files,
+        "sources": sources,
     });
     let bytes = serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?;
     // NG-095：原子落盘（同目录临时文件 + 改名），中途失败不留半份身份标记，
@@ -718,10 +739,19 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
             }
         }
     }
+    let mut sources = std::collections::BTreeMap::new();
+    if let Some(obj) = v.get("sources").and_then(|f| f.as_object()) {
+        for (name, val) in obj {
+            if let Some(h) = val.as_u64() {
+                sources.insert(name.clone(), h);
+            }
+        }
+    }
     Some(PublicationIdentity {
         book_id,
         input_hash,
         files,
+        sources,
     })
 }
 

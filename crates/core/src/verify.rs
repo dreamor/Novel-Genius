@@ -176,7 +176,13 @@ fn navigation(root: Node<'_, '_>, book: &OwnedBook, ncx: bool, front: bool) -> b
 /// 摘要读第二份（期间被替换）导致记录了未经验证的内容。读取/验证失败不返回摘要。
 pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<u64> {
     let bytes = fs::read(path)?;
-    let mut zip = ZipArchive::new(Cursor::new(bytes.clone()))?;
+    epub_bytes(&bytes, book, options)
+}
+
+/// 验证给定 EPUB 字节并返回这份内容的摘要（R13：验证与摘要同份数据，调用方可据此
+/// 建立不可变转换输入快照）。读取/验证失败不返回摘要。
+pub fn epub_bytes(bytes: &[u8], book: &OwnedBook, options: &ExportOptions) -> Result<u64> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes.to_vec()))?;
     {
         let mut first = zip.by_index(0)?;
         let mut mime = String::new();
@@ -250,7 +256,7 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<u6
             lines_ok && nodes.next().is_none()
         })?;
     }
-    Ok(crate::batch::hash_bytes(&bytes))
+    Ok(crate::batch::hash_bytes(bytes))
 }
 
 #[cfg(test)]

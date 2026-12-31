@@ -95,6 +95,7 @@ pub fn convert_epub(
     format: KindleFormat,
 ) -> Result<KindleInfo> {
     convert_epub_controlled(exe, epub, destination, format, None, DEFAULT_TIMEOUT)
+        .map(|(info, _hash)| info)
 }
 
 /// 外部转换默认超时：大型书籍转换可能需要数分钟，超时视为失败并保留 EPUB。
@@ -109,7 +110,7 @@ pub fn convert_epub_controlled(
     format: KindleFormat,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     timeout: std::time::Duration,
-) -> Result<KindleInfo> {
+) -> Result<(KindleInfo, u64)> {
     let suffix = if format == KindleFormat::Kf8 {
         "azw3"
     } else {
@@ -220,7 +221,9 @@ pub fn convert_epub_controlled(
             tail.trim()
         )));
     }
-    let info = inspect(&fs::read(&temp)?)
+    // 在临时文件阶段一次性读取：容器复查与内容摘要建立在同份字节上（R13 P1-01）。
+    let bytes = fs::read(&temp)?;
+    let info = inspect(&bytes)
         .map_err(|e| Error::Book(format!("Calibre 输出未通过结构检查：{e}")))?;
     if info.format != format {
         return Err(Error::Book(format!(
@@ -228,8 +231,9 @@ pub fn convert_epub_controlled(
             info.format
         )));
     }
+    let content_hash = crate::batch::hash_bytes(&bytes);
     temp.persist_noclobber(destination).map_err(|e| e.error)?;
-    Ok(info)
+    Ok((info, content_hash))
 }
 
 #[cfg(test)]
