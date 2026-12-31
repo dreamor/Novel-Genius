@@ -1095,7 +1095,14 @@ fn done_resources_unchanged(d: &Path, input: &Path, options: &ExportOptions) -> 
         return false;
     };
     let normalized = text::normalize_to_lf(&decoded);
-    let Ok(book) = OwnedBook::from_text(&normalized, "", None, None) else {
+    // 书名须非空（核心分章拒绝空书名）；资源检测只关心正文插图引用，用输入文件名
+    // 作占位书名即可，不能因空书名构造失败而误判资源变化导致带资源书籍永远重做。
+    let title = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "资源校验".to_owned());
+    let Ok(book) = OwnedBook::from_text(&normalized, &title, None, None) else {
         return false;
     };
     let mut opts = options.clone();
@@ -1539,6 +1546,66 @@ mod tests {
         assert!(reports[0].ok && reports[1].ok, "{reports:?}");
         assert!(!out_dir.join("a-2").exists());
         assert!(out_dir.join("b").join("book.epub").exists());
+    }
+
+    /// R14 P1-01：带插图书籍 Done 续跑无修改须跳过（修复空书名资源检查回归）。
+    #[test]
+    fn resume_skips_done_book_with_illustration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = in_dir.join("a.txt");
+        fs::write(&a, "第1章\n![图](p.png)\n").unwrap();
+        fs::write(in_dir.join("p.png"), b"image-bytes").unwrap();
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let hooks = BatchHooks {
+            resume: vec![],
+            persist: Some(std::sync::Arc::new(move |b: &[BookProgress]| {
+                *sink.lock().unwrap() = b.to_vec();
+            })),
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok);
+        let books = saved.lock().unwrap().clone();
+        assert_eq!(books[0].stage, BookStage::Done);
+        // 无任何修改续跑：须跳过，不重做、不产生 -2 目录。
+        let hooks = BatchHooks {
+            resume: books,
+            persist: None,
+        };
+        let mut seen = Vec::new();
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &hooks,
+            |i, _, f| seen.push((i, f.to_owned())),
+        );
+        assert!(reports[0].ok);
+        assert!(seen.is_empty(), "带资源 Done 无修改须跳过，不得重做：{seen:?}");
+        assert!(!out_dir.join("a-2").exists(), "不得产生重复目录");
     }
 
     /// NG-020：输入文件在上次处理后被修改，续跑必须整体重新处理该书，
