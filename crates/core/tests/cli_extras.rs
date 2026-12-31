@@ -1094,3 +1094,42 @@ fn save_as_relative_project_open_pins_font_absolute() {
         "相对打开项目另存字体须绝对指向原项目目录：{fp}"
     );
 }
+
+/// R13 P1-04：仅文件名打开项目（source.parent() 为空）且字体暂时缺失，另存仍须
+/// 把字体固定为绝对预期位置（原工作目录），不依赖字体存在才绝对化。
+#[test]
+fn save_as_bare_filename_missing_font_pins_absolute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        meta(),
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(false);
+    p.extras.font_path = Some("fonts/custom.ttf".into()); // 字体不存在
+    p.save(&work.join("a.ngproj")).unwrap();
+    let b_dir = work.join("B");
+    fs::create_dir_all(&b_dir).unwrap();
+    let out = work.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-book"))
+        .current_dir(work)
+        .arg("a.ngproj") // 仅文件名打开
+        .arg(&out)
+        .args(["--format", "epub", "--save-project", "B/copy.ngproj"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stdout(&result));
+    let loaded = Project::load(&b_dir.join("copy.ngproj")).unwrap();
+    let fp = loaded.extras.font_path.expect("字体路径须固定");
+    assert!(Path::new(&fp).is_absolute(), "缺失字体也须绝对化：{fp}");
+    assert_eq!(
+        Path::new(&fp),
+        fs::canonicalize(work).unwrap().join("fonts/custom.ttf"),
+        "须指向原工作目录的字体预期位置：{fp}"
+    );
+}

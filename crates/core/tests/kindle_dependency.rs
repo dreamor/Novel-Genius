@@ -169,7 +169,7 @@ fn epub_swapped_during_conversion_then_restored_kindle_still_correct() {
     std::env::remove_var("NG_ORIG_EPUB");
     std::env::remove_var("NG_REAL_CALIBRE");
     res.unwrap(); // 公开 EPUB 已恢复 E，最终复查通过
-    // 反向读取 AZW3：须为 E（来自不可变快照），不得为 A。
+                  // 反向读取 AZW3：须为 E（来自不可变快照），不得为 A。
     let back = tmp.path().join("back.txt");
     let st = std::process::Command::new(&exe)
         .arg(dir_e.join("book.azw3"))

@@ -693,8 +693,8 @@ impl Outcome {
             .as_ref()
             .and_then(|id| id.files.get("book.epub"))
             .copied();
-        let epub_hash_matches = historical_epub_hash
-            .is_none_or(|h| crate::batch::content_hash(&epub_path) == Some(h));
+        let epub_hash_matches =
+            historical_epub_hash.is_none_or(|h| crate::batch::content_hash(&epub_path) == Some(h));
         let verified_epub = if epub_path.is_file() && epub_hash_matches {
             verify::epub(&epub_path, &self.book, options).ok()
         } else {
@@ -745,8 +745,10 @@ impl Outcome {
                 // R13/NG-095：Kindle 来源 EPUB 须等于当前已验证 EPUB；上游 EPUB
                 // 变化则依赖它的 Kindle 失效。旧标记无来源记录时以内容摘要为准。
                 let current_epub = progress.verified_hashes.get("book.epub").copied();
-                let recorded_source =
-                    identity.as_ref().and_then(|id| id.sources.get(name)).copied();
+                let recorded_source = identity
+                    .as_ref()
+                    .and_then(|id| id.sources.get(name))
+                    .copied();
                 let source_ok = match recorded_source {
                     Some(src) => current_epub == Some(src),
                     None => true,
@@ -1033,11 +1035,7 @@ impl Outcome {
                 }
             }
             if let Err(e) = crate::batch::write_publication_identity_with_sources(
-                dir,
-                book_id,
-                input_hash,
-                &files,
-                &sources,
+                dir, book_id, input_hash, &files, &sources,
             ) {
                 let msg = format!("成书身份标记写入失败：{e}");
                 result = match result {

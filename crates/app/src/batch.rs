@@ -85,13 +85,22 @@ impl AppView {
                         .unwrap_or(0),
                     options,
                     converter: self.converter_path(cx),
-                    // 字体相对路径按项目目录解析为绝对（与单本导出同口径），
-                    // 避免后台按进程 CWD 重读相对路径找错字体。
+                    // 字体相对路径按项目目录解析并真正绝对化（R13 P2-01）：会话
+                    // 保存的字体路径不随下次启动目录漂移；缺失字体也保留绝对预期位置。
                     font_path: self.export.font_path.as_ref().map(|p| {
                         let dir = std::path::Path::new(&self.project.label)
                             .parent()
                             .filter(|d| !d.as_os_str().is_empty());
-                        novel_genius_core::project::resolve_project_path(p, dir)
+                        let resolved = novel_genius_core::project::resolve_project_path(p, dir);
+                        fs::canonicalize(&resolved).unwrap_or_else(|_| {
+                            if resolved.is_absolute() {
+                                resolved
+                            } else {
+                                std::env::current_dir()
+                                    .map(|c| c.join(&resolved))
+                                    .unwrap_or(resolved)
+                            }
+                        })
                     }),
                 }
             }

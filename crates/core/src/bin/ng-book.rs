@@ -1075,15 +1075,27 @@ fn run(mut opts: Options) -> Result<()> {
                 let font_base = if has("--embed-font") {
                     std::env::current_dir().ok()
                 } else if is_project {
-                    source
-                        .parent()
-                        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+                    // 仅文件名打开项目时 parent() 为空路径，项目目录即调用 CWD；
+                    // 非空父目录绝对化（相对打开也正确）。
+                    match source.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        Some(d) => fs::canonicalize(d).ok(),
+                        None => std::env::current_dir().ok(),
+                    }
                 } else {
                     std::env::current_dir().ok()
                 }
                 .unwrap_or_else(|| target_parent.to_path_buf());
                 let joined = font_base.join(&fp);
-                let abs = fs::canonicalize(&joined).unwrap_or(joined);
+                // 不依赖字体文件存在才绝对化：缺失时保留正确的绝对预期位置。
+                let abs = fs::canonicalize(&joined).unwrap_or_else(|_| {
+                    if joined.is_absolute() {
+                        joined
+                    } else {
+                        std::env::current_dir()
+                            .map(|c| c.join(&joined))
+                            .unwrap_or(joined)
+                    }
+                });
                 project.extras.font_path = Some(abs.display().to_string());
             }
         }

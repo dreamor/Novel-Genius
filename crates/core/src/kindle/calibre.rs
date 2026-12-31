@@ -223,8 +223,8 @@ pub fn convert_epub_controlled(
     }
     // 在临时文件阶段一次性读取：容器复查与内容摘要建立在同份字节上（R13 P1-01）。
     let bytes = fs::read(&temp)?;
-    let info = inspect(&bytes)
-        .map_err(|e| Error::Book(format!("Calibre 输出未通过结构检查：{e}")))?;
+    let info =
+        inspect(&bytes).map_err(|e| Error::Book(format!("Calibre 输出未通过结构检查：{e}")))?;
     if info.format != format {
         return Err(Error::Book(format!(
             "需要 {format:?}，转换器实际输出 {:?}",
