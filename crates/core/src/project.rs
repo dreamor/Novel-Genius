@@ -455,6 +455,16 @@ impl Project {
         Ok(())
     }
 
+    /// 原子**新建**存档：绝不覆盖任何已有文件（persist_noclobber）。用于 CLI 另存
+    /// 等禁止覆盖的新建场景——最终落盘时原子拒绝覆盖，而非依赖提前 try_exists
+    /// 检查（检查与写入之间存在并发覆盖窗口）。目标已存在即失败。
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.write_temp_normalized(path)?
+            .persist_noclobber(path)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
     /// 只读指定的项目存档并校验，绝不打开其中记录的源文件。
     pub fn load(path: &Path) -> Result<Self> {
         Self::from_json(&fs::read_to_string(path)?)
@@ -943,6 +953,26 @@ mod tests {
             Some(Path::new("/tmp/样例.txt")),
         )
         .unwrap()
+    }
+
+    /// R12 6.1：save_new 原子拒覆盖——目标已存在即失败，原文件不变；
+    /// 模拟并发另存：两个进程都通过 try_exists 检查后，后落盘者仍被拒绝。
+    #[test]
+    fn save_new_refuses_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ngproj");
+        let first = sample();
+        first.save_new(&path).unwrap(); // 新建成功
+        let original = fs::read(&path).unwrap();
+        // 另一份不同书稿试图另存到同一目标（并发窗口后的落盘）：须失败。
+        let mut second = sample();
+        second.book.title = "另一书".into();
+        assert!(second.save_new(&path).is_err(), "save_new 须拒绝覆盖已有目标");
+        assert_eq!(fs::read(&path).unwrap(), original, "原项目须未被覆盖");
+        assert_eq!(Project::load(&path).unwrap().book.title, "书");
+        // save（正式保存）仍允许覆盖。
+        second.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap().book.title, "另一书");
     }
 
     #[test]

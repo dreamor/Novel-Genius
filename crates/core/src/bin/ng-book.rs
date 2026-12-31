@@ -1100,9 +1100,11 @@ fn run(mut opts: Options) -> Result<()> {
             },
         );
         project.extras.history.truncate(50);
+        // 原子拒覆盖新建（save_new）：即便并发另存同一目标，落盘时也拒绝覆盖，
+        // 不依赖前面的 try_exists 检查（检查-写入存在并发窗口）。
         project
-            .save(path)
-            .map_err(|e| Error::Book(format!("保存项目失败：{e}")))?;
+            .save_new(path)
+            .map_err(|e| Error::Book(format!("保存项目失败（目标已存在或不可写）：{e}")))?;
         println!("项目存档：{}", path.display());
     }
     Ok(())

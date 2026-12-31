@@ -2040,6 +2040,28 @@ fn dictionary_export_refuses_relative_source_via_project_dir(cx: &mut TestAppCon
     assert_eq!(std::fs::read(&src).unwrap(), original, "源 TXT 字节须不变");
 }
 
+/// R12 P0-01：词典导出到源稿的硬链接别名（不同路径、同一底层文件）须拒绝，
+/// 源稿不被覆盖。路径比较无法识别硬链接，统一 write_new 原子拒覆盖才可靠。
+#[gpui::test]
+fn dictionary_export_refuses_hardlink_alias_of_source(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let src = write_book(home.path(), "原稿.txt", "第1章\n甲你好\n");
+    let alias = home.path().join("别名.txt");
+    std::fs::hard_link(&src, &alias).unwrap();
+    open_book(&view, cx, src.clone());
+    let original = std::fs::read(&src).unwrap();
+    view.update(cx, |v, _| {
+        v.processing.review_terms = vec!["词".into()];
+        assert!(
+            v.write_dict_export(&alias, "词A\n词B\n").is_err(),
+            "导出到源稿硬链接别名须拒绝"
+        );
+    });
+    assert_eq!(std::fs::read(&src).unwrap(), original, "源稿须未被覆盖");
+    assert_eq!(std::fs::read(&alias).unwrap(), original, "别名（同一文件）须未被覆盖");
+}
+
 /// R11：相对参数启动（CWD 下 书包/p.ngproj）时，恢复快照路径须真正绝对化，
 /// 而非仅拼接相对目录；恢复副本写进配置目录后仍读到原图。
 #[gpui::test]

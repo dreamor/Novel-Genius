@@ -345,8 +345,10 @@ impl AppView {
                 "拒绝覆盖当前项目文件；请另选导出路径".into(),
             ));
         }
-        fs::write(path, content)?;
-        Ok(())
+        // 源稿只读：统一用 write_new（persist_noclobber）拒绝覆盖**任何**已有文件。
+        // 路径比较无法识别硬链接/别名指向同一底层文件，原子拒覆盖才是可靠保证。
+        core::workflow::write_new(path, content.as_bytes())
+            .map_err(|e| core::Error::Book(format!("导出失败（目标已存在，不覆盖）：{e}")))
     }
 
     /// 导出审阅词典（每行一词，可直接再导入；报告 §6.2 词典可迁移）。
