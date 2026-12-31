@@ -77,6 +77,25 @@ fn check_xml<R: Read + Seek>(
     Ok(())
 }
 
+/// R14/6.2：核对 ZIP 内某资源条目的**实际字节**与制作时收集的资源一致。
+/// XHTML 正确指向 `images/imgN.png` 不等于该图片内容正确——条目缺失或内容被
+/// 替换/损坏都须失败。摘要比较避免大图片逐字节常驻两份。
+fn check_resource_bytes<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    name: &str,
+    expected: &[u8],
+) -> Result<()> {
+    let mut actual = Vec::new();
+    zip.by_name(name)
+        .map_err(|_| mismatch(name))?
+        .read_to_end(&mut actual)
+        .map_err(|_| mismatch(name))?;
+    if crate::batch::hash_bytes(&actual) != crate::batch::hash_bytes(expected) {
+        return Err(mismatch(&format!("{name} 资源内容")));
+    }
+    Ok(())
+}
+
 fn package(root: Node<'_, '_>, book: &OwnedBook, v3: bool, ncx: bool) -> bool {
     let find = |tag: &str| root.children().find(|n| n.has_tag_name(tag));
     let (Some(meta), Some(manifest), Some(spine)) =
@@ -258,6 +277,20 @@ pub fn epub_bytes(bytes: &[u8], book: &OwnedBook, options: &ExportOptions) -> Re
             lines_ok && nodes.next().is_none()
         })?;
     }
+    // R14/6.2：回读不止核对插图引用结构，还须核对 ZIP 内**实际资源字节**与制作时
+    // 收集的资源一致——正文引用→Manifest→ZIP 实际文件→内容摘要→原始资源摘要。
+    // 插图由导出器原样写入（images.items[idx].bytes），逐张核对实际字节。
+    for item in &images.items {
+        check_resource_bytes(&mut zip, &format!("OEBPS/{}", item.href), &item.bytes)?;
+    }
+    // 图片封面同样原样写入 cover.{ext}，核对实际字节。
+    if let crate::epub::Cover::Image { bytes, mime } = &options.cover {
+        let ext = crate::epub::cover_ext(mime, bytes)?;
+        check_resource_bytes(&mut zip, &format!("OEBPS/cover.{ext}"), bytes)?;
+    }
+    // 字体导出前会按成书用字子集化（font::subset_ttf），ZIP 内 font.ttf 与原始
+    // 字体字节不同，故不做字节比对；其存在性由 content.opf manifest 校验，资源
+    // 版本由 resource_manifest 绑定原始字体身份。
     Ok(crate::batch::hash_bytes(bytes))
 }
 
@@ -295,6 +328,82 @@ mod tests {
         dst.finish().unwrap();
         let msg = epub(&path, &book, &options).unwrap_err().to_string();
         assert!(msg.contains("toc.ncx"));
+    }
+
+    /// R14/6.2：ZIP 内插图实际字节被替换（XHTML/Manifest 仍正确指向 images/img0.png）
+    /// 须回读失败——引用结构正确不等于图片内容正确。
+    #[test]
+    fn tampered_image_bytes_fail_even_when_xhtml_ref_correct() {
+        use std::io::{Cursor, Write};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("p.png"), b"image-original").unwrap();
+        let book = OwnedBook::from_text("第1章\n![图](p.png)\n", "书", None, None).unwrap();
+        let options = ExportOptions {
+            image_base: Some(dir.path().to_path_buf()),
+            ..ExportOptions::epub2_default()
+        };
+        let mut buf = Cursor::new(Vec::new());
+        write_epub(&mut buf, &book.as_book(), &options).unwrap();
+        epub_bytes(buf.get_ref(), &book, &options).unwrap();
+        // 重打包：仅替换插图条目字节，引用结构保持不变。
+        let mut src = ZipArchive::new(buf).unwrap();
+        let path = dir.path().join("tampered.epub");
+        let mut dst = zip::ZipWriter::new(File::create(&path).unwrap());
+        let mut replaced = false;
+        for i in 0..src.len() {
+            let entry = src.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            if name == "OEBPS/images/img0.png" {
+                dst.start_file(&name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                dst.write_all(b"image-TAMPERED").unwrap();
+                replaced = true;
+            } else {
+                dst.raw_copy_file(entry).unwrap();
+            }
+        }
+        dst.finish().unwrap();
+        assert!(replaced, "须找到插图条目");
+        let msg = epub(&path, &book, &options).unwrap_err().to_string();
+        assert!(msg.contains("img0.png"), "须因插图实际内容不符失败：{msg}");
+    }
+
+    /// R14/6.2：图片封面实际字节被替换（cover.html 仍指向 cover.png）须回读失败。
+    #[test]
+    fn tampered_cover_image_bytes_fail() {
+        use std::io::{Cursor, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+        let options = ExportOptions {
+            cover: crate::epub::Cover::Image {
+                bytes: b"cover-original".to_vec(),
+                mime: "image/png".into(),
+            },
+            ..ExportOptions::epub2_default()
+        };
+        let mut buf = Cursor::new(Vec::new());
+        write_epub(&mut buf, &book.as_book(), &options).unwrap();
+        epub_bytes(buf.get_ref(), &book, &options).unwrap();
+        let mut src = ZipArchive::new(buf).unwrap();
+        let path = dir.path().join("tampered.epub");
+        let mut dst = zip::ZipWriter::new(File::create(&path).unwrap());
+        let mut replaced = false;
+        for i in 0..src.len() {
+            let entry = src.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            if name == "OEBPS/cover.png" {
+                dst.start_file(&name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                dst.write_all(b"cover-TAMPERED").unwrap();
+                replaced = true;
+            } else {
+                dst.raw_copy_file(entry).unwrap();
+            }
+        }
+        dst.finish().unwrap();
+        assert!(replaced, "须找到封面条目");
+        let msg = epub(&path, &book, &options).unwrap_err().to_string();
+        assert!(msg.contains("cover.png"), "须因封面实际内容不符失败：{msg}");
     }
 
     #[test]

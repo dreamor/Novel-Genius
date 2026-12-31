@@ -661,7 +661,7 @@ pub fn write_epub<W: Write + Seek>(
 }
 
 /// 校验封面图片并给出扩展名；只接受 EPUB 核心图片类型。
-fn cover_ext(mime: &str, bytes: &[u8]) -> Result<&'static str> {
+pub(crate) fn cover_ext(mime: &str, bytes: &[u8]) -> Result<&'static str> {
     if bytes.is_empty() {
         return Err(Error::Book("封面图片字节为空".into()));
     }
