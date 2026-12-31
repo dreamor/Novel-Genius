@@ -330,3 +330,99 @@ fn multiple_refs_to_same_resource_all_preserved() {
     }
     assert_eq!(html.matches("<img").count(), 2, "两处引用都须渲染：{html}");
 }
+
+/// NG-040 入口 6：用户正则管线——逐规则跳过受保护结构（图片路径/URL/HTML），
+/// 普通正文与标签内文本照常处理。用户规则 汉→漢、!→！、png→jpg 都不得破坏结构。
+#[test]
+fn user_regex_entry_preserves_structure() {
+    use novel_genius_core::{rulelib::RuleEntry, rules::Rule};
+    let mut lib = RuleLibrary::default();
+    for (name, pat, repl) in [
+        ("简繁探针", "汉", "漢"),
+        ("感叹号全角", "!", "！"),
+        ("扩展名替换", "png", "jpg"),
+    ] {
+        let mut e = RuleEntry::from(Rule::replace(name, pat, repl));
+        e.enabled = true;
+        lib.rules.push(e);
+    }
+    let out = Workflow::new(&Plan::default(), &lib, vec![])
+        .unwrap()
+        .run(book())
+        .unwrap();
+    let text = out.book.to_text();
+    assert_protected_intact(&text, "用户正则");
+    assert!(text.contains("甲漢"), "用户正则须处理普通正文：{text}");
+    assert!(text.contains("丙漢丁"), "用户正则须处理普通正文：{text}");
+    // URL 内的 汉 受保护，不得被简繁探针改写。
+    assert!(
+        text.contains("https://例.com/汉...a?x=1&b=2"),
+        "URL 内汉字须保留：{text}"
+    );
+    // 图片路径 png 与起始 ! 受保护，不得被改写。
+    assert!(
+        text.contains("![插图](pic...01.png)"),
+        "图片引用须原样：{text}"
+    );
+}
+
+/// NG-040：用户正则管线启用结构保护后，落在保护区内的候选被跳过并计入统计；
+/// 未启用保护的通用引擎语义不变（默认关闭）。
+#[test]
+fn user_regex_pipeline_reports_protected_exclusions() {
+    use novel_genius_core::{rulelib::RuleEntry, rules::Rule};
+    let mut lib = RuleLibrary::default();
+    let mut e = RuleEntry::from(Rule::replace("改路径", r"\.png", ".jpg"));
+    e.enabled = true;
+    lib.rules.push(e);
+    let (pipe, errors) = lib.to_pipeline();
+    assert!(errors.is_empty());
+    let body = "甲 ![图](p.png) 乙";
+    let preview = pipe.preview(body).unwrap();
+    // 唯一命中落在图片路径内 → 被保护跳过，正文不变。
+    assert_eq!(preview.text(), body);
+    assert_eq!(preview.stats().protected_excluded, 1);
+    assert_eq!(preview.stats().applied, 0);
+    assert!(preview.summary().contains("结构保护跳过 1 处"));
+    assert!(preview.candidates().iter().any(|c| c.protected));
+    // 通用引擎默认不保护：同一规则会改写路径。
+    let bare = novel_genius_core::rules::Pipeline::new()
+        .push(Rule::replace("改路径", r"\.png", ".jpg").compile().unwrap());
+    assert_eq!(bare.run(body).unwrap().text, "甲 ![图](p.jpg) 乙");
+}
+
+/// NG-040 入口 7：查找替换——查找/替换跳过受保护结构内的命中，单处替换保护命中拒绝。
+#[test]
+fn find_replace_entry_skips_protected() {
+    use novel_genius_core::{epub::overlaps_protected, rules::Rule, search};
+    let b = book();
+    let rule = Rule::highlight("查找", "汉").compile().unwrap();
+    let ms = search::find(&b, &rule).unwrap();
+    let protected = protected_path_ranges(&b.chapters[0].body);
+    for m in &ms {
+        assert!(
+            !overlaps_protected(&protected, &m.range),
+            "查找命中落在保护区：{:?}",
+            m.range
+        );
+    }
+    // URL 内 汉 不得被定位（普通正文与标签内文本可定位）。
+    let url_han = b.chapters[0].body.find("例.com/汉").unwrap() + "例.com/".len();
+    assert!(
+        !ms.iter().any(|m| m.range.start == url_han),
+        "URL 内汉不得被查找定位"
+    );
+    assert!(!ms.is_empty(), "普通正文汉字须可定位");
+    // 全部替换：保护区内不动，普通正文照常。
+    let repl = Rule::replace("替换", "汉", "漢").compile().unwrap();
+    let (next, _) = search::replace_scoped(&b, &repl, &search::SearchScope::All).unwrap();
+    let text = next.to_text();
+    assert!(
+        text.contains("https://例.com/汉...a?x=1&b=2"),
+        "替换不得改 URL：{text}"
+    );
+    assert!(text.contains("甲漢"), "替换须处理普通正文：{text}");
+    // 单处替换落在保护区的命中须拒绝。
+    let err = search::replace_match(&b, &repl, 0, url_han..url_han + "汉".len());
+    assert!(err.is_err(), "单处替换保护区命中须拒绝");
+}

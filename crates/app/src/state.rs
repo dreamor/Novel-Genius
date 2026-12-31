@@ -421,4 +421,7 @@ pub(crate) struct BatchState {
     pub session_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// R11：字体内嵌启用但读取失败的告警（面板持续展示，不被运行状态覆盖）。
     pub font_warning: Option<String>,
+    /// NG-059：运行前目录展开预览——完整展开后的输入文件清单供核对（None=未预览；
+    /// 输入/递归/输出变化时清除，避免展示过期展开）。
+    pub expanded_preview: Option<Vec<PathBuf>>,
 }

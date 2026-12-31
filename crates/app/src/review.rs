@@ -3,12 +3,40 @@
 use super::panels::{button, clickable, column, heading, note, pager, row};
 use super::*;
 
-/// NG-051：白名单条目匹配。新格式「类别::命中内容」按类别+内容精确匹配；
-/// 旧格式整行文本（无 `::`）向后兼容，匹配任意类别的该行。
-fn whitelist_matches(entry: &str, label: &str, text: &str) -> bool {
+/// NG-051/NG-071：白名单条目匹配，三级格式向后兼容：
+/// - NG-071 单命中精度：`@@类别::起::止::行文本`，按类别+行文本+**行内字节区间**
+///   精确匹配同一行内的某一处命中（同行多处命中各自独立，不再整行连带过滤）。
+///   行文本提供上下文；按内容+区间匹配，章节重排不失效。
+/// - NG-051 类别+内容：`类别::行文本`，匹配该类别下该行文本的全部命中。
+/// - 旧格式整行文本（无 `::`）：匹配任意类别的该行。
+fn whitelist_matches(
+    entry: &str,
+    label: &str,
+    text: &str,
+    span: Option<&std::ops::Range<usize>>,
+) -> bool {
+    if let Some(rest) = entry.strip_prefix("@@") {
+        let parts: Vec<&str> = rest.splitn(4, "::").collect();
+        if parts.len() == 4 {
+            if let (Ok(s), Ok(e)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
+                return parts[0] == label && parts[3] == text && span == Some(&(s..e));
+            }
+        }
+        return false;
+    }
     match entry.split_once("::") {
         Some((l, t)) => l == label && t == text,
         None => entry == text,
+    }
+}
+
+/// NG-071：由命中构造白名单条目。可精确定位（有 span）→单命中精度格式；
+/// 无法单点定位的类别（括号/引号匹配、硬回车等）退回类别+行文本。
+fn whitelist_entry(h: &core::review::AuditHit) -> String {
+    let text = h.text.trim();
+    match &h.span {
+        Some(r) => format!("@@{}::{}::{}::{}", h.label, r.start, r.end, text),
+        None => format!("{}::{}", h.label, text),
     }
 }
 
@@ -48,15 +76,16 @@ impl AppView {
                     .into_iter()
                     .filter(|h| {
                         let t = h.text.trim();
+                        let sp = h.span.as_ref();
                         !v.audit
                             .whitelist
                             .iter()
-                            .any(|w| whitelist_matches(w, h.label, t))
+                            .any(|w| whitelist_matches(w, h.label, t, sp))
                             && !v
                                 .audit
                                 .global_whitelist
                                 .iter()
-                                .any(|w| whitelist_matches(w, h.label, t))
+                                .any(|w| whitelist_matches(w, h.label, t, sp))
                     })
                     .collect();
                 v.audit.hit_page = 0;
@@ -277,8 +306,9 @@ impl AppView {
     pub(super) fn whitelist_audit_hit(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(h) = self.audit.hits.get(i) {
             let text = h.text.trim().to_owned();
-            // NG-051：白名单绑定类别+命中内容，避免整行误过滤其他类别问题。
-            let entry = format!("{}::{text}", h.label);
+            // NG-071：单命中精度——有 span 按行内区间精确过滤该处，无 span 退回
+            // 类别+行文本（NG-051），避免整行/同类误过滤其他命中。
+            let entry = whitelist_entry(h);
             if !text.is_empty() && !self.audit.whitelist.contains(&entry) {
                 self.audit.whitelist.push(entry);
             }
@@ -298,7 +328,8 @@ impl AppView {
             return;
         };
         let text = h.text.trim().to_owned();
-        let entry = format!("{}::{text}", h.label);
+        // NG-071：长期白名单同样按单命中精度记录。
+        let entry = whitelist_entry(h);
         if !text.is_empty() && !self.audit.global_whitelist.contains(&entry) {
             self.audit.global_whitelist.push(entry);
         }
@@ -568,5 +599,69 @@ impl AppView {
             }));
         }
         col
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NG-071：单命中精度格式按类别+行文本+行内区间精确匹配；NG-051 类别+内容
+    /// 与旧整行格式向后兼容。
+    #[test]
+    fn whitelist_single_hit_precision_and_compat() {
+        let span = 3..4;
+        let line = "甲,乙,丙。";
+        let precise = "@@半角标点符号::3::4::甲,乙,丙。";
+        assert!(whitelist_matches(
+            precise,
+            "半角标点符号",
+            line,
+            Some(&span)
+        ));
+        // 同行另一处区间不匹配（单命中独立）。
+        assert!(!whitelist_matches(
+            precise,
+            "半角标点符号",
+            line,
+            Some(&(7..8))
+        ));
+        // 无 span 不匹配单命中条目。
+        assert!(!whitelist_matches(precise, "半角标点符号", line, None));
+        // 类别不符不匹配。
+        assert!(!whitelist_matches(precise, "干扰符", line, Some(&span)));
+        // 行文本（上下文）不符不匹配。
+        assert!(!whitelist_matches(
+            precise,
+            "半角标点符号",
+            "甲,乙。",
+            Some(&span)
+        ));
+        // NG-051 类别+内容：匹配该类别该行全部命中（不论区间）。
+        let kind = "半角标点符号::甲,乙,丙。";
+        assert!(whitelist_matches(kind, "半角标点符号", line, Some(&span)));
+        assert!(whitelist_matches(kind, "半角标点符号", line, Some(&(7..8))));
+        assert!(!whitelist_matches(kind, "干扰符", line, Some(&span)));
+        // 旧整行格式：匹配任意类别该行。
+        assert!(whitelist_matches(line, "半角标点符号", line, Some(&span)));
+        assert!(whitelist_matches(line, "干扰符", line, None));
+    }
+
+    /// NG-071：可定位命中生成单命中精度条目；无法单点定位退回类别+行文本。
+    #[test]
+    fn whitelist_entry_uses_span_when_locatable() {
+        let h = core::review::AuditHit {
+            label: "半角标点符号",
+            chapter: 0,
+            line: 1,
+            text: std::sync::Arc::from("甲,乙,丙。"),
+            span: Some(3..4),
+            field: core::review::TextField::Body,
+            range: Some(3..4),
+        };
+        assert_eq!(whitelist_entry(&h), "@@半角标点符号::3::4::甲,乙,丙。");
+        let mut h2 = h.clone();
+        h2.span = None;
+        assert_eq!(whitelist_entry(&h2), "半角标点符号::甲,乙,丙。");
     }
 }

@@ -449,6 +449,40 @@ fn batch_cancel_uses_unified_task_state(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-059：运行前完整展开目录输入供核对——递归展开嵌套 TXT（自然排序、排除非
+/// TXT 与输出目录），输入变化后清除过期预览。
+#[gpui::test]
+fn batch_preview_expansion_lists_nested_txt_before_run(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let src = home.path().join("src");
+    let sub = src.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(src.join("a.txt"), "第1章\n甲\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "第1章\n乙\n").unwrap();
+    std::fs::write(src.join("note.md"), "非 TXT").unwrap();
+    let out = home.path().join("out");
+    view.update(cx, |v, _| {
+        v.batch.inputs = vec![src.clone()];
+        v.batch.recursive = true;
+        v.batch.out = Some(out.clone());
+    });
+    view.update(cx, |v, cx| v.batch_preview_expansion(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let files = v.batch.expanded_preview.as_ref().expect("须有展开预览");
+        assert_eq!(files.len(), 2, "递归展开两个 TXT：{files:?}");
+        assert!(files.iter().any(|p| p.ends_with("a.txt")));
+        assert!(files.iter().any(|p| p.ends_with("b.txt")));
+        assert!(!files.iter().any(|p| p.ends_with("note.md")));
+    });
+    // 输入变化后预览清除（避免展示过期展开）。
+    view.update(cx, |v, cx| v.batch_remove_input(0, cx));
+    view.update(cx, |v, _| {
+        assert!(v.batch.expanded_preview.is_none(), "输入变化须清除过期预览");
+    });
+}
+
 /// #21 启动恢复批处理会话：输入/输出/结果与中断标记跨重启保留。
 #[gpui::test]
 fn batch_session_restored_on_startup(cx: &mut TestAppContext) {
@@ -1469,6 +1503,61 @@ fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
         assert_eq!(
             total,
             v.audit.hits.len() + v.audit.ignored + v.audit.not_loaded
+        );
+    });
+}
+
+/// NG-071：白名单精确到单命中——同一行两处同类命中，忽略本书其中一处后重新
+/// 扫描，仅该处被过滤，同行另一处仍保留（不再整行/同类连带过滤）。
+#[gpui::test]
+fn whitelist_single_hit_keeps_sibling_on_same_line(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 同一行两处半角逗号（行内字节区间不同）。
+    let path = write_book(home.path(), "单命中.txt", "第1章\n甲,乙,丙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    let (before, first_idx) = view.update(cx, |v, _| {
+        let n = v
+            .audit
+            .hits
+            .iter()
+            .filter(|h| h.label == "半角标点符号")
+            .count();
+        let idx = v
+            .audit
+            .hits
+            .iter()
+            .position(|h| h.label == "半角标点符号")
+            .unwrap();
+        (n, idx)
+    });
+    assert!(before >= 2, "同行须有两处半角标点命中：{before}");
+    view.update(cx, |v, cx| v.whitelist_audit_hit(first_idx, cx));
+    cx.run_until_parked();
+    // 重新扫描：仅被白名单的那一处过滤，同行另一处仍在。
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let remaining = v
+            .audit
+            .hits
+            .iter()
+            .filter(|h| h.label == "半角标点符号")
+            .count();
+        assert_eq!(
+            remaining,
+            before - 1,
+            "单命中白名单只过滤该处，同行另一处须保留"
+        );
+        assert!(
+            v.audit
+                .whitelist
+                .iter()
+                .any(|w| w.starts_with("@@半角标点符号::")),
+            "白名单条目须为单命中精度格式：{:?}",
+            v.audit.whitelist
         );
     });
 }

@@ -296,6 +296,19 @@ pub fn protected_path_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// NG-040：判断一个字节区间是否与受保护结构（图片路径/URL/HTML，见
+/// [`protected_path_ranges`]）重叠。用户正则管线与查找替换据此跳过落在保护区间
+/// 内的命中，避免把 `!` 改全角、把路径扩展名句号改全角、或改写 URL/HTML 致结构失效。
+/// 图片 alt 不在保护之列（可转换），与简繁/词对替换同一口径。
+pub fn overlaps_protected(
+    protected: &[std::ops::Range<usize>],
+    range: &std::ops::Range<usize>,
+) -> bool {
+    protected
+        .iter()
+        .any(|p| range.start < p.end && p.start < range.end)
+}
+
 /// NG-096/101（§8.2 区域模型）：图片引用的**整体**字节区间（`![alt](路径)` 全段）。
 /// 与 [`protected_path_ranges`] 区别：alt 描述允许字符转换（简繁/标点），但整段
 /// 禁止**结构性**变换——分句插换行、段落拆分等会切断 `![…](…)` 语法致图片失效。

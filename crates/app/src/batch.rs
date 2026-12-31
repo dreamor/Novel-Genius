@@ -17,6 +17,7 @@ impl AppView {
                 v.task = TaskState::Idle;
                 if let Some(files) = files {
                     v.batch.inputs = files.into_iter().map(|f| f.path().to_owned()).collect();
+                    v.batch.expanded_preview = None;
                 }
                 cx.notify();
             });
@@ -32,6 +33,7 @@ impl AppView {
                 v.task = TaskState::Idle;
                 if let Some(f) = out {
                     v.batch.out = Some(f.path().to_owned());
+                    v.batch.expanded_preview = None;
                 }
                 cx.notify();
             });
@@ -42,8 +44,38 @@ impl AppView {
     pub(super) fn batch_remove_input(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.batch.inputs.len() {
             self.batch.inputs.remove(i);
+            self.batch.expanded_preview = None;
             cx.notify();
         }
+    }
+
+    /// NG-059：运行前完整展开目录输入供核对——后台递归展开当前输入（排除输出
+    /// 目录历史产物），把展开后的完整文件清单存入面板预览，用户核对后再运行。
+    /// 输入/递归/输出变化会清除预览，避免展示过期展开。
+    pub(super) fn batch_preview_expansion(&mut self, cx: &mut Context<Self>) {
+        if !self.idle() || self.batch.inputs.is_empty() {
+            return;
+        }
+        let raw_inputs = self.batch.inputs.clone();
+        let recursive = self.batch.recursive;
+        let out_dir = self.batch.out.clone();
+        self.work(
+            "展开输入目录…",
+            cx,
+            move || {
+                let files = match &out_dir {
+                    Some(out) => {
+                        core::batch::collect_inputs_with_output(&raw_inputs, recursive, out)?
+                    }
+                    None => core::batch::collect_inputs(&raw_inputs, recursive)?,
+                };
+                Ok(files)
+            },
+            |v, files, cx| {
+                v.batch.expanded_preview = Some(files);
+                cx.notify();
+            },
+        );
     }
     pub(super) fn batch_run(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {
@@ -419,6 +451,7 @@ impl AppView {
                 v.task = TaskState::Idle;
                 if let Some(dir) = dir {
                     v.batch.inputs.push(dir.path().to_owned());
+                    v.batch.expanded_preview = None;
                 }
                 cx.notify();
             });
@@ -464,6 +497,7 @@ impl AppView {
             )
             .child(toggle(cx, "递归子目录", self.batch.recursive, |v| {
                 v.batch.recursive = !v.batch.recursive;
+                v.batch.expanded_preview = None;
             }))
             .child(note(format!(
                 "输入 {} 项（文件/目录，仅 .txt，自然排序）· {}",
@@ -485,6 +519,25 @@ impl AppView {
             .child(note(
                 "目录输入将在运行时递归展开为其中的 TXT（自然排序、排除历史产物）。",
             ))
+            // NG-059：运行前完整展开目录输入供核对。
+            .child(button(
+                cx,
+                "预览展开输入",
+                idle && !resume_locked && !self.batch.inputs.is_empty(),
+                Self::batch_preview_expansion,
+            ))
+            .when_some(self.batch.expanded_preview.as_ref(), |d, files| {
+                d.child(note(format!(
+                    "展开后共 {} 个 TXT（运行前核对，输入/递归/输出变化后须重新预览）：",
+                    files.len()
+                )))
+                .children(files.iter().take(64).enumerate().map(|(i, p)| {
+                    note(format!("{}. {}", i + 1, p.display())).min_w_0()
+                }))
+                .when(files.len() > 64, |d| {
+                    d.child(note(format!("…其余 {} 项省略", files.len() - 64)))
+                })
+            })
             .child(note(self.batch.out.as_ref().map_or_else(
                 || "尚未选择输出目录".into(),
                 |p| p.display().to_string(),
