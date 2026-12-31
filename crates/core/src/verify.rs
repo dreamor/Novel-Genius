@@ -5,52 +5,53 @@ use crate::{
     Error, Result,
 };
 use roxmltree::{Document, Node, ParsingOptions};
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Cursor, Read, Seek},
+    path::Path,
+};
 use zip::{CompressionMethod, ZipArchive};
 
 fn mismatch(part: &str) -> Error {
     Error::Book(format!("EPUB 回读不一致：{part}"))
 }
 
-/// 递归校验 XHTML 子元素与期望一致：插图 src/alt、`<br>`、成对强调标签
-/// （标签内可嵌套插图/`<br>`，逐层比对子元素）。文本总量另由全文 descendants 校验。
-fn matches_child(n: Node<'_, '_>, child: &crate::epub::ExpectedChild) -> bool {
-    use crate::epub::ExpectedChild::*;
-    match child {
-        Img { href, alt } => {
-            n.has_tag_name("img")
-                && n.attribute("src") == Some(href.as_str())
-                && n.attribute("alt") == Some(alt.as_str())
-                && n.first_element_child().is_none()
-        }
-        Br => n.has_tag_name("br") && n.first_element_child().is_none(),
-        Tag {
-            name,
-            inner_text,
-            inner,
-        } => {
-            if !n.has_tag_name(name.as_str()) {
-                return false;
+/// 把实际 XHTML 段落的行内结构序列化为规范串：文本/插图/强调/换行**按出现顺序**，
+/// 强调递归，相邻文本合并。与期望规范串逐字比较可识别「同文字、不同插图/强调位置」
+/// （R12 P1-03）——分离比较纯文本与元素列表会放过位置变化。
+fn actual_inline(node: Node<'_, '_>) -> String {
+    let mut s = String::new();
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            text.push_str(child.text().unwrap_or(""));
+        } else if child.is_element() {
+            if !text.is_empty() {
+                s.push_str(&format!("T({text})"));
+                text.clear();
             }
-            // 强调范围校验：标签内全文须与期望一致（同文字不同强调范围须失败）。
-            let tag_text: String = n
-                .descendants()
-                .filter(|d| d.is_text())
-                .filter_map(|d| d.text())
-                .collect();
-            if tag_text != *inner_text {
-                return false;
+            let name = child.tag_name().name();
+            match name {
+                "img" => s.push_str(&format!(
+                    "I({},{})",
+                    child.attribute("src").unwrap_or(""),
+                    child.attribute("alt").unwrap_or("")
+                )),
+                "br" => s.push('B'),
+                _ => s.push_str(&format!("E({name},{})", actual_inline(child))),
             }
-            let elems: Vec<_> = n.children().filter(Node::is_element).collect();
-            elems.len() == inner.len()
-                && elems.iter().zip(inner).all(|(c, ec)| matches_child(*c, ec))
         }
     }
+    if !text.is_empty() {
+        s.push_str(&format!("T({text})"));
+    }
+    s
 }
 
 // 一次只解压、解析一个 XML 条目。错误只含固定文件名和位置，不带原文或解析器片段。
-fn check_xml(
-    zip: &mut ZipArchive<File>,
+fn check_xml<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
     name: &str,
     check: impl FnOnce(Node<'_, '_>) -> bool,
 ) -> Result<()> {
@@ -170,8 +171,12 @@ fn navigation(root: Node<'_, '_>, book: &OwnedBook, ncx: bool, front: bool) -> b
 }
 
 /// 检查 ZIP 入口、OPF 元数据和阅读顺序、各份目录、章节标题和逐段正文（含空段和缩进）。
-pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()> {
-    let mut zip = ZipArchive::new(File::open(path)?)?;
+/// 回读校验 EPUB，返回**实际验证那份内容**的 FNV-1a 摘要（R12 P1-02）。
+/// 一次性读取文件字节，验证与摘要建立在同一份数据上——避免验证读第一份、
+/// 摘要读第二份（期间被替换）导致记录了未经验证的内容。读取/验证失败不返回摘要。
+pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<u64> {
+    let bytes = fs::read(path)?;
+    let mut zip = ZipArchive::new(Cursor::new(bytes.clone()))?;
     {
         let mut first = zip.by_index(0)?;
         let mut mime = String::new();
@@ -233,41 +238,26 @@ pub fn epub(path: &Path, book: &OwnedBook, options: &ExportOptions) -> Result<()
             if !title_ok {
                 return false;
             }
-            // 正文段：计入插图 <img>，纯文本与按序 img(src/alt) 均须与期望一致。
+            // 正文段：按完整行内结构（文本/插图/强调/换行的顺序与嵌套）逐字比较，
+            // 插图/强调位置变化须失败（R12 P1-03）。
             let lines_ok = c.body.split_terminator('\n').all(|line| {
-                let (expected_text, expected_children) =
-                    crate::epub::line_expectation(line, &images);
+                let expected = crate::epub::line_inline_canonical(line, &images);
                 let Some(p) = nodes.next() else {
                     return false;
                 };
-                if !p.has_tag_name("p") {
-                    return false;
-                }
-                let full_text: String = p
-                    .descendants()
-                    .filter(|d| d.is_text())
-                    .filter_map(|d| d.text())
-                    .collect();
-                if full_text != expected_text {
-                    return false;
-                }
-                let elems: Vec<_> = p.children().filter(Node::is_element).collect();
-                elems.len() == expected_children.len()
-                    && elems
-                        .iter()
-                        .zip(&expected_children)
-                        .all(|(n, child)| matches_child(*n, child))
+                p.has_tag_name("p") && actual_inline(p) == expected
             });
             lines_ok && nodes.next().is_none()
         })?;
     }
-    Ok(())
+    Ok(crate::batch::hash_bytes(&bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::epub::write_epub;
+    use std::fs::File;
 
     #[test]
     fn broken_ncx_jump_fails_even_when_all_pages_are_present() {

@@ -71,18 +71,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-home", SelectHome, ctx),
         KeyBinding::new("shift-end", SelectEnd, ctx),
         KeyBinding::new("escape", Cancel, ctx),
-        KeyBinding::new("cmd-z", Undo, Some("NovelEditor && os==macos")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("NovelEditor && os==macos")),
+    ]);
+    // 按目标平台编译期注册修饰键（参照 field.rs）：不依赖运行时 os 上下文属性，
+    // 避免编辑器上下文无 os 属性时 Cmd+Z 无法解析为 Undo（R12 P1-06）。
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-z", Undo, ctx),
+        KeyBinding::new("cmd-shift-z", Redo, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
-        KeyBinding::new("ctrl-z", Undo, Some("NovelEditor && os!=macos")),
-        KeyBinding::new("ctrl-shift-z", Redo, Some("NovelEditor && os!=macos")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("NovelEditor && os!=macos")),
-        KeyBinding::new("ctrl-c", Copy, Some("NovelEditor && os!=macos")),
-        KeyBinding::new("ctrl-x", Cut, Some("NovelEditor && os!=macos")),
-        KeyBinding::new("ctrl-v", Paste, Some("NovelEditor && os!=macos")),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-z", Undo, ctx),
+        KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        KeyBinding::new("ctrl-a", SelectAll, ctx),
+        KeyBinding::new("ctrl-c", Copy, ctx),
+        KeyBinding::new("ctrl-x", Cut, ctx),
+        KeyBinding::new("ctrl-v", Paste, ctx),
     ]);
 }
 

@@ -1958,10 +1958,21 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("x");
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "字符须输入"));
-    cx.dispatch_action(editor::Undo);
+    // 真实组合键投递（非直接 dispatch_action）：验证按键能解析为 Undo/Redo。
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    let redo_key = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-shift-z"
+    };
+    cx.simulate_keystrokes(undo_key);
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "甲", "撤销键须还原文本"));
-    cx.dispatch_action(editor::Redo);
+    cx.simulate_keystrokes(redo_key);
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "重做键须恢复文本"));
 }
@@ -2040,6 +2051,32 @@ fn dictionary_export_refuses_relative_source_via_project_dir(cx: &mut TestAppCon
     assert_eq!(std::fs::read(&src).unwrap(), original, "源 TXT 字节须不变");
 }
 
+/// R12 P0-01：词典导出到源稿的硬链接别名（不同路径、同一底层文件）须拒绝，
+/// 源稿不被覆盖。路径比较无法识别硬链接，统一 write_new 原子拒覆盖才可靠。
+#[gpui::test]
+fn dictionary_export_refuses_hardlink_alias_of_source(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let src = write_book(home.path(), "原稿.txt", "第1章\n甲你好\n");
+    let alias = home.path().join("别名.txt");
+    std::fs::hard_link(&src, &alias).unwrap();
+    open_book(&view, cx, src.clone());
+    let original = std::fs::read(&src).unwrap();
+    view.update(cx, |v, _| {
+        v.processing.review_terms = vec!["词".into()];
+        assert!(
+            v.write_dict_export(&alias, "词A\n词B\n").is_err(),
+            "导出到源稿硬链接别名须拒绝"
+        );
+    });
+    assert_eq!(std::fs::read(&src).unwrap(), original, "源稿须未被覆盖");
+    assert_eq!(
+        std::fs::read(&alias).unwrap(),
+        original,
+        "别名（同一文件）须未被覆盖"
+    );
+}
+
 /// R11：相对参数启动（CWD 下 书包/p.ngproj）时，恢复快照路径须真正绝对化，
 /// 而非仅拼接相对目录；恢复副本写进配置目录后仍读到原图。
 #[gpui::test]
@@ -2112,4 +2149,49 @@ fn batch_font_read_failure_warns_in_ui(cx: &mut TestAppContext) {
         // 面板渲染含告警（不 panic）。
         let _ = v.batch_panel(cx);
     });
+}
+
+/// R12 P1-05：真实操作链——创建带字体配置的项目→字体路径不存在→保存→打开→
+/// 批处理。打开即缺失字体（font_bytes=None）时批处理仍须持续告警。
+#[gpui::test]
+fn batch_warns_when_project_font_missing_on_open(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let proj_dir = home.path().join("proj");
+    std::fs::create_dir_all(proj_dir.join("fonts")).unwrap();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        novel_genius_core::automation::Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.extras.embed_font = Some(true);
+    p.extras.font_path = Some("fonts/缺失.ttf".into());
+    let proj = proj_dir.join("p.ngproj");
+    p.save(&proj).unwrap();
+    open_book(&view, cx, proj);
+    view.update(cx, |v, _| {
+        assert!(v.export.embed_font, "用户要求内嵌");
+        assert!(v.export.font_bytes.is_none(), "打开即缺失字体");
+    });
+    let input = write_book(home.path(), "批处理书.txt", "第1章\n甲\n");
+    let out = home.path().join("out");
+    view.update(cx, |v, _| {
+        v.batch.inputs = vec![input];
+        v.batch.out = Some(out);
+    });
+    view.update(cx, |v, cx| v.batch_run(cx));
+    view.update(cx, |v, _| {
+        assert!(
+            v.batch.font_warning.is_some(),
+            "打开即缺失字体批处理须告警（font_bytes=None 场景）"
+        );
+    });
+    cx.run_until_parked();
 }

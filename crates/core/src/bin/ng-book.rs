@@ -1069,13 +1069,22 @@ fn run(mut opts: Options) -> Result<()> {
         // 是相对路径就固定，避免另存到任意目录后字体漂移到新项目目录而丢失。
         if let Some(fp) = project.extras.font_path.clone() {
             if Path::new(&fp).is_relative() {
-                let font_base = if is_project {
-                    source.parent().map(Path::to_path_buf)
+                // 区分字体来源（R12 P1-04）：显式 --embed-font 按调用 CWD 读取；
+                // 继承项目字体按原项目目录（相对打开项目时也绝对化）；TXT 直接成书
+                // 按 CWD。最终拼接结果再绝对化，避免相对项目目录导致字体路径漂移。
+                let font_base = if has("--embed-font") {
+                    std::env::current_dir().ok()
+                } else if is_project {
+                    source
+                        .parent()
+                        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
                 } else {
                     std::env::current_dir().ok()
                 }
                 .unwrap_or_else(|| target_parent.to_path_buf());
-                project.extras.font_path = Some(font_base.join(&fp).display().to_string());
+                let joined = font_base.join(&fp);
+                let abs = fs::canonicalize(&joined).unwrap_or(joined);
+                project.extras.font_path = Some(abs.display().to_string());
             }
         }
         // 完整记录本次 CLI 制作（报告 §2.5 处理历史）。
@@ -1100,9 +1109,11 @@ fn run(mut opts: Options) -> Result<()> {
             },
         );
         project.extras.history.truncate(50);
+        // 原子拒覆盖新建（save_new）：即便并发另存同一目标，落盘时也拒绝覆盖，
+        // 不依赖前面的 try_exists 检查（检查-写入存在并发窗口）。
         project
-            .save(path)
-            .map_err(|e| Error::Book(format!("保存项目失败：{e}")))?;
+            .save_new(path)
+            .map_err(|e| Error::Book(format!("保存项目失败（目标已存在或不可写）：{e}")))?;
         println!("项目存档：{}", path.display());
     }
     Ok(())
