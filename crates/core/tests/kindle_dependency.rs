@@ -112,6 +112,8 @@ fn epub_swapped_during_kindle_invalidates_kindle_and_retry_regenerates() {
 /// R13 P0-01：EPUB 在 Calibre 实际读取期间被替换、最终复查前又恢复——Kindle 仍须
 /// 来自已验证的不可变快照（E），而非被替换的公开文件（A）。用包装转换器在转换期间
 /// 替换公开 EPUB、转换后恢复，真实 Calibre 反向读取 AZW3 核对。
+/// 仅 Unix：包装转换器为 sh 脚本（Windows 无 /bin/sh，且 Calibre 门控跳过）。
+#[cfg(unix)]
 #[test]
 fn epub_swapped_during_conversion_then_restored_kindle_still_correct() {
     use std::os::unix::fs::PermissionsExt;
