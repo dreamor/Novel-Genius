@@ -441,19 +441,20 @@ struct KindleArtifact {
     source_epub_hash: u64,
 }
 
-/// 从**不可变 EPUB 快照**转换并复查容器。摘要取自临时阶段验证的字节；发布到正式
-/// 路径后只做一致性复查（dest 内容须等于已验证字节），不依赖转换前后公开文件恰好相同。
+/// 从**已验证 EPUB 内存字节**转换并复查容器（R14/P0-02：每格式独立私有快照）。
+/// 摘要取自临时阶段验证的字节；发布到正式路径后只做一致性复查（dest 内容须等于
+/// 已验证字节），不依赖转换前后公开文件恰好相同，也不在成品目录留下共用工作快照。
 fn convert_and_check(
     exe: &Path,
-    epub_snapshot: &Path,
+    epub_bytes: &[u8],
     dest: &Path,
     format: KindleFormat,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     source_epub_hash: u64,
 ) -> Result<KindleArtifact> {
-    let (_info, temp_hash) = kindle::calibre::convert_epub_controlled(
+    let (_info, temp_hash) = kindle::calibre::convert_epub_bytes(
         exe,
-        epub_snapshot,
+        epub_bytes,
         dest,
         format,
         cancel,
@@ -988,36 +989,31 @@ impl Outcome {
             let exe = kindle::calibre::executable(converter);
             let mut failures = Vec::new();
             if !formats.is_empty() {
-                // 不可变转换输入快照（R13 P0-01）：从已验证 EPUB 字节建立临时快照，
-                // Calibre 从快照转换而非公开 book.epub——转换期间公开文件被替换又
-                // 恢复也不混用。快照内容须等于已验证摘要，否则拒绝转换。
+                // 不可变转换输入（R13 P0-01 / R14 P0-02）：一次性读取已验证 EPUB
+                // 字节到内存，校验等于已验证摘要；每个格式各自从这份内存字节建立
+                // **独立私有**临时快照转换（快照不在公开输出目录、转换后即销毁），
+                // 避免多格式共用工作快照在格式之间被替换/混用。
                 let epub_hash = progress
                     .verified_hashes
                     .get("book.epub")
                     .copied()
                     .unwrap_or(0);
-                // 快照须带 .epub 扩展名（Calibre 要求输入文件有扩展名）。
-                let mut snapshot = tempfile::Builder::new()
-                    .prefix(".ng-epub-snapshot-")
-                    .suffix(".epub")
-                    .tempfile_in(dir)?;
-                {
-                    let bytes = fs::read(&epub)?;
-                    if crate::batch::hash_bytes(&bytes) != epub_hash {
-                        return Err(Error::Book("EPUB 与已验证内容不符，拒绝转换".into()));
-                    }
-                    snapshot.write_all(&bytes)?;
-                    snapshot.flush()?;
+                let epub_bytes = fs::read(&epub)?;
+                if crate::batch::hash_bytes(&epub_bytes) != epub_hash {
+                    return Err(Error::Book("EPUB 与已验证内容不符，拒绝转换".into()));
                 }
-                let snap_path = snapshot.path().to_path_buf();
                 for &format in formats {
                     if progress.formats_done.contains(&format) {
                         continue;
                     }
+                    // 每格式转换前复查内存字节仍等于已验证摘要（输入不可变保证）。
+                    if crate::batch::hash_bytes(&epub_bytes) != epub_hash {
+                        return Err(Error::Book("EPUB 转换输入与已验证内容不符".into()));
+                    }
                     let name = publication::filename(format);
                     match convert_and_check(
                         &exe,
-                        &snap_path,
+                        &epub_bytes,
                         &dir.join(name),
                         format,
                         cancel,
@@ -1040,7 +1036,6 @@ impl Outcome {
                         Err(e) => failures.push(format!("{name}：{e}")),
                     }
                 }
-                drop(snapshot);
             }
             if !failures.is_empty() {
                 return Err(Error::Book(failures.join("；")));

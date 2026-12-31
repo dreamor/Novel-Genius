@@ -131,9 +131,23 @@ pub(crate) fn write_outputs(
         }
     }
     let exe = calibre::executable(converter);
-    for &format in formats {
-        let output = directory.join(filename(format));
-        calibre::convert_epub(&exe, &epub_path, &output, format)?;
+    if !formats.is_empty() {
+        // R14/P0-02：统一成书转换服务——一次性读取已发布 EPUB 字节到内存，每个
+        // 格式各自从这份字节建立独立私有临时快照转换（与批处理 publish_staged 同
+        // 口径），不再逐格式重读公开 book.epub 路径，避免转换期间公开文件被替换
+        // 导致各格式来源不一致。
+        let epub_bytes = fs::read(&epub_path)?;
+        for &format in formats {
+            let output = directory.join(filename(format));
+            calibre::convert_epub_bytes(
+                &exe,
+                &epub_bytes,
+                &output,
+                format,
+                None,
+                calibre::DEFAULT_TIMEOUT,
+            )?;
+        }
     }
     Ok(())
 }

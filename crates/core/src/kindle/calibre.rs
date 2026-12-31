@@ -98,6 +98,26 @@ pub fn convert_epub(
         .map(|(info, _hash)| info)
 }
 
+/// R14/P0-02：从**已验证 EPUB 字节**建立独立私有临时快照转换单个格式。
+/// 快照位于私有临时目录（非公开输出目录），转换结束即随目录销毁；多格式各自
+/// 从同一份内存字节建立独立快照，避免共用工作快照在格式之间被替换/混用。
+/// 返回（容器信息, 成品内容摘要），摘要在临时阶段与容器复查绑定同份字节。
+pub fn convert_epub_bytes(
+    exe: &Path,
+    epub_bytes: &[u8],
+    destination: &Path,
+    format: KindleFormat,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
+) -> Result<(KindleInfo, u64)> {
+    // 私有临时目录：快照不落在公开输出目录，转换后即销毁，不在成品目录留下
+    // 可被替换的工作文件。快照须带 .epub 扩展名（Calibre 要求输入有扩展名）。
+    let snap_dir = tempfile::tempdir()?;
+    let snap_path = snap_dir.path().join("input.epub");
+    fs::write(&snap_path, epub_bytes)?;
+    convert_epub_controlled(exe, &snap_path, destination, format, cancel, timeout)
+}
+
 /// 外部转换默认超时：大型书籍转换可能需要数分钟，超时视为失败并保留 EPUB。
 pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 

@@ -6,6 +6,7 @@ use novel_genius_core::{
     epub::ExportOptions,
     kindle::KindleFormat,
     model::OwnedBook,
+    publication,
     rulelib::RuleLibrary,
     workflow::{PublishProgress, PublishSnapshot, Workflow},
 };
@@ -182,4 +183,152 @@ fn epub_swapped_during_conversion_then_restored_kindle_still_correct() {
     let text = std::fs::read_to_string(&back).unwrap();
     assert!(text.contains("E。"), "Kindle 须来自已验证快照 E：{text}");
     assert!(!text.contains("A。"), "Kindle 不得混用被替换的 A：{text}");
+}
+
+/// R14/P0-02：多格式各自从同一份已验证 EPUB 内存字节建立**独立私有**快照转换。
+/// 每个格式转换期间公开 EPUB 都被替换成 A、转换后恢复 E——两个格式仍须全部来自
+/// 已验证内容 E（输入字节一次性捕获，格式间不共用可被替换的工作快照），且成品
+/// 目录不留下任何共用工作快照文件。需真实 Calibre；仅 Unix（sh 包装器）。
+#[cfg(unix)]
+#[test]
+fn multi_format_independent_snapshot_public_swap_between_formats() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(exe) = calibre_exe() else {
+        eprintln!("跳过：无可用 Calibre ebook-convert");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = ExportOptions::default();
+    let mk = |text: &str, title: &str| {
+        Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(OwnedBook::from_text(text, title, None, None).unwrap())
+            .unwrap()
+    };
+    let out_a = mk("第1章\nA。\n", "A书");
+    let dir_a = tmp.path().join("a");
+    out_a.publish(&dir_a, &[], None, &opts).unwrap();
+    let a_epub = tmp.path().join("a.epub");
+    std::fs::write(&a_epub, std::fs::read(dir_a.join("book.epub")).unwrap()).unwrap();
+    let out_e = mk("第1章\nE。\n", "E书");
+    let dir_e = tmp.path().join("e");
+    out_e.publish(&dir_e, &[], None, &opts).unwrap();
+    let e_orig = tmp.path().join("e_orig.epub");
+    std::fs::write(&e_orig, std::fs::read(dir_e.join("book.epub")).unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir_e).unwrap();
+    // 包装器：每次转换前把公开 EPUB 换成 A、调用真实 Calibre（输入为独立私有
+    // 快照）、转换后恢复 E。路径直接嵌入脚本，避免进程级环境变量在并行测试间串扰。
+    let public = dir_e.join("book.epub");
+    let wrapper = tmp.path().join("wrapper2.sh");
+    let script = format!(
+        "#!/bin/sh\ncp '{}' '{}'\n'{}' \"$@\"\nst=$?\ncp '{}' '{}'\nexit $st\n",
+        a_epub.display(),
+        public.display(),
+        exe.display(),
+        e_orig.display(),
+        public.display(),
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut prog = PublishProgress::default();
+    out_e
+        .publish_staged(
+            &dir_e,
+            &[KindleFormat::Dual, KindleFormat::Kf8],
+            Some(&wrapper),
+            &opts,
+            &mut prog,
+            None,
+            None,
+            Some(("E", 333)),
+        )
+        .unwrap();
+    // 成品目录不得留下共用工作快照（旧设计在输出目录留 .ng-epub-snapshot-*）。
+    let leftover: Vec<_> = std::fs::read_dir(&dir_e)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".ng-epub-snapshot")
+        })
+        .collect();
+    assert!(leftover.is_empty(), "成品目录不得留下共用工作快照：{leftover:?}");
+    // 两个格式反向读取均须为 E，不得混用被替换的 A。
+    for name in ["book.mobi", "book.azw3"] {
+        let back = tmp.path().join(format!("back-{name}.txt"));
+        let st = std::process::Command::new(&exe)
+            .arg(dir_e.join(name))
+            .arg(&back)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{name} 反向转换失败");
+        let text = std::fs::read_to_string(&back).unwrap();
+        assert!(text.contains("E。"), "{name} 须来自已验证内容 E：{text}");
+        assert!(!text.contains("A。"), "{name} 不得混用被替换的 A：{text}");
+    }
+}
+
+/// R14/P0-02：成书公用 API（publication::export_with_options）与批处理同一转换
+/// 服务——从已发布 EPUB 字节一次性捕获、独立私有快照转换，而非逐格式重读公开
+/// book.epub 路径。转换期间公开 EPUB 被替换仍须产出原始内容 E。需真实 Calibre；
+/// 仅 Unix（sh 包装器）。
+#[cfg(unix)]
+#[test]
+fn publication_export_converts_from_captured_bytes_not_public_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(exe) = calibre_exe() else {
+        eprintln!("跳过：无可用 Calibre ebook-convert");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = ExportOptions::default();
+    let mk = |text: &str, title: &str| {
+        Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(OwnedBook::from_text(text, title, None, None).unwrap())
+            .unwrap()
+    };
+    let out_a = mk("第1章\nA。\n", "A书");
+    let dir_a = tmp.path().join("a");
+    out_a.publish(&dir_a, &[], None, &opts).unwrap();
+    let a_epub = tmp.path().join("a.epub");
+    std::fs::write(&a_epub, std::fs::read(dir_a.join("book.epub")).unwrap()).unwrap();
+    let out_e = mk("第1章\nE。\n", "E书");
+    let prep = tmp.path().join("prep");
+    out_e.publish(&prep, &[], None, &opts).unwrap();
+    let e_orig = tmp.path().join("e_orig.epub");
+    std::fs::write(&e_orig, std::fs::read(prep.join("book.epub")).unwrap()).unwrap();
+    // publication::export 要求新目录（不存在）。
+    let dir = tmp.path().join("pub");
+    let public = dir.join("book.epub");
+    let wrapper = tmp.path().join("wrapper3.sh");
+    let script = format!(
+        "#!/bin/sh\ncp '{}' '{}'\n'{}' \"$@\"\nst=$?\ncp '{}' '{}'\nexit $st\n",
+        a_epub.display(),
+        public.display(),
+        exe.display(),
+        e_orig.display(),
+        public.display(),
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    publication::export_with_options(
+        &out_e.book.as_book(),
+        &dir,
+        &[KindleFormat::Kf8],
+        Some(&wrapper),
+        &opts,
+    )
+    .unwrap();
+    let back = tmp.path().join("back.txt");
+    let st = std::process::Command::new(&exe)
+        .arg(dir.join("book.azw3"))
+        .arg(&back)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "AZW3 反向转换失败");
+    let text = std::fs::read_to_string(&back).unwrap();
+    assert!(text.contains("E。"), "公用 API 须从捕获字节转换 E：{text}");
+    assert!(!text.contains("A。"), "公用 API 不得重读被替换的公开 A：{text}");
 }
