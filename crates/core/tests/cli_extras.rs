@@ -1126,9 +1126,13 @@ fn save_as_bare_filename_missing_font_pins_absolute() {
     assert!(result.status.success(), "{}", stdout(&result));
     let loaded = Project::load(&b_dir.join("copy.ngproj")).unwrap();
     let fp = loaded.extras.font_path.expect("字体路径须固定");
-    assert!(Path::new(&fp).is_absolute(), "缺失字体也须绝对化：{fp}");
+    let fp_path = Path::new(&fp);
+    assert!(fp_path.is_absolute(), "缺失字体也须绝对化：{fp}");
+    // 规范化父目录后比较（字体本身缺失无法 canonicalize；跨平台路径前缀一致）。
     assert_eq!(
-        Path::new(&fp),
+        fs::canonicalize(fp_path.parent().unwrap())
+            .unwrap()
+            .join(fp_path.file_name().unwrap()),
         fs::canonicalize(work).unwrap().join("fonts/custom.ttf"),
         "须指向原工作目录的字体预期位置：{fp}"
     );
