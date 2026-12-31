@@ -12,7 +12,7 @@ use novel_genius_core::{
 use std::{
     fs,
     io::{Cursor, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
@@ -1128,12 +1128,14 @@ fn save_as_bare_filename_missing_font_pins_absolute() {
     let fp = loaded.extras.font_path.expect("字体路径须固定");
     let fp_path = Path::new(&fp);
     assert!(fp_path.is_absolute(), "缺失字体也须绝对化：{fp}");
-    // 规范化父目录后比较（字体本身缺失无法 canonicalize；跨平台路径前缀一致）。
+    // 字体缺失无法 canonicalize 全路径；去掉 Windows verbatim 前缀后比较预期位置。
+    let norm = |p: &Path| -> PathBuf {
+        let s = p.to_string_lossy();
+        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    };
     assert_eq!(
-        fs::canonicalize(fp_path.parent().unwrap())
-            .unwrap()
-            .join(fp_path.file_name().unwrap()),
-        fs::canonicalize(work).unwrap().join("fonts/custom.ttf"),
+        norm(fp_path),
+        norm(&fs::canonicalize(work).unwrap().join("fonts/custom.ttf")),
         "须指向原工作目录的字体预期位置：{fp}"
     );
 }
