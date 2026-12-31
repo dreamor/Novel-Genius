@@ -1959,8 +1959,16 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "字符须输入"));
     // 真实组合键投递（非直接 dispatch_action）：验证按键能解析为 Undo/Redo。
-    let undo_key = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
-    let redo_key = if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-shift-z" };
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    let redo_key = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-shift-z"
+    };
     cx.simulate_keystrokes(undo_key);
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "甲", "撤销键须还原文本"));
@@ -2062,7 +2070,11 @@ fn dictionary_export_refuses_hardlink_alias_of_source(cx: &mut TestAppContext) {
         );
     });
     assert_eq!(std::fs::read(&src).unwrap(), original, "源稿须未被覆盖");
-    assert_eq!(std::fs::read(&alias).unwrap(), original, "别名（同一文件）须未被覆盖");
+    assert_eq!(
+        std::fs::read(&alias).unwrap(),
+        original,
+        "别名（同一文件）须未被覆盖"
+    );
 }
 
 /// R11：相对参数启动（CWD 下 书包/p.ngproj）时，恢复快照路径须真正绝对化，

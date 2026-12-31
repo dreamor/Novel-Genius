@@ -144,14 +144,32 @@ pub fn convert_epub_controlled(
         })?;
     // 并发排空 stderr：若父进程等到子进程退出才读，诊断输出填满管道缓冲区时
     // 子进程会阻塞写 stderr 而永不退出，转换卡到超时。后台线程持续读取避免死锁。
+    // 有限尾部缓冲（最多 64KiB）避免海量日志占内存；经通道回传，主流程限时接收，
+    // 辅助进程仍持有管道时不无限等待（R12 6.2）。
     let stderr_pipe = child.stderr.take();
-    let stderr_handle = std::thread::spawn(move || {
-        let mut s = String::new();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        const CAP: usize = 64 * 1024;
+        let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
         if let Some(mut pipe) = stderr_pipe {
             use std::io::Read;
-            let _ = pipe.read_to_string(&mut s);
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for &b in &buf[..n] {
+                            if tail.len() == CAP {
+                                tail.pop_front();
+                            }
+                            tail.push_back(b);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
-        s
+        let _ = stderr_tx.send(tail.into_iter().collect::<Vec<u8>>());
     });
     let start = std::time::Instant::now();
     let status = loop {
@@ -182,7 +200,11 @@ pub fn convert_epub_controlled(
             }
         }
     };
-    let stderr = stderr_handle.join().unwrap_or_default();
+    // 限时接收 stderr 尾部：转换程序退出后辅助进程仍持有管道时不无限阻塞。
+    let stderr_bytes = stderr_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     if !status.success() {
         let tail: String = stderr
             .chars()

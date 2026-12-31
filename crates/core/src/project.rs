@@ -967,7 +967,10 @@ mod tests {
         // 另一份不同书稿试图另存到同一目标（并发窗口后的落盘）：须失败。
         let mut second = sample();
         second.book.title = "另一书".into();
-        assert!(second.save_new(&path).is_err(), "save_new 须拒绝覆盖已有目标");
+        assert!(
+            second.save_new(&path).is_err(),
+            "save_new 须拒绝覆盖已有目标"
+        );
         assert_eq!(fs::read(&path).unwrap(), original, "原项目须未被覆盖");
         assert_eq!(Project::load(&path).unwrap().book.title, "书");
         // save（正式保存）仍允许覆盖。

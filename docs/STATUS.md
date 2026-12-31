@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 271 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵与 `epub_render.rs` 独立成品断言；桌面 88 通过：55 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 272 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵、`epub_render.rs` 独立成品断言与 `kindle_dependency.rs` 真实 Calibre Kindle 依赖测试；桌面 91 通过：58 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -329,12 +329,43 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
   已知限制，真实 Calibre 压测未算通过。
 - 打包脚本真机安装/升级/卸载、签名公证仍待外部验收。
 
+## 4j. 第十二轮复核修复（数据安全与成品正确性，2026-12-31）
+
+第十二轮审查基于 bd9e39f，确认两个发布阻断 P0 及多个 P1，逐项核实并修复。
+
+| 问题 | 当前状态 | 涉及模块 | 修复内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **P0-01 词典硬链接覆盖源稿** | ✅ | app `dictionary.rs` | 词典导出统一 `write_new`（persist_noclobber）拒绝覆盖任何已有文件，硬链接/别名同一底层文件也被拒 | `dictionary_export_refuses_hardlink_alias_of_source` |
+| **P0-02 EPUB 异常遗留错误 Kindle** | ✅ | core `workflow.rs` | 制作期间 EPUB/TXT 被替换→依赖 Kindle 一并失效隔离清除可信记录，身份不记录错误 Kindle，续跑重做 | `epub_swapped_during_kindle_invalidates_kindle_and_retry_regenerates`（真实 Calibre 反向读取） |
+| P1-02 验证与摘要不同份 | ✅ | core `verify.rs`/`workflow.rs` | verify::epub/convert_and_check 一次读取，验证与摘要同份数据，返回所验证内容摘要 | 上述成品测试 |
+| P1-01 恢复重认变化资源 | ✅ | core `workflow.rs` | 非 Done 恢复有历史身份先比历史 EPUB 摘要，封面/插图/CSS 变化（同文字）拒绝接管 | `reconcile_rejects_epub_with_changed_cover_same_text` |
+| P1-03 回读放过位置变化 | ✅ | core `verify.rs`/`epub.rs` | 回读按完整行内结构规范串（文本/插图/强调顺序+嵌套）逐字比较 | `verify_rejects_image_position_change`、`verify_rejects_emphasis_position_change` |
+| P1-04 CLI 相对字体漂移 | ✅ | core `bin/ng-book.rs` | 区分显式 --embed-font(CWD)/继承项目字体(项目目录绝对化)，拼接再绝对化 | `save_as_relative_project_open_pins_font_absolute` |
+| P1-05 批处理打开即缺失字体 | ✅ | app `batch.rs` | 「要求内嵌」与「已加载字体」分开判断，font_bytes=None 也强制重载告警 | `batch_warns_when_project_font_missing_on_open` |
+| P1-06 macOS Cmd+Z 真实按键 | ✅ | app `editor.rs` | 修饰键按 cfg(target_os) 编译期注册，不依赖运行时 os 上下文 | `editor_undo_redo_via_focused_editor`（真实 simulate_keystrokes） |
+| 6.1 CLI 并发另存覆盖 | ✅ | core `project.rs`/`bin/ng-book.rs` | 新增 Project::save_new 原子拒覆盖，CLI 另存改用之 | `save_new_refuses_existing_target` |
+| 6.2 Calibre stderr 等待 | ✅ | core `kindle/calibre.rs` | 有限尾部缓冲（64KiB）+限时接收，辅助进程持有管道不无限阻塞 | 代码路径覆盖（Calibre 门控） |
+
+**新增第五条硬性验收标准**：任何非正式项目保存操作（词典导出、CLI 另存、恢复快照）
+都不得覆盖原始 TXT、其他项目或用户已有重要文件——统一原子拒覆盖（write_new/save_new）。
+
+**四条硬性验收标准当前状态**：
+1. 任何恢复不修改他书正常成品 → ✅（无身份/他书/损坏身份目录原样保留）。
+2. TXT/EPUB/Kindle 来自同一份最终书稿 → ✅（EPUB 异常→Kindle 依赖失效，真实 Calibre 反向读取验证；验证摘要同份）。
+3. 自动校对不破坏图片/链接结构 → 🟡（图片分句/嵌套强调/行内顺序回读已保护；用户正则逐规则保护 NG-040 待续）。
+4. 同一项目保存/另存/重开/导出资源一致 → 🟡（图片基准/CLI 字体绝对化/批处理缺失字体告警已修；统一资源上下文对象化待续）。
+
+**仍待续的架构收敛**（非本轮发布阻断项）：完整 PublicationManifest（任务/批次 ID、
+配置/资源版本指纹、Kindle 来源 EPUB 版本对象化）、用户正则及查找替换逐规则结构保护
+（NG-040）、统一资源解析对象、批处理复用统一 preflight（NG-060）与运行前完整展开
+（NG-059）、白名单精确到单命中（NG-071）。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 88 项无头测试（55 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 91 项无头测试（58 项 gpui 交互回归 + 33 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |
@@ -353,7 +384,7 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 规则引擎：PCRE2（.NET 平衡组等方言不支持）；EasyPub/txtFormat 的 .NET 正则只列候选，须人工确认。
 - ng 预设 33–51 全部为 highlight（定位）模式，不自动改书；catalog deferred 25 条待黑盒差分。
 - 自动恢复存档零克隆（含编辑态：草稿覆盖与全书克隆均在后台）；阅读分页；严禁 UI 线程跑全本正则。
-- 分支基线说明：第三/四/五/六/七/八/九/十轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16/#18），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十一轮 `fix/analysis-round11` 修复第十轮引入的桌面启动键位崩溃（发布阻断）及回读强调范围/源稿保护/恢复路径/整理预览/拖放目标子树/规则执行计数/URL 括号等未闭环项。
+- 分支基线说明：第三/四/五/六/七/八/九/十/十一轮已合并入 main（PR #5/#6/#7/#8/#9/#10/#16/#18/#19），开源文档整理 PR #11 与截图更新 PR #17 亦已合并；第十二轮 `fix/analysis-round12` 基于 bd9e39f 修复两个发布阻断 P0（词典硬链接覆盖源稿、EPUB 异常遗留错误 Kindle）及验证摘要同份/恢复历史摘要/回读行内顺序/CLI 字体绝对化/批处理缺失字体告警/macOS Cmd+Z 真实按键/CLI 原子拒覆盖另存/Calibre stderr 限时等待。
 
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 

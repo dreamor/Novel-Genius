@@ -63,7 +63,10 @@ fn epub_swapped_during_kindle_invalidates_kindle_and_retry_regenerates() {
         Some(("E", 111)),
     );
     assert!(res.is_err(), "EPUB 被替换须判失败");
-    assert!(!dir_e.join("book.azw3").exists(), "基于错误 EPUB 的 AZW3 须隔离");
+    assert!(
+        !dir_e.join("book.azw3").exists(),
+        "基于错误 EPUB 的 AZW3 须隔离"
+    );
     let id = publication_identity(&dir_e).unwrap();
     assert!(
         !id.files.contains_key("book.azw3"),

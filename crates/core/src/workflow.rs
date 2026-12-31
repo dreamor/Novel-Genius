@@ -450,8 +450,7 @@ fn convert_and_check(
         kindle::calibre::DEFAULT_TIMEOUT,
     )?;
     let bytes = fs::read(dest)?;
-    let info =
-        kindle::inspect(&bytes).map_err(|e| Error::Book(format!("容器复查失败：{e}")))?;
+    let info = kindle::inspect(&bytes).map_err(|e| Error::Book(format!("容器复查失败：{e}")))?;
     if info.format != format {
         return Err(Error::Book("实际版本与请求不符".into()));
     }
@@ -674,7 +673,7 @@ impl Outcome {
             .and_then(|id| id.files.get("book.epub"))
             .copied();
         let epub_hash_matches = historical_epub_hash
-            .map_or(true, |h| crate::batch::content_hash(&epub_path) == Some(h));
+            .is_none_or(|h| crate::batch::content_hash(&epub_path) == Some(h));
         let verified_epub = if epub_path.is_file() && epub_hash_matches {
             verify::epub(&epub_path, &self.book, options).ok()
         } else {
@@ -1591,13 +1590,18 @@ mod tests {
         assert!(!prog.epub_done, "EPUB 阶段须失效");
         assert!(!dir.join("book.epub").exists(), "被替换 EPUB 须隔离");
         assert!(
-            fs::read_dir(&dir)
+            fs::read_dir(&dir).unwrap().any(|e| e
                 .unwrap()
-                .any(|e| e.unwrap().file_name().to_string_lossy().starts_with("book.epub.corrupt-")),
+                .file_name()
+                .to_string_lossy()
+                .starts_with("book.epub.corrupt-")),
             "须有 EPUB 隔离备份"
         );
         let id = crate::batch::publication_identity(&dir).unwrap();
-        assert!(!id.files.contains_key("book.epub"), "身份不得记录被替换 EPUB");
+        assert!(
+            !id.files.contains_key("book.epub"),
+            "身份不得记录被替换 EPUB"
+        );
     }
 
     /// NG-091（P0-02）：身份标记损坏视同无身份 → 不接管/不隔离/不改写来源不明目录。

@@ -261,8 +261,17 @@ fn reconcile_rejects_epub_with_changed_cover_same_text() {
     };
     let dir1 = tmp.path().join("d1");
     let mut prog = PublishProgress::default();
-    out.publish_staged(&dir1, &[], None, &opts1, &mut prog, None, None, Some(("书", 1)))
-        .unwrap();
+    out.publish_staged(
+        &dir1,
+        &[],
+        None,
+        &opts1,
+        &mut prog,
+        None,
+        None,
+        Some(("书", 1)),
+    )
+    .unwrap();
     let dir2 = tmp.path().join("d2");
     out.publish(&dir2, &[], None, &opts2).unwrap();
     // 同文字、不同封面的 EPUB 覆盖 dir1 的 EPUB。
