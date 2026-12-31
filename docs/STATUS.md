@@ -407,6 +407,7 @@ preflight（NG-060）与运行前完整展开（NG-059）、白名单单命中�
 | P1-03 Done 不查 Kindle 来源 | ✅ | core `batch.rs` | done_artifacts_bound 同步核对 Kindle 来源 EPUB 等于当前 EPUB（与 Running/Cancelled 同标准） | `done_rejects_kindle_source_mismatch` |
 | P1-04 失效未清 verified | ✅ | core `workflow.rs` | 统一 invalidate_kindle 助手：同时清完成状态/验证记录/内容摘要/来源版本，用于 EPUB 失败/资源失效/reconcile 拒绝/发布篡改各分支 | 上述恢复测试 |
 | 6.x 桌面相对项目另存字体漂移 | ✅ | core `project.rs`/app `storage.rs` | 新增核心 absolutize_resource（相对路径以项目目录拼接后真正绝对化：存在 canonicalize，否则 CWD 补全）；另存与恢复共用，相对参数启动也不漂移到新目录 | `absolutize_resource_truly_absolute_and_canonicalizes`、`desktop_save_as_font_absolute_under_relative_launch` |
+| 6.2 EPUB 回读未核对图片实际字节 | ✅ | core `verify.rs`/`epub.rs` | epub_bytes 在行内结构回读之上，逐张核对 ZIP 内 `OEBPS/images/imgN.ext` 实际字节摘要==制作时 collect_images 收集字节；图片封面核对 `OEBPS/cover.ext`==options.cover 字节。引用正确但内容被替换/损坏须失败。字体因导出子集化不做字节比对（manifest 存在性 + resource_manifest 绑定原始字体身份） | `tampered_image_bytes_fail_even_when_xhtml_ref_correct`、`tampered_cover_image_bytes_fail` |
 
 **三个核心目标达成**：
 - 任务身份独立于书籍身份 → ✅ publication_id 贯穿会话/身份/reconcile/Done，同书稿不同制作任务（含部分完成）互不接管、互不改写。
@@ -415,8 +416,8 @@ preflight（NG-060）与运行前完整展开（NG-059）、白名单单命中�
 
 **五条硬性验收标准当前状态**：
 1. 任何恢复不修改他书/他任务正常成品 → ✅（本轮扩及同书稿不同制作任务）。
-2. TXT/EPUB/Kindle 来自同一份最终书稿 → ✅（每格式独立私有不可变快照源自同一份已验证字节 + 来源绑定 + 资源版本；真实 Calibre 多格式格式间公开替换仍全部正确）。
-3. 自动校对不破坏图片/链接结构 → 🟡（常规场景与行内顺序回读已保护；用户正则逐规则保护 NG-040 待续）。
+2. TXT/EPUB/Kindle 来自同一份最终书稿 → ✅（每格式独立私有不可变快照源自同一份已验证字节 + 来源绑定 + 资源版本 + 回读核对 ZIP 实际图片/封面字节；真实 Calibre 多格式格式间公开替换仍全部正确）。
+3. 自动校对不破坏图片/链接结构 → 🟡（常规场景与行内顺序回读已保护，回读并核对图片实际字节；用户正则逐规则保护 NG-040 待续）。
 4. 同一项目保存/另存/恢复/导出资源一致 → 🟡（字体真正绝对化已统一到核心 absolutize_resource；完整资源解析对象化待续）。
 5. 非正式保存不覆盖原稿/项目/用户文件 → ✅。
 
@@ -425,8 +426,14 @@ preflight（NG-060）与运行前完整展开（NG-059）、白名单单命中�
 解析对象（ResourceResolver）、完整 PublicationManifest（publication_id 已落地，批次/
 profile 版本 ID 待续）、Calibre 日志线程生命周期（P2-03）、Kindling 可行性验证。
 
-**本轮测试**：core 281 项单测 + 各集成测试全过（含 4 项真实 Calibre Kindle 依赖测试）；
-桌面 92 项无头测试全过；cargo fmt --check 与 clippy -D warnings 零警告。
+**本轮测试**：core 283 项单测 + 各集成测试全过（含 4 项真实 Calibre Kindle 依赖测试、
+2 项 EPUB 资源字节篡改回读测试）；桌面 92 项无头测试全过；cargo fmt --check 与
+clippy -D warnings 零警告。
+
+**收尾补遗（6.2）**：第十四轮主体（P0-01/02/03、P1-01…04、6.1、6.3）已随 PR #24
+合并；本分支补齐文档 6.2「EPUB 回读核对 ZIP 实际图片/封面字节」，使资源版本绑定
+（记录制作时收集的资源）与回读验证（核对成品内实际资源字节）形成闭环——即便
+XHTML/Manifest 引用完全正确，成品内图片/封面内容被替换或损坏也会被回读拒绝。
 
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
