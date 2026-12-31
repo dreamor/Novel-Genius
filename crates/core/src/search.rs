@@ -77,9 +77,15 @@ pub fn find_scoped(
     let mut out = Vec::new();
     for chapter in scope.chapters(book) {
         let c = &book.chapters[chapter];
+        // NG-040：查找跳过受保护结构（图片路径/URL/HTML）内的命中，与审核同一
+        // 口径——用户不能定位/替换会破坏图片引用/链接/标签的位置。alt 仍可改。
+        let protected = crate::epub::protected_path_ranges(&c.body);
         for r in rule.find_ranges(&c.body)? {
             let range = r.start..r.end;
             if !scope.contains(chapter, &range) {
+                continue;
+            }
+            if crate::epub::overlaps_protected(&protected, &range) {
                 continue;
             }
             out.push(SearchMatch {
@@ -117,10 +123,13 @@ pub fn replace_scoped(
     let mut stats = Vec::new();
     for chapter in scope.chapters(book) {
         let body = next.chapters[chapter].body.clone();
+        // NG-040：替换跳过受保护结构内的命中（与查找同一口径）。
+        let protected = crate::epub::protected_path_ranges(&body);
         let edits: Vec<_> = rule
             .collect_edits(&body)?
             .into_iter()
             .filter(|e| scope.contains(chapter, &(e.start..e.end)))
+            .filter(|e| !crate::epub::overlaps_protected(&protected, &(e.start..e.end)))
             .collect();
         if edits.is_empty() {
             continue;
@@ -173,6 +182,13 @@ pub fn replace_match_located(
         .iter()
         .find(|e| e.start == range.start && e.end == range.end)
         .ok_or_else(|| Error::Edit("命中已过期，请重新查找".into()))?;
+    // NG-040：单处替换同样不得改写受保护结构（图片路径/URL/HTML）。
+    let protected = crate::epub::protected_path_ranges(&c.body);
+    if crate::epub::overlaps_protected(&protected, &(edit.start..edit.end)) {
+        return Err(Error::Edit(
+            "命中位于受保护结构（图片路径/URL/HTML）内，已跳过".into(),
+        ));
+    }
     let mut next = book.clone();
     let inserted = edit.start..edit.start + edit.new.len();
     next.chapters[chapter]

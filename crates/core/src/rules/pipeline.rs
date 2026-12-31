@@ -23,6 +23,9 @@ pub struct PipelineStats {
     pub highlights: usize,
     /// 已接受的正则编辑中，实际替换结果为空的数量。
     pub deletions: usize,
+    /// NG-040：因落在受保护结构（图片路径/URL/HTML）内而被跳过的编辑候选数
+    /// （含字面删除与正则）。仅在启用结构保护时非零。
+    pub protected_excluded: usize,
 }
 
 const MAX_HIGHLIGHTS: usize = 256;
@@ -75,6 +78,8 @@ pub struct Candidate<'a> {
     pub risks: CandidateRisks,
     /// 被拒时指向 `PipelinePreview::candidates()` 中与之冲突的胜者。
     pub conflict_with: Option<usize>,
+    /// NG-040：因落在受保护结构（图片路径/URL/HTML）内而被跳过（不接受）。
+    pub protected: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -91,6 +96,7 @@ impl<'a> Candidate<'a> {
             hits,
             risks,
             conflict_with: None,
+            protected: false,
         }
     }
 }
@@ -135,6 +141,9 @@ impl<'a> PipelinePreview<'a> {
             s.highlights,
             s.conflicts
         );
+        if s.protected_excluded > 0 {
+            summary.push_str(&format!("，结构保护跳过 {} 处", s.protected_excluded));
+        }
         if self.candidates.is_empty() || self.original == self.text() {
             summary.push_str("（正文无修改）");
         }
@@ -255,6 +264,10 @@ fn conflict(
 pub struct Pipeline {
     literal: Option<LiteralRemover>,
     rules: Vec<CompiledRule>,
+    /// NG-040：启用后，字面删除与正则编辑凡落在受保护结构（图片路径/URL/HTML，
+    /// 见 [`crate::epub::protected_path_ranges`]）内一律跳过，避免用户规则破坏
+    /// 图片引用/链接/标签。图片 alt 仍可改。默认关闭以保持通用引擎语义。
+    protect_structure: bool,
 }
 
 impl Pipeline {
@@ -264,6 +277,12 @@ impl Pipeline {
 
     pub fn with_literal(mut self, remover: LiteralRemover) -> Self {
         self.literal = Some(remover);
+        self
+    }
+
+    /// NG-040：启用逐规则结构保护（用户规则库构建管线时开启）。
+    pub fn with_structure_protection(mut self) -> Self {
+        self.protect_structure = true;
         self
     }
 
@@ -302,9 +321,29 @@ impl Pipeline {
         };
         check()?;
         let mut candidates = Vec::new();
+        // NG-040：结构保护——字面删除落在图片路径/URL/HTML 内一律跳过（基于原文坐标）。
+        let protected_orig = if self.protect_structure {
+            crate::epub::protected_path_ranges(text)
+        } else {
+            Vec::new()
+        };
+        let mut protected_literal = 0usize;
         if let Some(remover) = &self.literal {
             let mut counts = HashMap::new();
-            let deletions: Vec<_> = remover.deletions(text).collect();
+            let deletions: Vec<_> = remover
+                .deletions(text)
+                .filter(|(_, edit)| {
+                    let overlaps = self.protect_structure
+                        && crate::epub::overlaps_protected(
+                            &protected_orig,
+                            &(edit.start..edit.end),
+                        );
+                    if overlaps {
+                        protected_literal += 1;
+                    }
+                    !overlaps
+                })
+                .collect();
             for (index, _) in &deletions {
                 *counts.entry(*index).or_insert(0) += 1;
             }
@@ -322,6 +361,13 @@ impl Pipeline {
         };
         let subject = phase1.as_deref().unwrap_or(text);
         check()?;
+        // NG-040：正则阶段保护基于字面删除后的文本坐标（受保护结构未被字面删除
+        // 破坏，仅可能整体平移），落在其中的编辑候选一律跳过。
+        let protected_subject = if self.protect_structure {
+            crate::epub::protected_path_ranges(subject)
+        } else {
+            Vec::new()
+        };
         let mut highlights = Vec::new();
         let mut highlight_count = 0;
         let edits_by_rule: Vec<(usize, Vec<Edit>)> = {
@@ -360,6 +406,7 @@ impl Pipeline {
         // 按优先级决定去留，而非按起点；被拒的候选不阻挡后续规则。
         let mut accepted = BTreeMap::new();
         let mut deletions = 0;
+        let mut protected_regex = 0usize;
         for (index, edits) in edits_by_rule {
             let rule = &self.rules[index];
             let source = CandidateSource::Regex {
@@ -373,6 +420,18 @@ impl Pipeline {
                     .get(edit.start..edit.end)
                     .ok_or_else(|| Error::Edit(format!("规则 {} 匹配区间无效", rule.name)))?;
                 let mut candidate = Candidate::new(source, edit, matched, hits);
+                // NG-040：落在受保护结构内的候选不接受（仍列入审计供界面展示排除）。
+                if self.protect_structure
+                    && crate::epub::overlaps_protected(
+                        &protected_subject,
+                        &(candidate.edit.start..candidate.edit.end),
+                    )
+                {
+                    candidate.protected = true;
+                    protected_regex += 1;
+                    candidates.push(candidate);
+                    continue;
+                }
                 candidate.conflict_with = conflict(&accepted, &candidates, &candidate.edit);
                 if candidate.conflict_with.is_none() {
                     if candidate.edit.new.is_empty() {
@@ -389,9 +448,10 @@ impl Pipeline {
             literal_hits,
             candidates: total,
             applied: regex_order.len(),
-            conflicts: total - regex_order.len(),
+            conflicts: total - regex_order.len() - protected_regex,
             highlights: highlight_count,
             deletions,
+            protected_excluded: protected_literal + protected_regex,
         };
         let (literals, regex) = candidates.split_at(literal_hits);
         let examples = collect_examples(text, subject, literals, regex, &highlights);
@@ -508,6 +568,7 @@ mod tests {
                 conflicts: 1,
                 highlights: 2,
                 deletions: 2,
+                protected_excluded: 0,
             }
         );
         assert_eq!(

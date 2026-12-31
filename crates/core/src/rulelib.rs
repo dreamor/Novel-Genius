@@ -104,7 +104,9 @@ impl RuleLibrary {
         }
     }
     pub fn to_pipeline(&self) -> (Pipeline, Vec<String>) {
-        let mut pipe = Pipeline::new();
+        // NG-040：用户规则管线启用逐规则结构保护——字面删除与正则编辑凡落在
+        // 图片路径/URL/HTML 内一律跳过，避免用户规则破坏图片引用/链接/标签。
+        let mut pipe = Pipeline::new().with_structure_protection();
         if self.literals_enabled && !self.literals.is_empty() {
             pipe = pipe.with_literal(LiteralRemover::new(&self.literals));
         }
