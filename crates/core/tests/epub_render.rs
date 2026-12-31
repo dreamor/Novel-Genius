@@ -185,3 +185,92 @@ fn digit_fullwidth_conversion_preserves_url_parens() {
     );
     assert!(text.contains('９'), "URL 外的数字须照常全角化：{text}");
 }
+
+/// R12 P1-03：插图位置变化（同文字、同图，位置不同）回读须失败。
+#[test]
+fn verify_rejects_image_position_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("p.png"), PNG).unwrap();
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    // 甲<图>乙 与 甲乙<图>：纯文本都是「甲乙」，图属性相同，但位置不同。
+    let book1 = OwnedBook::from_text("第1章\n甲![图](p.png)乙\n", "书", None, None).unwrap();
+    let book2 = OwnedBook::from_text("第1章\n甲乙![图](p.png)\n", "书", None, None).unwrap();
+    let out1 = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book1)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    out1.publish(&dir, &[], None, &opts).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&dir.join("book.epub"), &book2, &opts).is_err(),
+        "插图位置变化须回读失败"
+    );
+}
+
+/// R12 P1-03：强调位置变化（同文字，强调包裹不同字）回读须失败。
+#[test]
+fn verify_rejects_emphasis_position_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = ExportOptions::default();
+    // <em>甲</em>甲 与 甲<em>甲</em>：纯文本都是「甲甲」，强调内文字相同，位置不同。
+    let book1 = OwnedBook::from_text("第1章\n<em>甲</em>甲\n", "书", None, None).unwrap();
+    let book2 = OwnedBook::from_text("第1章\n甲<em>甲</em>\n", "书", None, None).unwrap();
+    let out1 = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book1)
+        .unwrap();
+    let dir = tmp.path().join("out");
+    out1.publish(&dir, &[], None, &opts).unwrap();
+    assert!(
+        novel_genius_core::verify::epub(&dir.join("book.epub"), &book2, &opts).is_err(),
+        "强调位置变化须回读失败"
+    );
+}
+
+/// R12 P1-01：非 Done 恢复有历史身份时先比历史 EPUB 摘要——同文字但封面不同
+/// （结构回读可通过）须拒绝接管，不得仅凭结构验证覆盖可信摘要。
+#[test]
+fn reconcile_rejects_epub_with_changed_cover_same_text() {
+    use novel_genius_core::{epub::Cover, workflow::PublishProgress};
+    let tmp = tempfile::tempdir().unwrap();
+    let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+    let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    let mut cover2 = PNG.to_vec();
+    cover2.push(0xFF); // 不同封面字节
+    let opts1 = ExportOptions {
+        cover: Cover::Image {
+            bytes: PNG.to_vec(),
+            mime: "image/png".into(),
+        },
+        ..ExportOptions::default()
+    };
+    let opts2 = ExportOptions {
+        cover: Cover::Image {
+            bytes: cover2,
+            mime: "image/png".into(),
+        },
+        ..ExportOptions::default()
+    };
+    let dir1 = tmp.path().join("d1");
+    let mut prog = PublishProgress::default();
+    out.publish_staged(&dir1, &[], None, &opts1, &mut prog, None, None, Some(("书", 1)))
+        .unwrap();
+    let dir2 = tmp.path().join("d2");
+    out.publish(&dir2, &[], None, &opts2).unwrap();
+    // 同文字、不同封面的 EPUB 覆盖 dir1 的 EPUB。
+    std::fs::copy(dir2.join("book.epub"), dir1.join("book.epub")).unwrap();
+    let mut prog2 = PublishProgress::default();
+    out.reconcile_progress(&mut prog2, &dir1, &[], true, &opts1, "书", 1);
+    assert!(
+        !prog2.epub_done,
+        "封面变化（同文字）须拒绝接管 EPUB，不得仅凭结构回读覆盖历史摘要"
+    );
+}

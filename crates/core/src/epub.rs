@@ -387,51 +387,43 @@ fn line_html(line: &str, images: &Images) -> String {
     render_segments(&line_segments(line, images))
 }
 
-/// 回读校验用的期望子元素（与 [`line_html`] 同一解析逻辑）。
-pub(crate) enum ExpectedChild {
-    Img {
-        href: String,
-        alt: String,
-    },
-    Tag {
-        name: String,
-        /// 标签内期望的全文（含嵌套文本，插图剔除）。仅比元素树会放过「同文字、
-        /// 不同强调范围」：<em>甲</em>乙 与 <em>甲乙</em> 元素树相同但强调范围不同。
-        inner_text: String,
-        inner: Vec<ExpectedChild>,
-    },
-    Br,
+/// 回读校验用：一行正文的**完整行内结构**规范串（与 [`line_html`] 同一解析逻辑）。
+/// 文本/插图/强调/换行按出现顺序序列化，强调递归，相邻文本合并。比较规范串可识别
+/// 「同文字、不同插图/强调位置」——分离比较纯文本与元素列表会放过位置变化（R12 P1-03）。
+pub(crate) fn line_inline_canonical(line: &str, images: &Images) -> String {
+    segments_inline(&line_segments(line, images))
 }
 
-/// 回读校验用：一行正文的期望纯文本（插图剔除、标签内层计入、未解析保留字面）
-/// 与按序的期望子元素列表。
-fn segments_expectation(segs: &[Segment]) -> (String, Vec<ExpectedChild>) {
+fn segments_inline(segs: &[Segment]) -> String {
+    let mut s = String::new();
     let mut text = String::new();
-    let mut children = Vec::new();
     for seg in segs {
+        let flush = |s: &mut String, text: &mut String| {
+            if !text.is_empty() {
+                s.push_str(&format!("T({text})"));
+                text.clear();
+            }
+        };
         match seg {
             Segment::Text(t) => text.push_str(t),
-            Segment::Img { href, alt } => children.push(ExpectedChild::Img {
-                href: href.clone(),
-                alt: alt.clone(),
-            }),
-            Segment::Tag { name, inner } => {
-                let (inner_text, inner_children) = segments_expectation(inner);
-                text.push_str(&inner_text);
-                children.push(ExpectedChild::Tag {
-                    name: name.clone(),
-                    inner_text,
-                    inner: inner_children,
-                });
+            Segment::Img { href, alt } => {
+                flush(&mut s, &mut text);
+                s.push_str(&format!("I({href},{alt})"));
             }
-            Segment::Br => children.push(ExpectedChild::Br),
+            Segment::Tag { name, inner } => {
+                flush(&mut s, &mut text);
+                s.push_str(&format!("E({name},{})", segments_inline(inner)));
+            }
+            Segment::Br => {
+                flush(&mut s, &mut text);
+                s.push('B');
+            }
         }
     }
-    (text, children)
-}
-
-pub(crate) fn line_expectation(line: &str, images: &Images) -> (String, Vec<ExpectedChild>) {
-    segments_expectation(&line_segments(line, images))
+    if !text.is_empty() {
+        s.push_str(&format!("T({text})"));
+    }
+    s
 }
 
 /// EPUB 包版本。
