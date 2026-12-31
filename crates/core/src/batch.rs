@@ -205,6 +205,21 @@ pub fn run_controlled_with_hooks(
         }
     };
     persist(&books.borrow());
+    // PublicationContext：本批次唯一身份与实际处理方案版本（生效配置指纹），
+    // 随每本书制作写入身份标记供清单溯源（不参与归属门禁）。
+    let profile_version =
+        crate::service::organize_fingerprint(plan, &job.rules, &pairs, &control.pinyin);
+    let batch_id = {
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let rnd = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        format!("{nanos:x}-{rnd:016x}")
+    };
     // 统一服务层装配（报告 §7.2）：批处理与桌面/CLI 单本共用同一处理入口。
     let request = crate::service::ProcessingRequest::new(
         plan.clone(),
@@ -380,6 +395,8 @@ pub fn run_controlled_with_hooks(
             &mut state,
             &control.cancel,
             &stage_cb,
+            &batch_id,
+            &profile_version,
         );
         // NG-034：每次尝试后立即落盘目录与发布阶段，制作中异常退出也可续跑。
         {
@@ -411,6 +428,8 @@ pub fn run_controlled_with_hooks(
                 &mut state,
                 &control.cancel,
                 &stage_cb,
+                &batch_id,
+                &profile_version,
             );
             {
                 let mut b = books.borrow_mut();
@@ -516,6 +535,8 @@ fn attempt_one(
     state: &mut BookState,
     cancel: &AtomicBool,
     on_stage: &dyn Fn(&crate::workflow::PublishSnapshot, Option<&Path>),
+    batch_id: &str,
+    profile_version: &str,
 ) -> Result<(usize, String)> {
     if state.outcome.is_none() {
         let flow = workflow.as_ref().map_err(|e| Error::Edit(e.to_string()))?;
@@ -630,6 +651,11 @@ fn attempt_one(
         dir = fresh_output_dir(&job.out_dir, &stem);
         state.dir = Some(dir.clone());
     }
+    // PublicationContext：批次/方案版本身份随制作写入身份标记（清单溯源，不参与
+    // 归属门禁）。续跑沿用会话已记录值，首次制作填入本批次/本方案版本。
+    state
+        .publish
+        .set_publication_context(batch_id, profile_version);
     // NG-057：每完成一个发布阶段即回调落盘（含当前输出目录）。
     let dir_owned = dir.clone();
     let stage_cb = |snap: &crate::workflow::PublishSnapshot| {
@@ -757,6 +783,12 @@ pub struct PublicationIdentity {
     /// None=旧版标记无任务身份；Some=该目录归属此制作任务。恢复时会话任务身份
     /// 与目录不符则不接管，避免同一书稿不同制作任务相互改写成品。
     pub publication_id: Option<u64>,
+    /// PublicationContext 收敛：所属批次身份（一次批处理运行唯一，组合同批多本
+    /// 制作）。None=旧版标记/单本制作无批次。仅作清单溯源，不参与归属门禁。
+    pub batch_id: Option<String>,
+    /// PublicationContext 收敛：实际处理方案版本（生效配置指纹，见
+    /// service::organize_fingerprint）。None=旧版标记未记录。仅作清单溯源。
+    pub profile_version: Option<String>,
 }
 
 /// 写入成书身份标记（幂等覆盖）：book_id（输入文件标识）、input_hash（输入内容
@@ -792,10 +824,14 @@ pub fn write_publication_identity_with_sources(
         sources,
         &std::collections::BTreeMap::new(),
         None,
+        None,
+        None,
     )
 }
 
-/// 写成书身份标记，附 Kindle 来源 EPUB 摘要与资源内容版本清单（R13/NG-074/NG-095）。
+/// 写成书身份标记，附 Kindle 来源 EPUB 摘要、资源内容版本清单与制作任务/批次/
+/// 方案版本身份（R13/NG-074/NG-095、PublicationContext 收敛）。
+#[allow(clippy::too_many_arguments)]
 pub fn write_publication_identity_full(
     dir: &Path,
     book_id: &str,
@@ -804,6 +840,8 @@ pub fn write_publication_identity_full(
     sources: &std::collections::BTreeMap<String, u64>,
     resources: &std::collections::BTreeMap<String, u64>,
     publication_id: Option<u64>,
+    batch_id: Option<&str>,
+    profile_version: Option<&str>,
 ) -> Result<()> {
     let json = serde_json::json!({
         "tool": "novel-genius",
@@ -814,6 +852,8 @@ pub fn write_publication_identity_full(
         "sources": sources,
         "resources": resources,
         "publication_id": publication_id,
+        "batch_id": batch_id,
+        "profile_version": profile_version,
     });
     let bytes = serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?;
     // NG-095：原子落盘（同目录临时文件 + 改名），中途失败不留半份身份标记，
@@ -860,6 +900,14 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
     });
     // None=旧版无 publication_id 字段；Some=该目录归属此制作任务。
     let publication_id = v.get("publication_id").and_then(|f| f.as_u64());
+    let batch_id = v
+        .get("batch_id")
+        .and_then(|f| f.as_str())
+        .map(str::to_owned);
+    let profile_version = v
+        .get("profile_version")
+        .and_then(|f| f.as_str())
+        .map(str::to_owned);
     Some(PublicationIdentity {
         book_id,
         input_hash,
@@ -867,7 +915,36 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
         sources,
         resources,
         publication_id,
+        batch_id,
+        profile_version,
     })
+}
+
+/// 统一恢复归属门禁（PublicationContext 收敛）：Done 与 Running/Cancelled 共用
+/// 同一目录归属判定，不再各维护一套标准。依次核对：本工具输出标记 → 完整身份
+/// 标记 → 书籍标识与输入内容版本相符 → 独立制作任务身份相符（会话与目录都记录
+/// 且不符则拒绝）。任一不满足返回 None（不接管/不隔离/不改写，另配新目录）。
+/// `session_pid` 为会话记录的制作任务身份（旧会话 None 时跳过任务身份比对，退回
+/// 产物摘要校验，向后兼容）。
+pub fn identity_gate(
+    dir: &Path,
+    book_id: &str,
+    input_hash: u64,
+    session_pid: Option<u64>,
+) -> Option<PublicationIdentity> {
+    if !dir.join(OUTPUT_MARKER).is_file() {
+        return None;
+    }
+    let id = publication_identity(dir)?;
+    if id.book_id != book_id || id.input_hash != input_hash {
+        return None;
+    }
+    if let (Some(session_pid), Some(dir_pid)) = (session_pid, id.publication_id) {
+        if session_pid != dir_pid {
+            return None;
+        }
+    }
+    Some(id)
 }
 
 /// 文件内容 FNV-1a 摘要（产物内容绑定）。
@@ -1130,26 +1207,14 @@ fn done_artifacts_bound(
     epub_hash: u64,
     session_publication_id: Option<u64>,
 ) -> bool {
-    // NG-093：Done 与其他状态同一归属门禁——无本工具输出标记的目录不接管。
-    if !d.join(OUTPUT_MARKER).is_file() {
-        return false;
-    }
     if !artifacts_valid(d, formats) {
         return false;
     }
-    let Some(id) = publication_identity(d) else {
+    // NG-093/统一恢复门禁：Done 与 Running/Cancelled 共用 identity_gate（输出标记
+    // + 完整身份 + 书籍/输入版本 + 制作任务身份），不再各维护一套归属标准。
+    let Some(id) = identity_gate(d, book_id, input_hash, session_publication_id) else {
         return false;
     };
-    if id.book_id != book_id || id.input_hash != input_hash {
-        return false;
-    }
-    // R14/NG-091：Done 与 Running/Cancelled 同一任务身份门禁——会话与目录都记录
-    // 了独立制作任务身份且不符→目录属另一次制作，不沿用（旧会话/旧标记 None 跳过）。
-    if let (Some(session_pid), Some(dir_pid)) = (session_publication_id, id.publication_id) {
-        if session_pid != dir_pid {
-            return false;
-        }
-    }
     // 会话记录与身份标记双重绑定 EPUB 摘要（标记连同产物被整体替换也能识别）。
     if epub_hash == 0 || id.files.get("book.epub").copied() != Some(epub_hash) {
         return false;
@@ -1747,6 +1812,8 @@ mod tests {
             &sources,
             &std::collections::BTreeMap::new(),
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(
@@ -1769,6 +1836,8 @@ mod tests {
             &files,
             &sources,
             &std::collections::BTreeMap::new(),
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -1812,6 +1881,8 @@ mod tests {
             &std::collections::BTreeMap::new(),
             &std::collections::BTreeMap::new(),
             Some(42),
+            None,
+            None,
         )
         .unwrap();
         assert!(
@@ -2163,6 +2234,84 @@ mod tests {
             "{}",
             reports[0].message
         );
+    }
+
+    /// PublicationContext：批处理把批次身份与方案版本写入每本身份标记（同批共享
+    /// 批次身份，每本独立制作任务身份），供清单溯源。
+    #[test]
+    fn batch_writes_publication_context_batch_and_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let a = write_input(&in_dir, "a.txt");
+        let b = write_input(&in_dir, "b.txt");
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![a, b],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports = run(&job, None, |_, _, _| {});
+        assert!(reports.iter().all(|r| r.ok), "{reports:?}");
+        let ids: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|d| d.join("book.epub").is_file())
+            .map(|d| publication_identity(&d).expect("须有身份标记"))
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let batch_id = ids[0].batch_id.as_deref().expect("须记录批次身份");
+        assert!(
+            ids.iter()
+                .all(|id| id.batch_id.as_deref() == Some(batch_id)),
+            "同批制作共享批次身份"
+        );
+        assert!(
+            ids.iter().all(|id| id.profile_version.is_some()),
+            "须记录方案版本"
+        );
+        assert!(ids.iter().all(|id| id.publication_id.is_some()));
+        assert_ne!(
+            ids[0].publication_id, ids[1].publication_id,
+            "每本独立制作任务身份"
+        );
+    }
+
+    /// 统一恢复归属门禁：identity_gate 集中输出标记/完整身份/书籍/输入版本/制作
+    /// 任务身份判定，Done 与 Running/Cancelled 共用同一标准。
+    #[test]
+    fn identity_gate_unifies_attribution_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        fs::create_dir_all(&dir).unwrap();
+        mark_output_dir(&dir).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("book.epub".to_owned(), 111u64);
+        write_publication_identity_full(
+            &dir,
+            "书",
+            222,
+            &files,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            Some(42),
+            Some("batch-x"),
+            Some("prof-y"),
+        )
+        .unwrap();
+        let id = identity_gate(&dir, "书", 222, Some(42)).expect("归属相符须通过");
+        assert_eq!(id.batch_id.as_deref(), Some("batch-x"));
+        assert_eq!(id.profile_version.as_deref(), Some("prof-y"));
+        assert!(identity_gate(&dir, "他书", 222, Some(42)).is_none());
+        assert!(identity_gate(&dir, "书", 999, Some(42)).is_none());
+        assert!(identity_gate(&dir, "书", 222, Some(43)).is_none());
+        // 旧会话无任务身份 → 跳过任务比对仍通过（向后兼容）。
+        assert!(identity_gate(&dir, "书", 222, None).is_some());
+        // 无输出标记 → 拒绝。
+        fs::remove_file(dir.join(OUTPUT_MARKER)).unwrap();
+        assert!(identity_gate(&dir, "书", 222, Some(42)).is_none());
     }
 
     /// NG-076/091：中断目录中混入他书 EPUB，续跑须按归属/内容识别，不接管、
@@ -2604,6 +2753,8 @@ mod tests {
             &mut state,
             &cancel,
             &|_, _| {},
+            "test-batch",
+            "test-profile",
         );
         assert!(result.is_ok(), "{result:?}");
         assert_ne!(state.input_hash, 0, "备用读取须记录内容版本");

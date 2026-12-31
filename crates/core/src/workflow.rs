@@ -497,6 +497,12 @@ pub struct PublishProgress {
     /// 首次发布生成并随会话持久化；恢复时与目录身份比对，不符则不接管另配新目录，
     /// 避免同一书稿的不同制作任务（不同方案/封面/版本）相互接管成品。
     publication_id: Option<u64>,
+    /// PublicationContext 收敛：所属批次身份（批处理运行设置，单本制作为 None）。
+    /// 随会话持久化并写入身份标记，仅作清单溯源。
+    batch_id: Option<String>,
+    /// PublicationContext 收敛：实际处理方案版本（生效配置指纹）。随会话持久化
+    /// 并写入身份标记，仅作清单溯源。
+    profile_version: Option<String>,
 }
 
 /// 可持久化的发布进度快照（P1-05 批处理断点续跑）：跨进程恢复阶段状态，
@@ -523,9 +529,26 @@ pub struct PublishSnapshot {
     /// R14/NG-091：独立制作任务身份，跨进程续跑沿用（旧会话缺省 None）。
     #[serde(default)]
     pub publication_id: Option<u64>,
+    /// PublicationContext：所属批次身份，跨进程续跑沿用（旧会话缺省 None）。
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    /// PublicationContext：实际处理方案版本，跨进程续跑沿用（旧会话缺省 None）。
+    #[serde(default)]
+    pub profile_version: Option<String>,
 }
 
 impl PublishProgress {
+    /// PublicationContext：设置批次/方案版本身份（清单溯源，不参与归属门禁）。
+    /// 续跑沿用会话已记录值（仅首次填入），避免重置制作所属批次/方案。
+    pub fn set_publication_context(&mut self, batch_id: &str, profile_version: &str) {
+        if self.batch_id.is_none() {
+            self.batch_id = Some(batch_id.to_owned());
+        }
+        if self.profile_version.is_none() {
+            self.profile_version = Some(profile_version.to_owned());
+        }
+    }
+
     /// 导出当前阶段进度供持久化。
     pub fn snapshot(&self) -> PublishSnapshot {
         PublishSnapshot {
@@ -543,6 +566,8 @@ impl PublishProgress {
             kindle_sources: self.kindle_sources.clone(),
             resource_snapshot: self.resource_snapshot.clone(),
             publication_id: self.publication_id,
+            batch_id: self.batch_id.clone(),
+            profile_version: self.profile_version.clone(),
         }
     }
 
@@ -583,6 +608,8 @@ impl PublishProgress {
             kindle_sources: s.kindle_sources,
             resource_snapshot: s.resource_snapshot,
             publication_id: s.publication_id,
+            batch_id: s.batch_id,
+            profile_version: s.profile_version,
         }
     }
 
@@ -673,36 +700,18 @@ impl Outcome {
             *progress = PublishProgress::default();
             return true;
         }
-        if !dir.join(crate::batch::OUTPUT_MARKER).is_file() {
-            *progress = PublishProgress::default();
-            return false;
-        }
-        let identity = crate::batch::publication_identity(dir);
-        match &identity {
-            // NG-091：无完整身份的历史目录无法证明归属 → 不接管/不隔离/不改写，
-            // 另配新目录。宁可重复生成，也不在无法证明归属时重命名/隔离/改写用户文件。
-            None => {
-                *progress = PublishProgress::default();
-                return false;
-            }
-            Some(id) if id.book_id != book_id || id.input_hash != input_hash => {
-                *progress = PublishProgress::default();
-                return false;
-            }
-            Some(_) => {}
-        }
-        // R14/NG-091：独立制作任务身份比对。会话与目录都记录了任务身份且不符→
-        // 目录属于另一次制作（同一书稿不同方案/封面/版本，甚至仅完成 TXT 的部分
-        // 任务），不接管/不改写，另配新目录。旧会话/旧标记缺省 None 时退回下方
-        // EPUB 摘要校验（向后兼容）。
-        if let (Some(session_pid), Some(id)) = (progress.publication_id, &identity) {
-            if let Some(dir_pid) = id.publication_id {
-                if session_pid != dir_pid {
+        // NG-091/统一恢复门禁：与 Done 共用 identity_gate（输出标记 + 完整身份 +
+        // 书籍/输入版本 + 制作任务身份）。无完整身份的历史目录无法证明归属 →
+        // 不接管/不隔离/不改写，另配新目录；任务身份不符（同书稿另一次制作，含
+        // 仅完成 TXT 的部分任务）同样拒绝。旧会话无任务身份时退回 EPUB 摘要校验。
+        let identity =
+            match crate::batch::identity_gate(dir, book_id, input_hash, progress.publication_id) {
+                Some(id) => Some(id),
+                None => {
                     *progress = PublishProgress::default();
                     return false;
                 }
-            }
-        }
+            };
         // 接管成功时沿用目录的任务身份（旧会话无身份时继承，避免身份重写丢失）。
         if progress.publication_id.is_none() {
             progress.publication_id = identity.as_ref().and_then(|id| id.publication_id);
@@ -1129,6 +1138,8 @@ impl Outcome {
                 &sources,
                 &resources,
                 progress.publication_id,
+                progress.batch_id.as_deref(),
+                progress.profile_version.as_deref(),
             ) {
                 let msg = format!("成书身份标记写入失败：{e}");
                 result = match result {
