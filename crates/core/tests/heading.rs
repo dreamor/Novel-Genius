@@ -198,8 +198,12 @@ fn spacing_is_separate_idempotent_and_handles_empty_neighbors() {
 #[test]
 #[ignore = "设置 NOVEL_GENIUS_REFERENCE_TXT 为本地 UTF-8 样本路径"]
 fn reference_diagnostics() {
-    let input =
-        std::fs::read_to_string(std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT").unwrap()).unwrap();
+    // 缺环境变量时打印说明后跳过，与其他 ignored 用例一致，不 unwrap 崩溃。
+    let Some(path) = std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT") else {
+        eprintln!("跳过：未设置 NOVEL_GENIUS_REFERENCE_TXT");
+        return;
+    };
+    let input = std::fs::read_to_string(path).unwrap();
     let text = input.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let b = book(&text);
     assert_eq!(b.chapters.len(), 1578);

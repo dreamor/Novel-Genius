@@ -85,7 +85,18 @@ pub fn export_with_options(
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(directory)?;
-    write_outputs(book, directory, formats, converter, options)
+    // 字体子集信息仅供 workflow 报告链路；本入口按既有契约返回 ()。
+    let _ = write_outputs(book, directory, formats, converter, options)?;
+    Ok(())
+}
+
+/// 字体内嵌结果：源字体与实际写入 EPUB 的子集字节数。
+/// 供 report.json 的 `fonts` 字段呈现（子集化发生在 [`write_outputs`] 内部，
+/// 调用方无法另行推算）；未请求内嵌时为 `None`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontEmbedInfo {
+    pub source_bytes: usize,
+    pub subset_bytes: usize,
 }
 
 /// 调用方必须已独占创建本次任务的输出目录。
@@ -95,7 +106,7 @@ pub(crate) fn write_outputs(
     formats: &[KindleFormat],
     converter: Option<&Path>,
     options: &epub::ExportOptions,
-) -> Result<()> {
+) -> Result<Option<FontEmbedInfo>> {
     // 插图缺失/不可读/格式不支持时明确失败，不再静默把图片标记留成字面文本。
     let missing = epub::missing_images(book, options.image_base.as_deref());
     if !missing.is_empty() {
@@ -106,9 +117,17 @@ pub(crate) fn write_outputs(
     }
     // 按最终成书用字裁剪；源字体本身没有的字形仍需阅读器回退。
     let mut opts = options.clone();
-    if let Some(raw) = opts.embed_font.take() {
-        opts.embed_font = Some(font::subset_ttf(&raw, &epub::font_text(book))?);
-    }
+    let font_info = if let Some(raw) = opts.embed_font.take() {
+        let subset = font::subset_ttf(&raw, &epub::font_text(book))?;
+        let info = FontEmbedInfo {
+            source_bytes: raw.len(),
+            subset_bytes: subset.len(),
+        };
+        opts.embed_font = Some(subset);
+        Some(info)
+    } else {
+        None
+    };
     let epub_path = directory.join("book.epub");
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
     epub::write_epub(temp.as_file_mut(), book, &opts)?;
@@ -149,7 +168,7 @@ pub(crate) fn write_outputs(
             )?;
         }
     }
-    Ok(())
+    Ok(font_info)
 }
 
 pub(crate) fn filename(format: KindleFormat) -> &'static str {

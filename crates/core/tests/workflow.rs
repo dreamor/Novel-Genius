@@ -159,7 +159,11 @@ fn txt_export_renumber_nested_toc() {
 #[test]
 #[ignore = "设置 NOVEL_GENIUS_REFERENCE_TXT 为真实小说路径"]
 fn real_novel_epub3_and_project() {
-    let path = std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT").unwrap();
+    // 缺环境变量时打印说明后跳过，与其他 ignored 用例一致，不 unwrap 崩溃。
+    let Some(path) = std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT") else {
+        eprintln!("跳过：未设置 NOVEL_GENIUS_REFERENCE_TXT");
+        return;
+    };
     let raw = std::fs::read(&path).unwrap();
     let (text, _) = text::decode_strict_with_meta(&raw).unwrap();
     let text = text::normalize_to_lf(&text);

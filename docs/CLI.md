@@ -127,7 +127,7 @@ cargo run --locked --release --bin ng-book -- \
 | `--cover 图片路径` | 图片封面：PNG、GIF、SVG、JPG、JPEG；缺省为文字封面 |
 | `--style 预设` | `simple`（默认）、`webnovel`、`classic` |
 | `--embed-font 字体路径` | 按全书用字子集化 TTF / TTC / OTF 并嵌入 EPUB |
-| `--audit` | 快速审核 18 项只读检测，不修改正文 |
+| `--audit` | 附加 18 项只读审计，报告命中与样例，不修改正文；成书流程照常执行，仅要报告不写文件请配合 `--check-only` |
 | `--save-project 文件` | 成书后保存 `.ngproj`，不覆盖；`--check-only` 下不可用 |
 
 ### 批处理

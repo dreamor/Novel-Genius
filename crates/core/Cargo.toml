@@ -22,6 +22,11 @@ tempfile.workspace = true
 allsorts.workspace = true
 roxmltree.workspace = true
 
+# ng-book CLI（Unix）：恢复 SIGPIPE 默认处置，避免管道消费方（head/less）提前
+# 关闭读端后 println! panic（退出码 101）。仅 bin 使用。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # 大文本基准（10/30/100MB，release）表明 String/Vec + 写时复制 + 后台化 + 阅读分页
 # 已足够（100MB 整理约 1.4s），无需引入 Rope；ropey 依赖已移除。
 # 其余未用依赖 lint 暂允许，模块补齐后移除。
