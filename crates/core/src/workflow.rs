@@ -492,6 +492,10 @@ pub struct PublishProgress {
     /// 身份记录用此快照，而非发布结束后重读磁盘——避免把制作期间变化的资源
     /// 误记为成品实际使用的资源。
     resource_snapshot: BTreeMap<String, u64>,
+    /// R14/NG-091：独立制作任务身份（每次制作唯一，独立于书籍输入路径/内容版本）。
+    /// 首次发布生成并随会话持久化；恢复时与目录身份比对，不符则不接管另配新目录，
+    /// 避免同一书稿的不同制作任务（不同方案/封面/版本）相互接管成品。
+    publication_id: Option<u64>,
 }
 
 /// 可持久化的发布进度快照（P1-05 批处理断点续跑）：跨进程恢复阶段状态，
@@ -515,6 +519,9 @@ pub struct PublishSnapshot {
     /// R14：EPUB 阶段实际读取的资源内容版本快照，跨进程续跑沿用。
     #[serde(default)]
     pub resource_snapshot: BTreeMap<String, u64>,
+    /// R14/NG-091：独立制作任务身份，跨进程续跑沿用（旧会话缺省 None）。
+    #[serde(default)]
+    pub publication_id: Option<u64>,
 }
 
 impl PublishProgress {
@@ -534,6 +541,7 @@ impl PublishProgress {
             verified_hashes: self.verified_hashes.clone(),
             kindle_sources: self.kindle_sources.clone(),
             resource_snapshot: self.resource_snapshot.clone(),
+            publication_id: self.publication_id,
         }
     }
 
@@ -573,6 +581,7 @@ impl PublishProgress {
             verified_hashes: s.verified_hashes,
             kindle_sources: s.kindle_sources,
             resource_snapshot: s.resource_snapshot,
+            publication_id: s.publication_id,
         }
     }
 
@@ -680,6 +689,22 @@ impl Outcome {
                 return false;
             }
             Some(_) => {}
+        }
+        // R14/NG-091：独立制作任务身份比对。会话与目录都记录了任务身份且不符→
+        // 目录属于另一次制作（同一书稿不同方案/封面/版本，甚至仅完成 TXT 的部分
+        // 任务），不接管/不改写，另配新目录。旧会话/旧标记缺省 None 时退回下方
+        // EPUB 摘要校验（向后兼容）。
+        if let (Some(session_pid), Some(id)) = (progress.publication_id, &identity) {
+            if let Some(dir_pid) = id.publication_id {
+                if session_pid != dir_pid {
+                    *progress = PublishProgress::default();
+                    return false;
+                }
+            }
+        }
+        // 接管成功时沿用目录的任务身份（旧会话无身份时继承，避免身份重写丢失）。
+        if progress.publication_id.is_none() {
+            progress.publication_id = identity.as_ref().and_then(|id| id.publication_id);
         }
         // R13/P1-02：恢复会话记录的 EPUB 摘要与目录身份不一致→目录不属于本会话
         // （如同输入另一次制作换了封面），不接管，另配新目录，避免认可他次成品。
@@ -880,6 +905,17 @@ impl Outcome {
             progress.dir_created = true;
             // 输出标记：批处理递归扫描据此跳过历史产物目录（P1-06）。
             let _ = crate::batch::mark_output_dir(dir);
+            // R14/NG-091：首次创建输出目录即分配独立制作任务身份（独立于书籍
+            // 输入路径/内容版本），随会话持久化；恢复时与目录身份比对，不符则
+            // 不接管另配新目录，避免同一书稿不同制作任务相互改写成品。
+            if progress.publication_id.is_none() {
+                use std::hash::{BuildHasher, Hasher};
+                progress.publication_id = Some(
+                    std::collections::hash_map::RandomState::new()
+                        .build_hasher()
+                        .finish(),
+                );
+            }
         }
         let mut result = (|| -> Result<()> {
             if !progress.txt_checked {
@@ -1091,7 +1127,13 @@ impl Outcome {
             // 恢复/续跑据此判断资源变化须重做。
             let resources = progress.resource_snapshot.clone();
             if let Err(e) = crate::batch::write_publication_identity_full(
-                dir, book_id, input_hash, &files, &sources, &resources,
+                dir,
+                book_id,
+                input_hash,
+                &files,
+                &sources,
+                &resources,
+                progress.publication_id,
             ) {
                 let msg = format!("成书身份标记写入失败：{e}");
                 result = match result {
@@ -1926,5 +1968,48 @@ mod tests {
             .insert("book.epub".to_owned(), 999_999);
         let owned = out.reconcile_progress(&mut session, &dir, &[], true, &opts, "书", 1);
         assert!(!owned, "会话与目录身份不一致须不接管");
+    }
+
+    /// R14/NG-091：同一书稿（book_id+input_hash 相同）的不同制作任务不得相互接管。
+    /// 任务 A 完成制作取得独立任务身份；任务 B 会话持不同任务身份（即便仅完成
+    /// TXT、无 EPUB 摘要可比），恢复时须拒绝接管 A 的目录且原样不改写。
+    #[test]
+    fn reconcile_rejects_other_publication_task_same_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = outcome_of("第1章\n正文。\n", "书");
+        let opts = ExportOptions::default();
+        let dir = tmp.path().join("out");
+        let mut task_a = PublishProgress::default();
+        out.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut task_a,
+            None,
+            None,
+            Some(("书", 1)),
+        )
+        .unwrap();
+        let pid_a = task_a.publication_id.expect("首次制作须分配独立任务身份");
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        assert_eq!(id.publication_id, Some(pid_a), "目录身份须记录任务身份");
+        let txt_before = fs::read(dir.join("book.txt")).unwrap();
+        // 任务 B：同书稿同输入版本，但独立任务身份（另一次制作），仅完成 TXT。
+        let mut task_b = PublishProgress::default();
+        task_b.publication_id = Some(pid_a.wrapping_add(1));
+        task_b.txt_checked = true;
+        let owned = out.reconcile_progress(&mut task_b, &dir, &[], true, &opts, "书", 1);
+        assert!(!owned, "不同制作任务不得接管同书稿目录");
+        assert_eq!(
+            fs::read(dir.join("book.txt")).unwrap(),
+            txt_before,
+            "不得改写其他制作任务的成品"
+        );
+        // 同一任务身份恢复则可接管。
+        let mut task_a_resume = PublishProgress::default();
+        task_a_resume.publication_id = Some(pid_a);
+        let owned = out.reconcile_progress(&mut task_a_resume, &dir, &[], true, &opts, "书", 1);
+        assert!(owned, "同一制作任务恢复须可接管");
     }
 }
