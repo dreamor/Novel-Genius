@@ -1473,6 +1473,61 @@ fn audit_counts_separate_pending_and_ignored(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-071：白名单精确到单命中——同一行两处同类命中，忽略本书其中一处后重新
+/// 扫描，仅该处被过滤，同行另一处仍保留（不再整行/同类连带过滤）。
+#[gpui::test]
+fn whitelist_single_hit_keeps_sibling_on_same_line(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 同一行两处半角逗号（行内字节区间不同）。
+    let path = write_book(home.path(), "单命中.txt", "第1章\n甲,乙,丙。\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    let (before, first_idx) = view.update(cx, |v, _| {
+        let n = v
+            .audit
+            .hits
+            .iter()
+            .filter(|h| h.label == "半角标点符号")
+            .count();
+        let idx = v
+            .audit
+            .hits
+            .iter()
+            .position(|h| h.label == "半角标点符号")
+            .unwrap();
+        (n, idx)
+    });
+    assert!(before >= 2, "同行须有两处半角标点命中：{before}");
+    view.update(cx, |v, cx| v.whitelist_audit_hit(first_idx, cx));
+    cx.run_until_parked();
+    // 重新扫描：仅被白名单的那一处过滤，同行另一处仍在。
+    view.update(cx, |v, cx| v.run_audit(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let remaining = v
+            .audit
+            .hits
+            .iter()
+            .filter(|h| h.label == "半角标点符号")
+            .count();
+        assert_eq!(
+            remaining,
+            before - 1,
+            "单命中白名单只过滤该处，同行另一处须保留"
+        );
+        assert!(
+            v.audit
+                .whitelist
+                .iter()
+                .any(|w| w.starts_with("@@半角标点符号::")),
+            "白名单条目须为单命中精度格式：{:?}",
+            v.audit.whitelist
+        );
+    });
+}
+
 /// NG-069：替换文本仍含查找词时，按替换结束位置继续，不反复替换同一处。
 #[gpui::test]
 fn replace_current_advances_when_replacement_contains_query(cx: &mut TestAppContext) {
