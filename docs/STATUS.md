@@ -435,12 +435,46 @@ clippy -D warnings 零警告。
 （记录制作时收集的资源）与回读验证（核对成品内实际资源字节）形成闭环——即便
 XHTML/Manifest 引用完全正确，成品内图片/封面内容被替换或损坏也会被回读拒绝。
 
+## 4m. 架构收敛轮（NG-040/059/060/071 + PublicationContext，2026-12-31）
+
+第十四轮主体与 6.2 合并后，本轮集中处理文档第九节列为「未完成/部分完成」的架构
+收敛项（用户正则逐规则保护、批处理统一服务层、白名单单命中精度、PublicationContext
+对象化），按依赖顺序一次性推进，不分阶段。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **NG-040 用户正则/查找替换逐规则结构保护** | ✅ | core `epub.rs`/`rules/pipeline.rs`/`rulelib.rs`/`search.rs` | `overlaps_protected` 共用保护判定；Pipeline `with_structure_protection` 字面删除与正则编辑落在图片路径/URL/HTML 内一律跳过（候选标 `protected`、计入 `protected_excluded`），`to_pipeline` 启用；查找/替换/单处替换跳过或拒绝保护区命中（与审核同口径，alt 可改） | `user_regex_entry_preserves_structure`、`user_regex_pipeline_reports_protected_exclusions`、`find_replace_entry_skips_protected`（保护矩阵扩至 7 入口） |
+| **NG-071 白名单精确到单命中+上下文** | ✅ | app `review.rs`/`state.rs` | 单命中精度格式 `@@类别::起::止::行文本`，按类别+行文本+行内区间精确匹配同一行某一处（同行多处独立）；`whitelist_entry` 有 span 用精度格式、无 span 退回类别+内容；三级格式向后兼容 | `whitelist_single_hit_precision_and_compat`、`whitelist_entry_uses_span_when_locatable`、`whitelist_single_hit_keeps_sibling_on_same_line` |
+| **NG-060 批处理统一制作前检查** | ✅ | core `batch.rs`/`service.rs` | `attempt_one` 复用 `service::preflight`（与 CLI/桌面同口径），风险级计入报告；阻断级整本拒绝；插图缺失属 EPUB 阶段失败由 `publish_staged` 按阶段报错（保留部分产物供 Failed 续跑），不预先阻断 | `batch_report_includes_unified_preflight_warnings` |
+| **NG-059 批处理运行前目录展开** | ✅ | app `batch.rs`/`state.rs` | `expanded_preview` + `batch_preview_expansion` 后台递归展开输入（排除输出目录历史产物），面板「预览展开输入」+完整清单供运行前核对；输入/递归/输出变化清除过期预览 | `batch_preview_expansion_lists_nested_txt_before_run` |
+| **PublicationContext 对象化（阶段一）** | ✅（阶段一） | core `batch.rs`/`workflow.rs` | 统一恢复归属门禁 `identity_gate`（Done 与 Running/Cancelled 共用，不再各维护一套标准）；身份标记增 `batch_id`/`profile_version`（清单溯源，旧标记 None 兼容），批处理生成唯一批次身份+方案指纹随每本写入 | `identity_gate_unifies_attribution_checks`、`batch_writes_publication_context_batch_and_profile` |
+
+**五条硬性验收标准当前状态**：
+1. 任何恢复不修改他书/他任务正常成品 → ✅（publication_id + 统一 identity_gate）。
+2. TXT/EPUB/Kindle 来自同一份最终书稿 → ✅（每格式独立私有不可变快照 + 来源绑定 + 资源版本 + 回读核对实际图片/封面字节）。
+3. 自动校对不破坏图片/链接结构 → ✅（内置结构变换/简繁/词对/拼音保护 + 用户正则/查找替换逐规则保护 NG-040 闭环 + 回读核对图片实际字节；保护按保守口径跳过保护区间，deliberate 整段删除图片引用亦被跳过以保结构）。
+4. 同一项目保存/另存/恢复/导出资源一致 → ✅（字体真正绝对化统一 `absolutize_resource` + 资源版本绑定制作时快照 + 回读核对成品资源字节；完整 ResourceResolver 对象化作为工程 refinement 待续，不构成功能阻断）。
+5. 非正式保存不覆盖原稿/项目/用户文件 → ✅。
+
+**仍待续的工程 refinement**（非发布阻断，功能保障已由上述测试覆盖）：
+- 完整 PublicationContext 协调对象：把 confirmed_book / resource_snapshot / verified_epub /
+  output_directory / artifact_manifest 收敛为单一对象，并由统一恢复协调服务返回决策
+  （继续/跳过/重生成指定格式/资源变化重做/任务身份不符另配目录/等待确认）。本轮已落地
+  publication_id / batch_id / profile_version / 统一 identity_gate，对象模型与决策服务待续。
+- TextLocation / ResourceResolver 完整对象化：坐标与资源解析的多入口进一步收敛
+  （本轮已统一保护判定 `overlaps_protected`、字体绝对化 `absolutize_resource`、白名单单命中坐标）。
+- Calibre 日志线程生命周期（P2-03）、Kindling 内置转换器（评估规划）、EPUBCheck 环境恢复。
+
+**本轮测试**：core 286 项单测 + 各集成测试全过（含 4 项真实 Calibre、2 项 EPUB 资源字节
+篡改、7 入口结构保护矩阵）；桌面 96 项无头测试全过；合计 584 项通过 / 0 失败；
+cargo fmt --check 与 clippy -D warnings 零警告。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 92 项无头测试（gpui 交互回归 + 模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 96 项无头测试（gpui 交互回归 + 模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |
@@ -464,10 +498,11 @@ XHTML/Manifest 引用完全正确，成品内图片/封面内容被替换或损�
 ## 7. 后续工程项（非阻断，发布前逐步完成）
 
 - 统一应用服务层（报告 §5.1）：TextLocation / ResourceResolver / ProcessingProfile / PublicationManifest 四个核心业务对象进一步收敛坐标/资源/执行配置/产物清单的多入口实现（本轮已修复由此引发的具体缺陷，完整对象化重构待续）。
-- 文本整理资源保护扩展到用户正则规则与标点/屏蔽码格式化、查找替换（NG-040 剩余）：需统一结构化分段管线，使所有正文变换都跳过图片路径/URL/HTML。
-- 批处理完整复用 service::preflight 分级检查（NG-060 剩余，CLI/桌面已统一）。
-- 批处理目录输入运行前完整展开显示供核对（NG-037/NG-059 剩余）。
-- 白名单精确到单命中+上下文（NG-071，P2）；批处理插图资源版本指纹（NG-074）；产物逐字内容复查（NG-073 剩余）。
+- ~~文本整理资源保护扩展到用户正则规则与查找替换（NG-040）~~：✅ 架构收敛轮闭环（Pipeline 结构保护 + 查找替换跳过保护区，7 入口保护矩阵）。标点/屏蔽码格式化沿用既有 `protected_path_ranges` 保护。
+- ~~批处理完整复用 service::preflight 分级检查（NG-060）~~：✅ 架构收敛轮闭环（attempt_one 复用统一 preflight）。
+- ~~批处理目录输入运行前完整展开显示供核对（NG-037/NG-059）~~：✅ 架构收敛轮闭环（预览展开输入）。
+- ~~白名单精确到单命中+上下文（NG-071）~~：✅ 架构收敛轮闭环（单命中精度格式）。
+- 完整 PublicationContext 协调对象与统一恢复决策服务、TextLocation/ResourceResolver 完整对象化（阶段一已落地 publication_id/batch_id/profile_version/统一 identity_gate/overlaps_protected/absolutize_resource）；批处理插图资源版本指纹（NG-074 已绑定）；产物逐字内容复查（NG-073 剩余）。
 - 真实窗口大文件交互/输入法/内存峰值手测；EPUBCheck 环境恢复；README 最新截图。
 - 外部验收（§5）：Windows GUI/微软拼音、macOS IME、Kindle 真机、安装器、签名公证、大规模真实书稿、老软件完整差分。
 - Kindle 转换引擎改用 Kindling（纯 Rust 库，替换外部 Calibre 进程）：评估与分阶段计划见 [KINDLING_INTEGRATION_PLAN.md](KINDLING_INTEGRATION_PLAN.md)；开工前需拍板 `Mobi7` 去留、默认格式与 stderr 容忍度，Phase 0 须先实测 `inspect()` 对 HD 图片容器双 `BOUNDARY` 的误判。
