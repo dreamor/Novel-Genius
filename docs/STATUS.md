@@ -364,3 +364,4 @@ NG-016（分支合并与语义冲突）已在第三轮收尾时实际完成（PR
 - 白名单精确到单命中+上下文（NG-071，P2）；批处理插图资源版本指纹（NG-074）；产物逐字内容复查（NG-073 剩余）。
 - 真实窗口大文件交互/输入法/内存峰值手测；EPUBCheck 环境恢复；README 最新截图。
 - 外部验收（§5）：Windows GUI/微软拼音、macOS IME、Kindle 真机、安装器、签名公证、大规模真实书稿、老软件完整差分。
+- Kindle 转换引擎改用 Kindling（纯 Rust 库，替换外部 Calibre 进程）：评估与分阶段计划见 [KINDLING_INTEGRATION_PLAN.md](KINDLING_INTEGRATION_PLAN.md)；开工前需拍板 `Mobi7` 去留、默认格式与 stderr 容忍度，Phase 0 须先实测 `inspect()` 对 HD 图片容器双 `BOUNDARY` 的误判。
