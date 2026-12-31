@@ -1079,6 +1079,16 @@ fn done_artifacts_bound(
             return false;
         }
     }
+    // R14/P1-03：Done 同步检查 Kindle 来源 EPUB（与 Failed/Running/Cancelled 同标准），
+    // 来源与当前 EPUB 不一致不得跳过。
+    for f in formats {
+        let name = publication::filename(*f);
+        if let Some(&src) = id.sources.get(name) {
+            if src != epub_hash {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -1610,6 +1620,39 @@ mod tests {
         assert!(reports[0].ok);
         assert!(seen.is_empty(), "带资源 Done 无修改须跳过，不得重做：{seen:?}");
         assert!(!out_dir.join("a-2").exists(), "不得产生重复目录");
+    }
+
+    /// R14/P1-03：Done 快速路径同步检查 Kindle 来源 EPUB，来源不一致须拒绝。
+    #[test]
+    fn done_rejects_kindle_source_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        outcome.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+        let epub_hash = content_hash(&dir.join("book.epub")).unwrap();
+        let input_hash = 123u64;
+        fs::write(dir.join("book.azw3"), b"fake-azw3").unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("book.txt".to_owned(), content_hash(&dir.join("book.txt")).unwrap());
+        files.insert("book.epub".to_owned(), epub_hash);
+        files.insert("book.azw3".to_owned(), content_hash(&dir.join("book.azw3")).unwrap());
+        let mut sources = std::collections::BTreeMap::new();
+        sources.insert("book.azw3".to_owned(), epub_hash + 1); // 来源不一致
+        write_publication_identity_full(&dir, "书", input_hash, &files, &sources, &std::collections::BTreeMap::new())
+            .unwrap();
+        assert!(
+            !done_artifacts_bound(&dir, &[KindleFormat::Kf8], "书", input_hash, epub_hash),
+            "Kindle 来源与当前 EPUB 不一致 Done 须拒绝"
+        );
+        // 来源一致则通过。
+        sources.insert("book.azw3".to_owned(), epub_hash);
+        write_publication_identity_full(&dir, "书", input_hash, &files, &sources, &std::collections::BTreeMap::new())
+            .unwrap();
+        assert!(done_artifacts_bound(&dir, &[KindleFormat::Kf8], "书", input_hash, epub_hash));
     }
 
     /// NG-020：输入文件在上次处理后被修改，续跑必须整体重新处理该书，

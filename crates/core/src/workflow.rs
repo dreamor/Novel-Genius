@@ -582,6 +582,16 @@ impl PublishProgress {
         self.verified_hashes.get(name).copied()
     }
 
+    /// R14/P1-04：统一失效一个 Kindle 产物——同时清除完成状态、验证记录、内容摘要、
+    /// 来源版本，避免分散清除遗漏报告中的已验证记录。
+    fn invalidate_kindle(&mut self, format: KindleFormat) {
+        let name = crate::publication::filename(format);
+        self.formats_done.retain(|x| *x != format);
+        self.verified.remove(name);
+        self.verified_hashes.remove(name);
+        self.kindle_sources.remove(name);
+    }
+
     /// NG-063/066/073：恢复时按磁盘实际产物校验已完成阶段——文件缺失的阶段失效；
     /// 文件存在且可读的阶段接管为已完成（输入版本已在续跑前校验，产物属当前版本），
     /// 避免「EPUB 已发布但进度未保存」时重写触发 File exists。适用于所有恢复状态。
@@ -735,12 +745,11 @@ impl Outcome {
             progress.verified.remove("book.epub");
             progress.verified_hashes.remove("book.epub");
             for &f in formats {
-                let name = crate::publication::filename(f);
-                let p = dir.join(name);
+                let p = dir.join(crate::publication::filename(f));
                 if p.is_file() {
                     quarantine(&p);
                 }
-                progress.verified_hashes.remove(name);
+                progress.invalidate_kindle(f);
             }
         }
         // R14/NG-074：资源内容版本变化（同名图片换内容/字体重装/封面更换，含空→
@@ -756,14 +765,11 @@ impl Outcome {
                         progress.verified_hashes.remove("book.epub");
                         progress.resource_snapshot.clear();
                         for &f in formats {
-                            let name = crate::publication::filename(f);
-                            let p = dir.join(name);
+                            let p = dir.join(crate::publication::filename(f));
                             if p.is_file() {
                                 quarantine(&p);
                             }
-                            progress.verified.remove(name);
-                            progress.verified_hashes.remove(name);
-                            progress.kindle_sources.remove(name);
+                            progress.invalidate_kindle(f);
                         }
                     } else {
                         // 资源一致：沿用身份记录的资源快照（供身份重写）。
@@ -814,9 +820,7 @@ impl Outcome {
                         progress.kindle_sources.insert(name.to_owned(), src);
                     }
                 } else {
-                    progress.formats_done.retain(|x| *x != f);
-                    progress.verified_hashes.remove(name);
-                    progress.kindle_sources.remove(name);
+                    progress.invalidate_kindle(f);
                     if p.is_file() {
                         quarantine(&p);
                     }
@@ -1029,11 +1033,8 @@ impl Outcome {
                 progress.verified_hashes.remove("book.epub");
                 quarantine(&dir.join("book.epub"));
                 for &f in formats {
-                    let name = crate::publication::filename(f);
-                    progress.formats_done.retain(|x| *x != f);
-                    progress.verified.remove(name);
-                    progress.verified_hashes.remove(name);
-                    quarantine(&dir.join(name));
+                    progress.invalidate_kindle(f);
+                    quarantine(&dir.join(crate::publication::filename(f)));
                 }
             }
             if txt_bad {
@@ -1051,10 +1052,8 @@ impl Outcome {
                     .iter()
                     .find(|f| crate::publication::filename(**f) == name)
                 {
-                    progress.formats_done.retain(|x| *x != f);
+                    progress.invalidate_kindle(f);
                 }
-                progress.verified.remove(name.as_str());
-                progress.verified_hashes.remove(name);
                 quarantine(&dir.join(name));
             }
             result = Err(Error::Book(format!(
