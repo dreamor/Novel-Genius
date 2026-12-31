@@ -6,10 +6,12 @@ use novel_genius_core::{
     epub::ExportOptions,
     kindle::KindleFormat,
     model::OwnedBook,
-    publication,
     rulelib::RuleLibrary,
     workflow::{PublishProgress, PublishSnapshot, Workflow},
 };
+// 公用成书 API 一致性测试仅 Unix（sh 包装器），Windows 下不引用以免 unused import。
+#[cfg(unix)]
+use novel_genius_core::publication;
 
 fn calibre_exe() -> Option<std::path::PathBuf> {
     let exe = novel_genius_core::kindle::calibre::executable(None);
