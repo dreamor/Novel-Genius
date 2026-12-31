@@ -419,9 +419,15 @@ fn line_html(line: &str, images: &Images) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InlineNode {
     Text(String),
-    Image { src: String, alt: String },
+    Image {
+        src: String,
+        alt: String,
+    },
     Break,
-    Element { name: String, children: Vec<InlineNode> },
+    Element {
+        name: String,
+        children: Vec<InlineNode>,
+    },
 }
 
 pub(crate) fn line_inline_tree(line: &str, images: &Images) -> Vec<InlineNode> {

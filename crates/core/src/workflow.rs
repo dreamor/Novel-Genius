@@ -1792,8 +1792,17 @@ mod tests {
         };
         let dir = tmp.path().join("out");
         let mut prog = PublishProgress::default();
-        out.publish_staged(&dir, &[], None, &opts, &mut prog, None, None, Some(("书", 1)))
-            .unwrap();
+        out.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut prog,
+            None,
+            None,
+            Some(("书", 1)),
+        )
+        .unwrap();
         // 同名图片换内容。
         fs::write(src.join("p.png"), b"image-B-different").unwrap();
         let mut prog2 = PublishProgress::default();
@@ -1809,8 +1818,17 @@ mod tests {
         let opts = ExportOptions::default();
         let dir = tmp.path().join("out");
         let mut prog = PublishProgress::default();
-        out.publish_staged(&dir, &[], None, &opts, &mut prog, None, None, Some(("书", 1)))
-            .unwrap();
+        out.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut prog,
+            None,
+            None,
+            Some(("书", 1)),
+        )
+        .unwrap();
         // 会话记录的 EPUB 摘要与目录身份不同（模拟另一次制作）。
         let mut session = PublishProgress::default();
         session
