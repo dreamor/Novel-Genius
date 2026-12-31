@@ -488,6 +488,10 @@ pub struct PublishProgress {
     /// R13/NG-095：Kindle 成品绑定的来源 EPUB 摘要（Kindle 文件名 → EPUB 摘要）。
     /// 恢复时据此核对 Kindle 是否由当前 EPUB 转换而来，上游变化则下游失效。
     kindle_sources: BTreeMap<String, u64>,
+    /// R14/NG-074：EPUB 阶段实际读取的资源内容版本快照（插图/字体/封面）。
+    /// 身份记录用此快照，而非发布结束后重读磁盘——避免把制作期间变化的资源
+    /// 误记为成品实际使用的资源。
+    resource_snapshot: BTreeMap<String, u64>,
 }
 
 /// 可持久化的发布进度快照（P1-05 批处理断点续跑）：跨进程恢复阶段状态，
@@ -508,6 +512,9 @@ pub struct PublishSnapshot {
     /// R13：Kindle 来源 EPUB 摘要，跨进程续跑沿用（旧会话缺省为空）。
     #[serde(default)]
     pub kindle_sources: BTreeMap<String, u64>,
+    /// R14：EPUB 阶段实际读取的资源内容版本快照，跨进程续跑沿用。
+    #[serde(default)]
+    pub resource_snapshot: BTreeMap<String, u64>,
 }
 
 impl PublishProgress {
@@ -526,6 +533,7 @@ impl PublishProgress {
                 .collect(),
             verified_hashes: self.verified_hashes.clone(),
             kindle_sources: self.kindle_sources.clone(),
+            resource_snapshot: self.resource_snapshot.clone(),
         }
     }
 
@@ -564,6 +572,7 @@ impl PublishProgress {
             verified,
             verified_hashes: s.verified_hashes,
             kindle_sources: s.kindle_sources,
+            resource_snapshot: s.resource_snapshot,
         }
     }
 
@@ -734,26 +743,31 @@ impl Outcome {
                 progress.verified_hashes.remove(name);
             }
         }
-        // R13/NG-074：资源内容版本变化（同名图片换内容/字体重装/封面更换）→ EPUB
-        // 及依赖它的 Kindle 失效重做，不默认沿用旧资源。旧标记无资源清单时跳过。
+        // R14/NG-074：资源内容版本变化（同名图片换内容/字体重装/封面更换，含空→
+        // 非空）→ EPUB 及依赖它的 Kindle 失效重做。None=旧版无清单跳过；Some=比较。
         if progress.epub_done {
             if let Some(id) = &identity {
-                if !id.resources.is_empty()
-                    && crate::epub::resource_manifest(&self.book, options) != id.resources
-                {
-                    quarantine(&epub_path);
-                    progress.epub_done = false;
-                    progress.formats_done.clear();
-                    progress.verified.remove("book.epub");
-                    progress.verified_hashes.remove("book.epub");
-                    for &f in formats {
-                        let name = crate::publication::filename(f);
-                        let p = dir.join(name);
-                        if p.is_file() {
-                            quarantine(&p);
+                if let Some(recorded) = &id.resources {
+                    if crate::epub::resource_manifest(&self.book, options) != *recorded {
+                        quarantine(&epub_path);
+                        progress.epub_done = false;
+                        progress.formats_done.clear();
+                        progress.verified.remove("book.epub");
+                        progress.verified_hashes.remove("book.epub");
+                        progress.resource_snapshot.clear();
+                        for &f in formats {
+                            let name = crate::publication::filename(f);
+                            let p = dir.join(name);
+                            if p.is_file() {
+                                quarantine(&p);
+                            }
+                            progress.verified.remove(name);
+                            progress.verified_hashes.remove(name);
+                            progress.kindle_sources.remove(name);
                         }
-                        progress.verified_hashes.remove(name);
-                        progress.kindle_sources.remove(name);
+                    } else {
+                        // 资源一致：沿用身份记录的资源快照（供身份重写）。
+                        progress.resource_snapshot = recorded.clone();
                     }
                 }
             }
@@ -921,6 +935,10 @@ impl Outcome {
                     .verified
                     .insert("book.epub", "元数据、目录、章节与段落回读");
                 progress.verified_hashes.insert("book.epub".to_owned(), h);
+                // R14/NG-074：在 EPUB 阶段（资源实际读取时）绑定资源内容版本快照，
+                // 身份记录用此快照，而非发布结束后重读磁盘——制作期间资源变化不会
+                // 被误记为成品实际使用的资源。
+                progress.resource_snapshot = crate::epub::resource_manifest(&self.book, options);
                 progress.epub_done = true;
                 if let Some(cb) = on_stage {
                     cb(&progress.snapshot());
@@ -1070,9 +1088,9 @@ impl Outcome {
                     }
                 }
             }
-            // R13/NG-074：记录资源内容版本（插图/字体/封面），恢复/续跑据此判断
-            // 资源变化须重做。
-            let resources = crate::epub::resource_manifest(&self.book, options);
+            // R14/NG-074：记录 EPUB 阶段绑定的资源内容版本快照（非结束后重读磁盘），
+            // 恢复/续跑据此判断资源变化须重做。
+            let resources = progress.resource_snapshot.clone();
             if let Err(e) = crate::batch::write_publication_identity_full(
                 dir, book_id, input_hash, &files, &sources, &resources,
             ) {
@@ -1808,6 +1826,79 @@ mod tests {
         let mut prog2 = PublishProgress::default();
         out.reconcile_progress(&mut prog2, &dir, &[], true, &opts, "书", 1);
         assert!(!prog2.epub_done, "图片内容变化须使 EPUB 失效重做");
+    }
+
+    /// R14/P0-03：资源版本绑定 EPUB 阶段实际读取的字节，而非结束后重读磁盘。
+    #[test]
+    fn resource_snapshot_binds_epub_stage_not_final_reread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("res");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("p.png"), b"image-A").unwrap();
+        let book = OwnedBook::from_text("第1章\n![图](p.png)\n", "书", None, None).unwrap();
+        let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let opts = ExportOptions {
+            image_base: Some(src.clone()),
+            ..ExportOptions::default()
+        };
+        let dir = tmp.path().join("out");
+        let src_clone = src.clone();
+        let cb = |snap: &PublishSnapshot| {
+            if snap.epub_done {
+                // EPUB 阶段后把源图片换成 B（模拟制作期间资源变化）。
+                fs::write(src_clone.join("p.png"), b"image-B").unwrap();
+            }
+        };
+        let mut prog = PublishProgress::default();
+        out.publish_staged(&dir, &[], None, &opts, &mut prog, None, Some(&cb), Some(("书", 1)))
+            .unwrap();
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        let recorded = id.resources.expect("新版须有资源清单");
+        assert_eq!(
+            recorded.get("image:p.png"),
+            Some(&crate::batch::hash_bytes(b"image-A")),
+            "身份须记录 EPUB 阶段实际使用的图片 A，而非结束后磁盘的 B"
+        );
+    }
+
+    /// R14/P1-02：空资源清单（确认无资源）新增封面须失效重做，区别于旧版无清单。
+    #[test]
+    fn reconcile_invalidates_when_resources_added_to_empty_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let book = OwnedBook::from_text("第1章\n正文。\n", "书", None, None).unwrap();
+        let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let dir = tmp.path().join("out");
+        let mut prog = PublishProgress::default();
+        out.publish_staged(
+            &dir,
+            &[],
+            None,
+            &ExportOptions::default(),
+            &mut prog,
+            None,
+            None,
+            Some(("书", 1)),
+        )
+        .unwrap();
+        let id = crate::batch::publication_identity(&dir).unwrap();
+        assert_eq!(id.resources, Some(BTreeMap::new()), "确认无资源应为 Some(空)");
+        // 新增图片封面续跑→须失效重做（空→非空）。
+        let opts_cover = ExportOptions {
+            cover: crate::epub::Cover::Image {
+                bytes: vec![1, 2, 3],
+                mime: "image/png".into(),
+            },
+            ..ExportOptions::default()
+        };
+        let mut prog2 = PublishProgress::default();
+        out.reconcile_progress(&mut prog2, &dir, &[], true, &opts_cover, "书", 1);
+        assert!(!prog2.epub_done, "空清单新增封面须失效重做");
     }
 
     /// R13/P1-02：恢复会话 EPUB 摘要与目录身份不一致→不接管（另配新目录）。

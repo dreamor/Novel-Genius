@@ -681,9 +681,10 @@ pub struct PublicationIdentity {
     /// R13/NG-095：Kindle 文件名 → 来源 EPUB 内容摘要。恢复时核对 Kindle 是否由
     /// 当前 EPUB 转换而来；上游 EPUB 变化则依赖它的 Kindle 失效（旧标记缺省为空）。
     pub sources: std::collections::BTreeMap<String, u64>,
-    /// R13/NG-074：资源内容版本清单（插图/字体/封面 → 内容摘要）。资源变化后恢复/
-    /// 续跑须重做对应成品（旧标记缺省为空，退回仅产物摘要校验）。
-    pub resources: std::collections::BTreeMap<String, u64>,
+    /// R14/NG-074：资源内容版本清单（插图/字体/封面 → 内容摘要）。
+    /// None=旧版标记无资源清单（未知，退回仅产物摘要校验）；Some(空)=确认未使用
+    /// 资源；Some(清单)=确认使用了具体资源。新版含空→非空变化也须比较重做。
+    pub resources: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 /// 写入成书身份标记（幂等覆盖）：book_id（输入文件标识）、input_hash（输入内容
@@ -772,14 +773,16 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
             }
         }
     }
-    let mut resources = std::collections::BTreeMap::new();
-    if let Some(obj) = v.get("resources").and_then(|f| f.as_object()) {
+    // None=旧版无 resources 字段；Some=新版（含空清单）。
+    let resources = v.get("resources").and_then(|f| f.as_object()).map(|obj| {
+        let mut m = std::collections::BTreeMap::new();
         for (name, val) in obj {
             if let Some(h) = val.as_u64() {
-                resources.insert(name.clone(), h);
+                m.insert(name.clone(), h);
             }
         }
-    }
+        m
+    });
     Some(PublicationIdentity {
         book_id,
         input_hash,
@@ -1085,9 +1088,10 @@ fn done_resources_unchanged(d: &Path, input: &Path, options: &ExportOptions) -> 
     let Some(id) = publication_identity(d) else {
         return true;
     };
-    if id.resources.is_empty() {
+    // None=旧版无资源清单（未知）跳过；Some（含空）须实际比较。
+    let Some(recorded) = &id.resources else {
         return true;
-    }
+    };
     let Ok(bytes) = fs::read(input) else {
         return false;
     };
@@ -1107,7 +1111,7 @@ fn done_resources_unchanged(d: &Path, input: &Path, options: &ExportOptions) -> 
     };
     let mut opts = options.clone();
     opts.image_base = input.parent().map(Path::to_path_buf);
-    crate::epub::resource_manifest(&book, &opts) == id.resources
+    crate::epub::resource_manifest(&book, &opts) == *recorded
 }
 
 pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {
