@@ -637,26 +637,10 @@ impl AppView {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
+        // R14：与「另存为」共用核心资源解析——相对路径以项目目录为基准拼接后
+        // 真正绝对化（存在 canonicalize，否则 CWD 补全），相对参数启动也不漂移。
         let absolutize = |p: &Path| -> PathBuf {
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                project_dir
-                    .as_ref()
-                    .map(|d| d.join(p))
-                    .unwrap_or_else(|| p.to_path_buf())
-            };
-            // 相对参数启动（如 书包/p.ngproj）时 project_dir 仍相对，拼接后还是
-            // 相对路径；须真正绝对化——存在的资源 canonicalize，否则按 CWD 补全。
-            fs::canonicalize(&joined).unwrap_or_else(|_| {
-                if joined.is_absolute() {
-                    joined
-                } else {
-                    std::env::current_dir()
-                        .map(|c| c.join(&joined))
-                        .unwrap_or(joined)
-                }
-            })
+            core::project::absolutize_resource(&p.to_string_lossy(), project_dir.as_deref())
         };
         // image_base() 已按项目目录解析过资源基准，直接绝对化即可（不能再拼项目
         // 目录，否则相对启动下会重复拼接成 书包/书包/…）。
@@ -838,12 +822,14 @@ impl AppView {
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| d.to_path_buf());
         if let Some(fp) = p.extras.font_path.clone() {
-            if Path::new(&fp).is_relative() {
-                let font_base = project_dir
-                    .clone()
-                    .unwrap_or_else(|| target_parent.to_path_buf());
-                p.extras.font_path = Some(font_base.join(&fp).display().to_string());
-            }
+            // R14/NG-086：字体相对**原项目目录**真正绝对化（共用核心资源解析）。
+            // 相对参数启动致项目目录相对/缺失时按 CWD 补全，绝不退回目标新目录，
+            // 避免另存后字体漂移到新目录同名文件。
+            p.extras.font_path = Some(
+                core::project::absolutize_resource(&fp, project_dir.as_deref())
+                    .display()
+                    .to_string(),
+            );
         }
         let new_font = p.extras.font_path.clone();
         self.work(

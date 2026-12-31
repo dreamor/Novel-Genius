@@ -1648,7 +1648,10 @@ mod tests {
             |i, _, f| seen.push((i, f.to_owned())),
         );
         assert!(reports[0].ok);
-        assert!(seen.is_empty(), "带资源 Done 无修改须跳过，不得重做：{seen:?}");
+        assert!(
+            seen.is_empty(),
+            "带资源 Done 无修改须跳过，不得重做：{seen:?}"
+        );
         assert!(!out_dir.join("a-2").exists(), "不得产生重复目录");
     }
 
@@ -1662,27 +1665,65 @@ mod tests {
             .unwrap()
             .run(book)
             .unwrap();
-        outcome.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
         let epub_hash = content_hash(&dir.join("book.epub")).unwrap();
         let input_hash = 123u64;
         fs::write(dir.join("book.azw3"), b"fake-azw3").unwrap();
         let mut files = std::collections::BTreeMap::new();
-        files.insert("book.txt".to_owned(), content_hash(&dir.join("book.txt")).unwrap());
+        files.insert(
+            "book.txt".to_owned(),
+            content_hash(&dir.join("book.txt")).unwrap(),
+        );
         files.insert("book.epub".to_owned(), epub_hash);
-        files.insert("book.azw3".to_owned(), content_hash(&dir.join("book.azw3")).unwrap());
+        files.insert(
+            "book.azw3".to_owned(),
+            content_hash(&dir.join("book.azw3")).unwrap(),
+        );
         let mut sources = std::collections::BTreeMap::new();
         sources.insert("book.azw3".to_owned(), epub_hash + 1); // 来源不一致
-        write_publication_identity_full(&dir, "书", input_hash, &files, &sources, &std::collections::BTreeMap::new(), None)
-            .unwrap();
+        write_publication_identity_full(
+            &dir,
+            "书",
+            input_hash,
+            &files,
+            &sources,
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
         assert!(
-            !done_artifacts_bound(&dir, &[KindleFormat::Kf8], "书", input_hash, epub_hash, None),
+            !done_artifacts_bound(
+                &dir,
+                &[KindleFormat::Kf8],
+                "书",
+                input_hash,
+                epub_hash,
+                None
+            ),
             "Kindle 来源与当前 EPUB 不一致 Done 须拒绝"
         );
         // 来源一致则通过。
         sources.insert("book.azw3".to_owned(), epub_hash);
-        write_publication_identity_full(&dir, "书", input_hash, &files, &sources, &std::collections::BTreeMap::new(), None)
-            .unwrap();
-        assert!(done_artifacts_bound(&dir, &[KindleFormat::Kf8], "书", input_hash, epub_hash, None));
+        write_publication_identity_full(
+            &dir,
+            "书",
+            input_hash,
+            &files,
+            &sources,
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(done_artifacts_bound(
+            &dir,
+            &[KindleFormat::Kf8],
+            "书",
+            input_hash,
+            epub_hash,
+            None
+        ));
     }
 
     /// R14/NG-091：Done 快速路径同步检查独立制作任务身份——会话任务身份与目录
@@ -1696,11 +1737,16 @@ mod tests {
             .unwrap()
             .run(book)
             .unwrap();
-        outcome.publish(&dir, &[], None, &ExportOptions::default()).unwrap();
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
         let epub_hash = content_hash(&dir.join("book.epub")).unwrap();
         let input_hash = 123u64;
         let mut files = std::collections::BTreeMap::new();
-        files.insert("book.txt".to_owned(), content_hash(&dir.join("book.txt")).unwrap());
+        files.insert(
+            "book.txt".to_owned(),
+            content_hash(&dir.join("book.txt")).unwrap(),
+        );
         files.insert("book.epub".to_owned(), epub_hash);
         write_publication_identity_full(
             &dir,

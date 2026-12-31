@@ -253,7 +253,10 @@ fn multi_format_independent_snapshot_public_swap_between_formats() {
                 .starts_with(".ng-epub-snapshot")
         })
         .collect();
-    assert!(leftover.is_empty(), "成品目录不得留下共用工作快照：{leftover:?}");
+    assert!(
+        leftover.is_empty(),
+        "成品目录不得留下共用工作快照：{leftover:?}"
+    );
     // 两个格式反向读取均须为 E，不得混用被替换的 A。
     for name in ["book.mobi", "book.azw3"] {
         let back = tmp.path().join(format!("back-{name}.txt"));
@@ -330,5 +333,8 @@ fn publication_export_converts_from_captured_bytes_not_public_path() {
     assert!(st.status.success(), "AZW3 反向转换失败");
     let text = std::fs::read_to_string(&back).unwrap();
     assert!(text.contains("E。"), "公用 API 须从捕获字节转换 E：{text}");
-    assert!(!text.contains("A。"), "公用 API 不得重读被替换的公开 A：{text}");
+    assert!(
+        !text.contains("A。"),
+        "公用 API 不得重读被替换的公开 A：{text}"
+    );
 }

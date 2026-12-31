@@ -318,6 +318,26 @@ pub fn resolve_project_path(path: &str, project_dir: Option<&Path>) -> PathBuf {
     }
 }
 
+/// 把项目内记录的资源路径（字体/源稿）**真正绝对化**（R14/NG-065/086）：
+/// 相对路径以项目目录为基准拼接（[`resolve_project_path`]）后，存在的资源
+/// canonicalize（解析符号链接/Windows 短名）；不存在或项目目录本身相对（相对
+/// 参数启动）时按进程 CWD 补全为绝对。避免另存/恢复时相对资源漂移到新目录或
+/// 配置目录。CLI 与桌面共用同一语义。
+pub fn absolutize_resource(path: &str, project_dir: Option<&Path>) -> PathBuf {
+    let joined = resolve_project_path(path, project_dir);
+    if let Ok(c) = fs::canonicalize(&joined) {
+        return c;
+    }
+    if joined.is_absolute() {
+        joined
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => lexical_clean(&cwd.join(&joined)),
+            Err(_) => joined,
+        }
+    }
+}
+
 /// 编码 + BOM 状态对应的存档标签。
 pub fn encoding_label(meta: EncodingMeta) -> &'static str {
     match meta.encoding {
@@ -1226,6 +1246,32 @@ mod tests {
             resolve_project_path("fonts/x.ttf", None),
             Path::new("fonts/x.ttf")
         );
+    }
+
+    #[test]
+    fn absolutize_resource_truly_absolute_and_canonicalizes() {
+        // R14/NG-065/086：资源路径真正绝对化——存在 canonicalize，相对项目目录
+        // 启动按 CWD 补全，另存/恢复不漂移到新目录或配置目录。
+        let dir = tempfile::tempdir().unwrap();
+        let font = dir.path().join("x.ttf");
+        fs::write(&font, b"font").unwrap();
+        let got = absolutize_resource("x.ttf", Some(dir.path()));
+        assert!(got.is_absolute());
+        assert_eq!(got, fs::canonicalize(&font).unwrap());
+        // 绝对路径存在则 canonicalize。
+        let abs = absolutize_resource(font.to_str().unwrap(), None);
+        assert_eq!(abs, fs::canonicalize(&font).unwrap());
+        // 相对项目目录 + 不存在资源：CWD 补全为绝对，绝不退回相对。
+        let rel = absolutize_resource("fonts/missing.ttf", Some(Path::new("relproj")));
+        assert!(
+            rel.is_absolute(),
+            "相对项目目录启动须 CWD 补全为绝对：{rel:?}"
+        );
+        assert!(rel.ends_with("relproj/fonts/missing.ttf"));
+        // 无项目目录：相对路径按 CWD 补全为绝对。
+        let none = absolutize_resource("fonts/missing.ttf", None);
+        assert!(none.is_absolute());
+        assert!(none.ends_with("fonts/missing.ttf"));
     }
 
     #[test]

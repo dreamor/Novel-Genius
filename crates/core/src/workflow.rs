@@ -1889,8 +1889,17 @@ mod tests {
             }
         };
         let mut prog = PublishProgress::default();
-        out.publish_staged(&dir, &[], None, &opts, &mut prog, None, Some(&cb), Some(("书", 1)))
-            .unwrap();
+        out.publish_staged(
+            &dir,
+            &[],
+            None,
+            &opts,
+            &mut prog,
+            None,
+            Some(&cb),
+            Some(("书", 1)),
+        )
+        .unwrap();
         let id = crate::batch::publication_identity(&dir).unwrap();
         let recorded = id.resources.expect("新版须有资源清单");
         assert_eq!(
@@ -1923,7 +1932,11 @@ mod tests {
         )
         .unwrap();
         let id = crate::batch::publication_identity(&dir).unwrap();
-        assert_eq!(id.resources, Some(BTreeMap::new()), "确认无资源应为 Some(空)");
+        assert_eq!(
+            id.resources,
+            Some(BTreeMap::new()),
+            "确认无资源应为 Some(空)"
+        );
         // 新增图片封面续跑→须失效重做（空→非空）。
         let opts_cover = ExportOptions {
             cover: crate::epub::Cover::Image {
@@ -1991,9 +2004,11 @@ mod tests {
         assert_eq!(id.publication_id, Some(pid_a), "目录身份须记录任务身份");
         let txt_before = fs::read(dir.join("book.txt")).unwrap();
         // 任务 B：同书稿同输入版本，但独立任务身份（另一次制作），仅完成 TXT。
-        let mut task_b = PublishProgress::default();
-        task_b.publication_id = Some(pid_a.wrapping_add(1));
-        task_b.txt_checked = true;
+        let mut task_b = PublishProgress {
+            publication_id: Some(pid_a.wrapping_add(1)),
+            txt_checked: true,
+            ..Default::default()
+        };
         let owned = out.reconcile_progress(&mut task_b, &dir, &[], true, &opts, "书", 1);
         assert!(!owned, "不同制作任务不得接管同书稿目录");
         assert_eq!(
@@ -2002,8 +2017,10 @@ mod tests {
             "不得改写其他制作任务的成品"
         );
         // 同一任务身份恢复则可接管。
-        let mut task_a_resume = PublishProgress::default();
-        task_a_resume.publication_id = Some(pid_a);
+        let mut task_a_resume = PublishProgress {
+            publication_id: Some(pid_a),
+            ..Default::default()
+        };
         let owned = out.reconcile_progress(&mut task_a_resume, &dir, &[], true, &opts, "书", 1);
         assert!(owned, "同一制作任务恢复须可接管");
     }
