@@ -273,6 +273,8 @@ pub fn run_controlled_with_hooks(
                         }
                         // NG-090：Done 与其他状态同一内容标准——绑定身份与产物摘要。
                         done_artifacts_bound(d, &job.formats, &file, input_hash, epub_hash)
+                            // R13/NG-074：资源内容版本变化（图片/字体/封面）须重做。
+                            && done_resources_unchanged(d, input, options)
                     })
                     .unwrap_or(false);
             if artifacts_ok {
@@ -679,6 +681,9 @@ pub struct PublicationIdentity {
     /// R13/NG-095：Kindle 文件名 → 来源 EPUB 内容摘要。恢复时核对 Kindle 是否由
     /// 当前 EPUB 转换而来；上游 EPUB 变化则依赖它的 Kindle 失效（旧标记缺省为空）。
     pub sources: std::collections::BTreeMap<String, u64>,
+    /// R13/NG-074：资源内容版本清单（插图/字体/封面 → 内容摘要）。资源变化后恢复/
+    /// 续跑须重做对应成品（旧标记缺省为空，退回仅产物摘要校验）。
+    pub resources: std::collections::BTreeMap<String, u64>,
 }
 
 /// 写入成书身份标记（幂等覆盖）：book_id（输入文件标识）、input_hash（输入内容
@@ -706,6 +711,25 @@ pub fn write_publication_identity_with_sources(
     files: &std::collections::BTreeMap<String, u64>,
     sources: &std::collections::BTreeMap<String, u64>,
 ) -> Result<()> {
+    write_publication_identity_full(
+        dir,
+        book_id,
+        input_hash,
+        files,
+        sources,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// 写成书身份标记，附 Kindle 来源 EPUB 摘要与资源内容版本清单（R13/NG-074/NG-095）。
+pub fn write_publication_identity_full(
+    dir: &Path,
+    book_id: &str,
+    input_hash: u64,
+    files: &std::collections::BTreeMap<String, u64>,
+    sources: &std::collections::BTreeMap<String, u64>,
+    resources: &std::collections::BTreeMap<String, u64>,
+) -> Result<()> {
     let json = serde_json::json!({
         "tool": "novel-genius",
         "kind": "publication",
@@ -713,6 +737,7 @@ pub fn write_publication_identity_with_sources(
         "input_hash": input_hash,
         "files": files,
         "sources": sources,
+        "resources": resources,
     });
     let bytes = serde_json::to_vec_pretty(&json).map_err(|e| Error::Book(e.to_string()))?;
     // NG-095：原子落盘（同目录临时文件 + 改名），中途失败不留半份身份标记，
@@ -747,11 +772,20 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
             }
         }
     }
+    let mut resources = std::collections::BTreeMap::new();
+    if let Some(obj) = v.get("resources").and_then(|f| f.as_object()) {
+        for (name, val) in obj {
+            if let Some(h) = val.as_u64() {
+                resources.insert(name.clone(), h);
+            }
+        }
+    }
     Some(PublicationIdentity {
         book_id,
         input_hash,
         files,
         sources,
+        resources,
     })
 }
 
@@ -1043,6 +1077,30 @@ fn done_artifacts_bound(
         }
     }
     true
+}
+
+/// R13/NG-074：Done 续跑核对资源内容版本——按当前输入与导出配置重算插图/字体/封面
+/// 摘要，与身份记录的资源清单比较；变化则须重做。旧标记无资源清单时视为不变。
+fn done_resources_unchanged(d: &Path, input: &Path, options: &ExportOptions) -> bool {
+    let Some(id) = publication_identity(d) else {
+        return true;
+    };
+    if id.resources.is_empty() {
+        return true;
+    }
+    let Ok(bytes) = fs::read(input) else {
+        return false;
+    };
+    let Ok((decoded, _meta)) = text::decode_strict_with_meta(&bytes) else {
+        return false;
+    };
+    let normalized = text::normalize_to_lf(&decoded);
+    let Ok(book) = OwnedBook::from_text(&normalized, "", None, None) else {
+        return false;
+    };
+    let mut opts = options.clone();
+    opts.image_base = input.parent().map(Path::to_path_buf);
+    crate::epub::resource_manifest(&book, &opts) == id.resources
 }
 
 pub fn input_fingerprint(path: &Path) -> Option<(u64, u64, u64)> {

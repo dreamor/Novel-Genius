@@ -662,6 +662,18 @@ impl Outcome {
             }
             Some(_) => {}
         }
+        // R13/P1-02：恢复会话记录的 EPUB 摘要与目录身份不一致→目录不属于本会话
+        // （如同输入另一次制作换了封面），不接管，另配新目录，避免认可他次成品。
+        if let Some(session_epub) = progress.verified_hashes.get("book.epub").copied() {
+            if let Some(id) = &identity {
+                if let Some(&dir_epub) = id.files.get("book.epub") {
+                    if session_epub != dir_epub {
+                        *progress = PublishProgress::default();
+                        return false;
+                    }
+                }
+            }
+        }
         // 归属确认（身份相符或历史内容一致）。按当前书稿逐产物核对并接管。
         progress.dir_created = true;
         if !export_epub && formats.is_empty() {
@@ -720,6 +732,30 @@ impl Outcome {
                     quarantine(&p);
                 }
                 progress.verified_hashes.remove(name);
+            }
+        }
+        // R13/NG-074：资源内容版本变化（同名图片换内容/字体重装/封面更换）→ EPUB
+        // 及依赖它的 Kindle 失效重做，不默认沿用旧资源。旧标记无资源清单时跳过。
+        if progress.epub_done {
+            if let Some(id) = &identity {
+                if !id.resources.is_empty()
+                    && crate::epub::resource_manifest(&self.book, options) != id.resources
+                {
+                    quarantine(&epub_path);
+                    progress.epub_done = false;
+                    progress.formats_done.clear();
+                    progress.verified.remove("book.epub");
+                    progress.verified_hashes.remove("book.epub");
+                    for &f in formats {
+                        let name = crate::publication::filename(f);
+                        let p = dir.join(name);
+                        if p.is_file() {
+                            quarantine(&p);
+                        }
+                        progress.verified_hashes.remove(name);
+                        progress.kindle_sources.remove(name);
+                    }
+                }
             }
         }
         // Kindle：仅在 EPUB 已验证为当前书稿后接管（NG-092 依赖）。逐格式容器
@@ -1034,8 +1070,11 @@ impl Outcome {
                     }
                 }
             }
-            if let Err(e) = crate::batch::write_publication_identity_with_sources(
-                dir, book_id, input_hash, &files, &sources,
+            // R13/NG-074：记录资源内容版本（插图/字体/封面），恢复/续跑据此判断
+            // 资源变化须重做。
+            let resources = crate::epub::resource_manifest(&self.book, options);
+            if let Err(e) = crate::batch::write_publication_identity_full(
+                dir, book_id, input_hash, &files, &sources, &resources,
             ) {
                 let msg = format!("成书身份标记写入失败：{e}");
                 result = match result {
@@ -1733,5 +1772,51 @@ mod tests {
             exec >= regex,
             "执行命中须不少于正则原始匹配（exec={exec}, regex={regex}）"
         );
+    }
+
+    /// R13/NG-074：同名图片内容变化后恢复须使 EPUB 失效重做，不默认沿用旧图。
+    #[test]
+    fn reconcile_invalidates_epub_when_image_content_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("res");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("p.png"), b"image-A").unwrap();
+        let book = OwnedBook::from_text("第1章\n![图](p.png)\n", "书", None, None).unwrap();
+        let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let opts = ExportOptions {
+            image_base: Some(src.clone()),
+            ..ExportOptions::default()
+        };
+        let dir = tmp.path().join("out");
+        let mut prog = PublishProgress::default();
+        out.publish_staged(&dir, &[], None, &opts, &mut prog, None, None, Some(("书", 1)))
+            .unwrap();
+        // 同名图片换内容。
+        fs::write(src.join("p.png"), b"image-B-different").unwrap();
+        let mut prog2 = PublishProgress::default();
+        out.reconcile_progress(&mut prog2, &dir, &[], true, &opts, "书", 1);
+        assert!(!prog2.epub_done, "图片内容变化须使 EPUB 失效重做");
+    }
+
+    /// R13/P1-02：恢复会话 EPUB 摘要与目录身份不一致→不接管（另配新目录）。
+    #[test]
+    fn reconcile_rejects_dir_when_session_epub_hash_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = outcome_of("第1章\n正文。\n", "书");
+        let opts = ExportOptions::default();
+        let dir = tmp.path().join("out");
+        let mut prog = PublishProgress::default();
+        out.publish_staged(&dir, &[], None, &opts, &mut prog, None, None, Some(("书", 1)))
+            .unwrap();
+        // 会话记录的 EPUB 摘要与目录身份不同（模拟另一次制作）。
+        let mut session = PublishProgress::default();
+        session
+            .verified_hashes
+            .insert("book.epub".to_owned(), 999_999);
+        let owned = out.reconcile_progress(&mut session, &dir, &[], true, &opts, "书", 1);
+        assert!(!owned, "会话与目录身份不一致须不接管");
     }
 }
