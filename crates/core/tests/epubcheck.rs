@@ -75,6 +75,23 @@ fn check(variant: &str, epub3: bool, jar: &Path, java: &Path) {
     );
 }
 
+/// 解析 NOVEL_GENIUS_EPUBCHECK_JAR：相对路径先按进程 CWD，再按工作区根
+/// （`CARGO_MANIFEST_DIR/../..`）。cargo test 的 CWD 是包目录（crates/core），
+/// scripts/epubcheck.sh 文档中的 `target/tools/...` 形式若按 CWD 直接解析必失败。
+fn resolve_jar(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_file() {
+        return p;
+    }
+    if p.is_relative() {
+        let candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(&p);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    p
+}
+
 #[test]
 #[ignore = "需要 NOVEL_GENIUS_EPUBCHECK_JAR 与 Java（见 scripts/epubcheck.sh）"]
 fn epub2_and_epub3_pass_epubcheck() {
@@ -82,7 +99,7 @@ fn epub2_and_epub3_pass_epubcheck() {
         eprintln!("跳过：未设置 NOVEL_GENIUS_EPUBCHECK_JAR");
         return;
     };
-    let jar = PathBuf::from(jar);
+    let jar = resolve_jar(&jar);
     assert!(jar.is_file(), "EPUBCheck jar 不存在：{}", jar.display());
     let java = java().expect("未找到 java，请安装 JDK 或设置 JAVA_HOME");
     check("epub2", false, &jar, &java);

@@ -3269,6 +3269,7 @@ dependencies = [
  "aho-corasick",
  "allsorts",
  "encoding_rs",
+ "libc",
  "pcre2",
  "rayon",
  "regex",

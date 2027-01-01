@@ -194,7 +194,11 @@ fn bad_input_is_not_published_and_missing_converter_keeps_epub() {
 #[ignore = "设置 NOVEL_GENIUS_EBOOK_CONVERT 为可信的本机 Calibre ebook-convert"]
 fn calibre_exports_three_distinct_formats() {
     use novel_genius_core::kindle::{inspect, KindleFormat};
-    let exe = std::env::var_os("NOVEL_GENIUS_EBOOK_CONVERT").unwrap();
+    // 缺环境变量时打印说明后跳过，与其他 ignored 用例一致，不 unwrap 崩溃。
+    let Some(exe) = std::env::var_os("NOVEL_GENIUS_EBOOK_CONVERT") else {
+        eprintln!("跳过：未设置 NOVEL_GENIUS_EBOOK_CONVERT（本机 Calibre ebook-convert 路径）");
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("样本 试灯.txt");
     let out = tmp.path().join("三个格式 测试");
@@ -231,7 +235,13 @@ fn calibre_exports_three_distinct_formats() {
 #[test]
 #[ignore = "需要 reference/ 中配套的原始 TXT 和 EasyPub EPUB，仅本地只读"]
 fn compare_local_epub_titles_and_all_source_lines() {
-    let src = std::path::PathBuf::from(std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT").unwrap());
+    // 与其他 ignored 实书用例一致：缺环境变量时打印说明后跳过，不 unwrap 崩溃，
+    // 保证 `-- --ignored` 一把跑时未配置实书的机器不出现 panic 噪音。
+    let Some(src) = std::env::var_os("NOVEL_GENIUS_REFERENCE_TXT").map(std::path::PathBuf::from)
+    else {
+        eprintln!("跳过：未设置 NOVEL_GENIUS_REFERENCE_TXT（需 reference/ 原始 TXT 与同名 .epub）");
+        return;
+    };
     let text = fs::read_to_string(&src).unwrap();
     let mut old = ZipArchive::new(fs::File::open(src.with_extension("epub")).unwrap()).unwrap();
     let mut titles = Vec::new();

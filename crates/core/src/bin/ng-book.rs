@@ -64,7 +64,8 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
                            须先从合集移除该条三行块再执行
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
   --rules JSON文件         导入原生规则库 JSON，按文件内启用标记执行
-  --audit                  快速审核（18 项只读审计，报告命中与样例，不改正文）
+  --audit                  附加 18 项只读审计（报告命中与样例，不改正文、不授权修改）；
+                           成书流程照常执行，仅要报告不写文件请配合 --check-only
   --auto                   一键自动整理：安全排版+规范化+按章号重排，一次完成无需逐步确认
                            （与 --plan 互斥；不含广告删除/屏蔽码/导入规则/重编号）
   --reorder                按章号稳定重排卷内章序（修复倒序，正文不变）
@@ -407,6 +408,9 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
     }
     if options.split_mode.is_some() && options.split_length.is_none() {
         return Err(Error::Book("--split-mode 须配合 --split-length".into()));
+    }
+    if options.reset_volume && options.renumber.is_none() {
+        return Err(Error::Book("--reset-volume 须配合 --renumber".into()));
     }
     if options.easypub_config.is_some() && options.easypub_migrate.is_some() {
         return Err(Error::Book(
@@ -1139,6 +1143,14 @@ fn run(mut opts: Options) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    // Rust 运行时默认把 SIGPIPE 设为 SIG_IGN：管道消费方（head/less）提前关闭后，
+    // 后续 println! 会 panic 并以退出码 101 结束。CLI 面向脚本与管道场景，先恢复
+    // 系统默认的「以 SIGPIPE 信号终止」语义（shell 显示 141），不再视为程序崩溃。
+    #[cfg(unix)]
+    // SAFETY：进程启动最早期调用，单线程且无其他信号处理注册，无竞态。
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");

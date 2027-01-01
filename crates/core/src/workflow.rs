@@ -927,6 +927,9 @@ impl Outcome {
                 );
             }
         }
+        // 字体内嵌信息（源/子集字节数）：仅本次实际执行 EPUB 阶段时可得，
+        // 供 report.json 的 fonts 字段；续跑沿用既有成品时无值（同 txt_roundtrip）。
+        let mut font_embed: Option<crate::publication::FontEmbedInfo> = None;
         let mut result = (|| -> Result<()> {
             if !progress.txt_checked {
                 let txt = self.book.to_text();
@@ -976,14 +979,15 @@ impl Outcome {
 
             // 只有 EPUB 回读通过才交给 Calibre；每种格式生成后立即独立复查。
             if !progress.epub_done {
-                publication::write_outputs(&self.book.as_book(), dir, &[], None, options)?;
+                font_embed =
+                    publication::write_outputs(&self.book.as_book(), dir, &[], None, options)?;
                 let epub = dir.join("book.epub");
                 // NG-095/P1-02：一次读取，验证与摘要同份数据。
                 let bytes = fs::read(&epub)?;
                 let h = verify::epub_bytes(&bytes, &self.book, options)?;
                 progress
                     .verified
-                    .insert("book.epub", "元数据、目录、章节与段落回读");
+                    .insert("book.epub", "元数据、目录、���节与段落回读");
                 progress.verified_hashes.insert("book.epub".to_owned(), h);
                 // R14/NG-074：在 EPUB 阶段（资源实际读取时）绑定资源内容版本快照，
                 // 身份记录用此快照，而非发布结束后重读磁盘——制作期间资源变化不会
@@ -1159,11 +1163,28 @@ impl Outcome {
             "embedded": if progress.epub_done { readable } else { 0 },
             "missing": images.missing,
         });
+        // 字体内嵌对齐 images 的口径：embedded 只在请求内嵌且 EPUB 实际生成时计 1；
+        // subset_bytes 为本次实际写入 EPUB 的子集大小——续跑沿用既有成品、未重新执行
+        // EPUB 阶段时为 null（同 txt_roundtrip 的恢复语义）；未请求内嵌时全 0。
+        let font_report = match options.embed_font.as_ref() {
+            None => serde_json::json!({
+                "embedded": 0,
+                "source_bytes": 0,
+                "subset_bytes": 0,
+            }),
+            Some(src) => serde_json::json!({
+                "embedded": usize::from(progress.epub_done),
+                "source_bytes": src.len(),
+                "subset_bytes": font_embed
+                    .map_or(serde_json::Value::Null, |f| serde_json::json!(f.subset_bytes)),
+            }),
+        };
         let json = serde_json::json!({
             "summary": self.report.summary(), "processing": self.report,
             "verified": progress.verified, "ok": result.is_ok(),
             "txt_roundtrip": progress.txt_roundtrip, "warnings": progress.warnings,
             "images": image_report,
+            "fonts": font_report,
             "error": result.as_ref().err().map(ToString::to_string),
         });
         // 重试会多次写报告：同目录临时文件原子覆盖，不留半份 JSON。
@@ -1200,6 +1221,28 @@ mod tests {
         assert!(!raw.contains("私有标题"));
         assert_eq!(outcome.book, book);
         assert!(report["verified"]["book.epub"].is_string());
+    }
+
+    /// report.json 的 fonts 字段：未请求内嵌时 embedded=0、字节数为 0，
+    /// 与 images 字段同源同构（NG-010 口径）。
+    #[test]
+    fn report_contains_fonts_section_without_embed() {
+        let book = OwnedBook::from_text("第1章 起\n甲", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        outcome
+            .publish(&dir, &[], None, &ExportOptions::default())
+            .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["fonts"]["embedded"].as_u64(), Some(0));
+        assert_eq!(report["fonts"]["source_bytes"].as_u64(), Some(0));
+        assert_eq!(report["fonts"]["subset_bytes"].as_u64(), Some(0));
     }
 
     #[test]

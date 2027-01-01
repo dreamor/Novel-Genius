@@ -52,7 +52,14 @@ fn twenty_rules() -> RuleLibrary {
 #[test]
 #[ignore = "需要 NOVEL_GENIUS_REFERENCE_TXT 实书样本（release 下运行）"]
 fn real_book_within_generous_budget() -> Result<(), Box<dyn std::error::Error>> {
-    let path = env::var_os("NOVEL_GENIUS_REFERENCE_TXT").expect("设置 NOVEL_GENIUS_REFERENCE_TXT");
+    // 缺环境变量时打印说明后跳过，与其他 ignored 用例一致，不 expect 崩溃。
+    let path = match env::var_os("NOVEL_GENIUS_REFERENCE_TXT") {
+        Some(p) => p,
+        None => {
+            eprintln!("跳过：未设置 NOVEL_GENIUS_REFERENCE_TXT");
+            return Ok(());
+        }
+    };
     let input = decode_strict(&fs::read(path)?)?.0;
     let text = normalize_to_lf(&input);
     let book = OwnedBook::from_text(&text, "性能样书", None, None)?;
