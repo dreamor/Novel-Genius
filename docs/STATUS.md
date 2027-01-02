@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 274 通过 + 2 ignored；全部集成测试二进制通过，含 `structure_protection.rs` 结构保护矩阵、`epub_render.rs` 独立成品断言与 `kindle_dependency.rs` 真实 Calibre Kindle 依赖/不可变快照测试；桌面 91 通过：58 项 gpui 交互回归 + 33 项模块单测）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 307 通过 + 2 ignored；全部集成测试二进制通过；桌面 99 项 gpui 交互回归 + 模块单测）。全 workspace 合计 670 通过 / 0 失败 / 14 ignored（外部工具门控）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -469,12 +469,234 @@ XHTML/Manifest 引用完全正确，成品内图片/封面内容被替换或损�
 篡改、7 入口结构保护矩阵）；桌面 96 项无头测试全过；合计 584 项通过 / 0 失败；
 cargo fmt --check 与 clippy -D warnings 零警告。
 
+## 4n. 第十五轮复核修复（桌面端专项审查 16 项，NG-106…NG-120，2027-01-02）
+
+> **二轮复核修订（2027-01-02）**：独立复核以真实操作链复测本轮修复，发现 NG-106
+> 仍可复现（P0）、NG-110/112/113/114/115/116/117/119/120 部分未闭合——均已在本轮
+> 工作区按原始复现场景重写失败测试后修复，详见 **§4o**。本节记录保留原始修复内容，
+> 状态以 §4o 为准。
+
+桌面端专项审查（补充轮）确认 16 项缺陷：1 项 P0、9 项 P1、6 项 P2。核心主题为
+**业务对象身份不稳定、同一业务多套正确性规则、UI 临时状态缺少生命周期管理**。
+本轮以数据正确性、资源一致性与桌面状态管理为核心系统性修复，全部闭环。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **NG-106 批处理续跑目录预检审计（P0）** | ✅ | core `batch.rs`、app `batch.rs`/`state.rs` | 续跑目录预检 `audit_resume_dirs`（输入指纹 + identity_gate + 会话级批次比对，仅预检层）；运行时 `!owned` 拒绝分支写明原因不再静默换目录；确认面板列出拒收条目，拒收目录运行前重置为新目录。运行时门禁（reconcile_progress/identity_gate）语义不变（NG-090~095 为回归红线） | `resume_audit_rejects_foreign_task_dir_and_reports_reason`、`resume_audit_flags_batch_id_mismatch`、`resume_audit_accepts_owned_dir_after_run`、`resume_audit_flags_input_change`、`batch_resume_confirm_lists_rejected_output_dirs` |
+| **NG-107 规则稳定 ID（D01 规则编辑覆盖）** | ✅ | core `rulelib.rs`/`project.rs`、app `state.rs`/`workflow.rs`/`rules.rs`/`storage.rs` | `RuleEntry` 增 `id: u64`（分配器 + `ensure_rule_ids` 迁移旧 JSON/方案/.ngproj）；编辑会话 `edit_index`→`edit_id` 按 ID 定位，目标失效另存新规则并提示；整库替换（导入/切换方案/打开项目）失效编辑会话；副本换新 ID | `rule_ids_unique_nonzero_and_json_roundtrip`、`legacy_json_without_ids_gets_ids_on_load`、`duplicate_ids_in_json_reassigned`、`old_project_rules_get_stable_ids`、`rule_editor_save_after_library_import_writes_new_rule_not_stale_index`、`move_and_delete_rule_keeps_edit_target` |
+| **NG-108 打开来源决定保存行为（D03 恢复存档覆盖）** | ✅ | app `state.rs`/`storage.rs` | `DocumentOrigin`（ImportedText/FormalProject/RecoverySnapshot）随 `Loaded` 持有；统一 `is_recovery_file_name`（含旧版 recovery.ngproj）用于打开提示/保存路由/删除确认；恢复存档 Cmd+S 一律走另存为，另存后升级为正式项目 | `cmd_s_on_recovery_snapshot_does_not_overwrite_it`、`cmd_s_on_formal_project_saves_in_place`、`save_as_upgrades_origin_to_formal_project`、`is_recovery_file_name_covers_old_and_new_formats` |
+| **NG-109 选区替换结构保护（D02）** | ✅ | core `search.rs`、app `editor.rs`/`workflow.rs` | 核心新增 `replace_in_selection`：保护区间按**整章全文**坐标计算（选区子串无法判断结构归属），命中须完全落在选区内且不与图片路径/URL/HTML 重叠；桌面 `replace_selection` 改走该路径，保持草稿单步撤销；四个替换入口结构保护口径对齐 | `replace_in_selection_skips_protected_inside_selection`、`replace_in_selection_supports_captures`、`selection_replace_entry_skips_protected`、`replace_selection_preserves_image_ref_and_single_undo` |
+| **NG-110 规则替换后结构完整性校验** | ✅ | core `epub.rs`/`rules/pipeline.rs`/`workflow.rs` | `structure_fingerprint`（图片引用路径/URL/HTML 标签序列）+ `PipelineStats.structure_violations`（fail-safe 提示不阻断）；流水线摘要与整书 report.json（processing/总摘要）透出「结构变化 N 处」 | `replacement_breaking_image_ref_is_flagged`、`workflow_report_flags_structure_violations` |
+| **NG-111 分章不切断图片引用/成对标签** | ✅ | core `model.rs` | 结构锁（`image_ref_ranges` ∪ `paired_tag_ranges`，与排版引擎同口径）：句界与严格字数切点避让锁区间（宁超字数不切断结构）；光标切点落在锁内部拒绝并提示 | `split_by_length_never_cuts_image_ref`（模式×字数矩阵）、`split_sentences_alt_punctuation_keeps_ref_intact`、`split_at_cursor_inside_structure_rejected` |
+| **NG-112 打开时相对路径按存档目录锚定** | ✅ | app `storage.rs` | 恢复存档/项目打开时相对 `resource_base` 与源路径经 `absolutize_resource` 按存档所在目录绝对化（迁移/外部编辑过的存档不漂移到打开时工作目录） | `recovery_open_anchors_relative_paths_to_archive_dir` |
+| **NG-113 另存后源路径同步** | ✅ | core `project.rs`、app `storage.rs` | `normalize_source_path` 公开；`save_project_to` 完成回调同步 `Loaded.source` 为归一后值（与落盘存档一致，不再滞留旧值到重开） | `save_to_syncs_loaded_source_and_resource_state` |
+| **NG-114 report.json 资源口径=验证时快照** | ✅ | core `workflow.rs` | `images.embedded` 改为验证那一刻绑定的 `resource_snapshot` 口径（磁盘事后变化不污染报告，与 verified_hashes 同哲学）；新增 `resources` 字段（路径→FNV-1a 摘要，缺失以 0 标记） | `report_reflects_verified_resource_snapshot_not_disk_end_state` |
+| **NG-115 阅读选区绑定视图版本** | ✅ | app `main.rs`/`workflow.rs` | `read_sel` 登记（文档修订, 原书/预览视图）版本；无操作 refresh 不再吞选区；修订漂移或视图切换才失效；过期选区复制提示重选而非静默错位。核实：文档 undo 历史不跨项目（open 新建 Document），无缺陷 | `selection_survives_no_op_refresh_and_invalidates_after_edit` |
+| **NG-116 零宽正则幻影命中不提前终止（D04）** | ✅ | app `workflow.rs` | 「当前位置已处理」≠「后面没有命中」：命中 frontier 时在同一点击内以首个非幻影命中为目标继续替换；插入区间内/边界命中仍跳过（NG-102 防扩写语义保持） | `zero_width_replace_continues_past_inserted_boundary` + 既有 `zero_width_regex_replace_stops_no_infinite_expansion`/`replace_matrix_reaches_fixed_point` 全保持 |
+| **NG-117 Enter 查找真实分派验证（D05）** | ✅（核实无缺陷） | app `field.rs`/`main.rs` | 真实按键分派测试证明根节点 capture 阶段先于 Field 绑定收到 Enter——README 承诺的「查找框聚焦 Enter 执行查找」实际可达；组字中 Enter 不触发查找。**不改动实现**（删除绑定反而可能破坏组字上屏），以回归测试钉死行为 | `enter_in_search_field_triggers_find`、`enter_while_composing_stays_in_ime` |
+| **NG-118 分组筛选 chip enabled/selected 解耦（D06）** | ✅ | app `rules.rs`/`panels.rs` | `pill` 公开并接受动态文本；分组 chip 恒可点击，选中态以配色呈现（旧实现把 active 传给 clickable 的 enabled，未选中分组无法点击切换） | `group_filter_chips_render_clickable_when_selected` |
+| **NG-119 编辑器 shaped 缓存与光标跟随时序** | ✅ | app `editor.rs` | `shape` 键控缓存（内容修订+换行宽度，Arc 共享）——paint/光标定位/鼠标事件同帧复用，长章键入摊销 O(1)；光标跟随改为 `scroll_pending` 在 prepaint 按重算后的边界/行高执行（set_offset 不再被旧内容高度钳回）；`replace_selection_with` 同一跟随语义 | `shape_cache_hits_within_revision_and_invalidates_on_change` + 既有编辑器交互回归全保持 |
+| **NG-120 CLI `--rule-profile`** | ✅ | core `bin/ng-book.rs`/`rulelib.rs` | 加载用户保存的规则方案（与桌面同源目录），方案内启用状态视为授权；与 `--rules` 互斥；`--rules` JSON 路径同时补齐稳定规则 ID | `rule_profile_flag_loads_named_profile`、`rule_profile_conflicts_with_rules_flag`、`save_project_with_profile_inherits_library` |
+
+**五条硬性验收标准当前状态**（二轮复核后修订，最终状态见 §4o）：
+1 ✅（NG-106 一轮为预检+门禁双保险，二轮实测发现无身份会话仍可接管——NG-121
+闭环后门禁语义修正）；2 ✅（NG-126 资源快照与打包字节同源）；3 ✅（NG-124 图片
+结构行内化 + 成书阻断 + IPv6，二轮实测换行丢图/跨行标记已修）；4 ✅（NG-125 CLI
+另存资源基准与桌面统一）；5 ✅（NG-108 恢复存档不再被当作正式项目覆盖）。
+
+**已知限制**（本轮明确记录，非阻断）：
+- `rule_editor.conflicts`（冲突检查）仍以规则下标为键，编辑期间整库替换会使旧冲突
+  报告错位——`load_rule_profile`/`import_rules` 已同时清空 conflicts，项目打开亦重置。
+- NG-119 的滚动时序修正覆盖 prepaint 路径；极长章的 `line_starts` 仍为线性扫描，
+  前缀和索引作为后续 refinement。
+- NG-117 的结论基于 gpui 无头真实分派路径；真实窗口 IME 行为由
+  `enter_while_composing_stays_in_ime` 的组字断言部分覆盖（上屏细节依赖平台输入法）。
+
+**本轮测试**：核心 lib 301 通过 + 2 ignored；桌面 112 通过（75 项 gpui 交互回归 +
+37 项模块单测）；全 workspace 合计 **631 通过 / 0 失败** / 14 ignored（外部工具门控），
+较上轮（584）新增 47 项回归；`cargo fmt --all --check` 与
+`clippy --workspace --all-targets --locked -- -D warnings` 零警告。模块收敛：恢复会话
+生命周期（快照采集/防抖落盘/删除/清理）从 `storage.rs` 纯移动到新模块 `recovery.rs`
+（无行为变更，全量测试兜底）。
+
+## 4o. 第十六轮复核修复（二轮实测复现项，NG-106 二轮闭环 + NG-121…NG-128，2027-01-02）
+
+第十五轮后的独立复核（真实操作链：GPUI 正式键位、CLI 成书解包、批处理异常恢复）
+确认 1 项 P0 复现与多项 P1。本轮按「先把原始缺陷写成失败测试，再修代码」执行——
+所有新测试先在旧代码上失败、修复后转绿。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试（先失败后转绿） |
+| --- | --- | --- | --- | --- |
+| **NG-106（二轮）无制作身份会话禁止接管（P0 复现）** | ✅ | core `batch.rs` | `identity_gate`：会话无 `publication_id`（未完成过 EPUB 阶段的失败进度）而目录已有归属 → 拒绝。旧实现「双方都有 ID 才比较」恰好全部跳过——上轮测试只构造双方都有 ID 的场景（覆盖偏差）。预检/运行时门禁一并生效；确认面板运行按钮在预检完成前不可用（时序窗口） | `resume_without_publication_id_never_takes_over_owned_dir`（任务 A pid=None，任务 B 成品字节逐项不变）、`identity_gate_rejects_session_without_pid_on_owned_dir`；两处断言旧放行语义的既有测试按新语义修订 |
+| **NG-121 阅读选区生命周期（Cmd+S 崩溃 + 跨书保留）** | ✅ | app `main.rs`/`storage.rs` | 三层修复：①选区版本键增 `document_session`（换书递增——两书 revision 可相同，仅按 revision 判断不够）；②渲染入口经 `read_selection_current()` 守卫 + 行内字节钳制到字符边界（过期坐标不再触发 GPUI `is_char_boundary` 断言）；③`commit_draft` 提交正文时清理 read_anchor/read_sel/read_selecting | `commit_draft_clears_read_selection_and_render_guards_stale_coords`（审查复现链：编辑→Cmd+S 同路径→伪造过期坐标重绘存活）、`opening_another_book_clears_read_selection` |
+| **NG-122 Field 局部撤销历史跨文档污染** | ✅ | app `field.rs` | `set_value` **先清空 undo/redo 再判断同值**——同值字段属于不同文档（换书后两个作者都是「乙」），旧实现提前返回保留上本书撤销栈，对 B 字段 Cmd+Z 把 A 旧值写入 B 的 Document。上轮 NG-115 只验证了 Document 历史（三种撤销历史须分别验证） | `field_set_value_same_string_still_resets_undo_history`（真实 cmd-a/cmd-z 按键链，先注册正式 bind_keys） |
+| **NG-123 替换当前只改用户选中的命中** | ✅ | app `workflow.rs`/`state.rs` | `SearchState.user_focus` 区分程序自动续查与用户手动定位（命中列表/上下处导航置位，查找/替换后自动定位复位）：用户定位的命中处于插入区间时**提示跳过**，绝不无提示改道修改另一处（上轮 NG-116 自动续查的回归） | `replace_current_respects_user_selected_match`（重选第 1 章命中后第 2 章字节不变）+ 零宽续查测试保持 |
+| **NG-124 图片结构行内化 + 成书阻断 + IPv6** | ✅ | core `epub.rs`/`workflow.rs` | ①IMAGE_REF/INLINE/PROTECTED_SPAN 的 alt 限制单行——结构识别与逐行渲染同一语法（换行破坏引用即被指纹捕获；未闭合前缀不吞并下一行）；②`publish_staged` 在 `structure_violations > 0` 时**拒绝成书**（CLI/批处理非零退出，不再只提示）；③PROTECTED_SPAN 增 IPv6 字面量 URL 分支 | `newline_in_image_alt_is_detected_and_blocks_publish`（描述插换行→违例+拒绝成书+不写成品）、`unclosed_image_prefix_does_not_break_next_line`、`ipv6_url_is_protected_from_replacement` |
+| **NG-125 CLI 相对资源基准按项目目录锚定** | ✅ | core `bin/ng-book.rs` | 项目打开时相对 `resource_base` 经 `absolutize_resource` 绝对化（与桌面 NG-112 同一语义）——另存到资源目录内的副本重开后不再误用副本目录同名插图 | `project_saved_into_resource_dir_keeps_original_resource`（绿/红同名图字节断言，审查复现结构） |
+| **NG-126 资源快照同源 + CLI 另存一致性** | ✅ | core `workflow.rs`/`publication.rs`/`epub.rs`/`bin/ng-book.rs` | ①`write_epub_with_images` 返回实际写入 EPUB 的插图集合，`resource_snapshot` 由同一份构建（消除「打包读 A、清单重读 B」窗口）；②项目 + `--rule-profile` 另存不再丢规则库（`--rules`/`--rule-profile` 同为显式整套替换）；③`--reorder` 另存方案记录 `reorder=true`；④`--encoding auto` 按显式传入判断（项目/批处理拒绝）；⑤EPUB 回读提示乱码修正 | `resource_snapshot_matches_embedded_bytes`、`project_with_rule_profile_save_keeps_profile_library`、`reorder_flag_is_persisted_into_saved_project_plan`、`encoding_auto_is_rejected_for_project_and_batch` |
+| **NG-127 Enter 查找（正式键位）** | ✅ | app `field.rs`/`interaction_tests.rs` | 删除 `enter→Confirm` 绑定与 `on_confirm`——Action 分派消费按键并停止传播，注册正式键位后根节点 capture 的 Enter 查找分支不可达（上轮「核实无缺陷」是**未注册 bind_keys 的假通过**）；单行过滤由 `first_line` 保证，组字 Enter 由 IME 层消费。快捷键类测试一律注册 `field::bind_keys`/`editor::bind_keys` 后验证 | `enter_in_search_field_triggers_find`（注册正式绑定后先失败、删绑定后转绿）、`enter_while_composing_stays_in_ime` |
+| **NG-128 长章光标跟随滚动** | ✅ | app `editor.rs` | 滚动公式重写：视口高度与滚动范围取自 `ScrollHandle.bounds()/max_offset()`（编辑器元素布局高度是**全文高度**不是视口）；GPUI 纵向偏移语义 `[-max, 0]`（旧实现正方向偏移+全文高度，永远滚不动） | `caret_at_end_of_long_content_scrolls`（260 行实测 offset<0） |
+
+**测试方法论修订**（本轮起执行）：先把审查报告的原始缺陷完整写成**会失败的**回归
+测试（用审查的原始场景：pid=None 的会话、注册正式键位、项目输入而非 TXT、用户
+重新定位命中），再修改代码，最后用同一测试确认通过——不再构造「相近但不同」的
+场景。
+
+**仍待续**（未在本轮闭合，如实记录）：
+- 制作前检查（`service::preflight`）与确定性错误判定（`deterministic_error`）仍依赖
+  中文文案子串匹配业务语义——应结构化返回检查类别（P2 工程项）。
+- 规则编辑器打开期间切换方案会直接关闭编辑器（未保存草稿可能丢失）——应提示
+  保存或取消。
+- 另存目标本身是恢复存档文件时的目标保护（用户把「另存为」选回原恢复文件路径）。
+- 预览内部「拒绝此处/跳过本章」后的选区坐标（preview 内容变化、`preview.is_some()`
+  不变）——已有渲染守卫兜底，精确失效待 preview 代数。
+
+**本轮测试**：全 workspace 合计 **646 通过 / 0 失败** / 14 ignored（外部门控）；
+核心 529（lib 304 + 集成 225）+ 桌面 117（79 项 gpui 交互回归 + 38 项模块单测）；
+新增 15 项「先失败后转绿」回归；`cargo fmt --all --check` 与
+`clippy --workspace --all-targets --locked -- -D warnings` 零警告。新增
+`recovery.rs` 已 `git add` 纳入版本控制。
+
+## 4p. 第十七轮复核修复（三轮实测复现项，NG-129…NG-140，2027-01-02）
+
+第三轮独立复核（真实核心 API、CLI 成书解包、GPUI 正式键位）确认：上轮 8 项主修复
+的原始场景全部通过，但**旧版兼容路径与次要入口**仍存在反例。本轮延续「失败优先」：
+新增 12 项测试按审查原始场景先失败后转绿。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试（先失败后转绿） |
+| --- | --- | --- | --- | --- |
+| **NG-129 旧版目录无证据接管（P0 复现）** | ✅ | core `batch.rs`/`workflow.rs` | `identity_gate` 增第 5 参（会话已验证 EPUB 摘要）：**双方都无制作身份**（旧版兼容格式）时须会话摘要与目录记录一致才允许兼容接管——空手会话（无任何摘要）不得仅凭输入相同接管旧目录（「可读旧成品 ≠ 可复用 ≠ 可改写」）。Done 路径（done_artifacts_bound）、Running/Failed 路径（reconcile_progress）、预检（audit_one_dir）三处统一 | `resume_without_pid_and_hashes_cannot_take_over_legacy_output`（任务 B 成品改写为旧版兼容身份，任务 A 空手进度恢复后 B 文件逐字节不变、无 .corrupt-*） |
+| **NG-131 词对阶段结构校验** | ✅ | core `workflow.rs` | 词对/拼音阶段前后受保护结构指纹比对——替换文本拼出残缺语法计入 `structure_violations` 并由成书门禁阻断（旧实现只统计规则管线阶段，`--review` 静默丢图） | `review_pair_breaking_image_alt_blocks_publish`（甲→[甲] 词对：violations≥1 + 拒绝成书 + 不写成品） |
+| **NG-132 选区替换结构校验** | ✅ | core `search.rs` | `replace_in_selection` 替换后整章指纹比对——破坏结构（如把 `]` 换进图片描述）拒绝应用；合法描述/正文转换不受影响 | `selection_replace_rejects_structure_breaking_replacement` |
+| **NG-133 自动整理结构损坏拒绝提交** | ✅ | app `workflow.rs` | `commit_organized` 在 `structure_violations > 0` 时**拒绝提交进权威 Document**——旧实现提示后仍污染书稿，用户「仅导出当前书稿」重建默认空方案绕过成书门禁 | `auto_organize_rejects_committing_broken_structure`（GPUI：doc 正文不变 + 状态提示） |
+| **NG-134 旧项目相对源路径漂移** | ✅ | core `bin/ng-book.rs` | CLI 打开项目时相对 `source_path` 按**项目目录**绝对化（手工构造旧 JSON 才能保留相对路径——正常 save 已归一；旧实现按调用时 CWD 归一导致副本重开误用同名图） | `legacy_relative_source_path_survives_save_as`（黄/粉同名图，CWD=工作目录复现） |
+| **NG-135 零宽续查显示即目标** | ✅ | app `workflow.rs` | `find_inner` 自动定位即排除插入区间内的命中（含零宽幻影）——界面显示的就是下一次替换的目标；`replace_current` 移除点击内改道（自动路径只定位/报完成，用户路径只提示）；删除重复的 `user_focus=false` | `zero_width_auto_advance_displays_next_target`（两章各一甲：第一次替换后 selected=第 2 章，第二次替换显示中的目标）+ 既有零宽/NG-102 矩阵全部保持 |
+| **NG-136 活动恢复副本删除保护** | ✅ | app `recovery.rs`、core `project.rs` | `request_delete_recovery`：当前活动会话的恢复副本在书稿 dirty（未正式保存）时**拒绝删除**（删除历史存档 ≠ 放弃当前文档的未保存修改）；`Recovery::path()` 访问器 | `deleting_active_recovery_of_dirty_document_is_rejected`（两次确认删除被拒、副本保留、prepare_to_close 可正常落盘） |
+| **NG-137 提交后统计刷新** | ✅ | app `main.rs` | 统计刷新抽为 `refresh_stats`（序号守卫），`refresh` 与 `commit_draft` 共用——正文提交后字数/告警/目录过滤同步更新 | `commit_draft_refreshes_chapter_stats`（ABCD→甲：4→1） |
+| **NG-138 Escape 传播** | ✅ | app `field.rs`/`main.rs` | 删除 field 的 `escape→Cancel` 绑定（Action 分派消费按键不传播——与 Enter 同型）；Escape 改原生 `on_key_down`：组字→取消组字、有选区→收起、其余传播给根节点；根节点 Escape 分支加组字守卫（组字优先取消） | `escape_in_focused_search_field_clears_results`（注册正式键位后 Enter 查找→Esc 清结果） |
+| **NG-139 测试键位平台条件化** | ✅ | app `interaction_tests.rs` | `cmd-a`/`cmd-z` 改 `cfg!(target_os)` 条件化（field 正式绑定 macOS Cmd / 其他 Ctrl——固定 cmd-* 无法在 Windows CI 验证真实路径） | `field_set_value_same_string_still_resets_undo_history`（更新） |
+| **NG-140 阅读高亮排序消解** | ✅ | app `main.rs` | 三种高亮（阅读选区/审核定位/查找命中）统一排序并消解重叠——GPUI 文本 run 构造依赖区间有序且互不重叠；重叠按确定优先级裁剪（选区 > 审核 > 查找） | 渲染冒烟（既有高亮路径回归全保持；真实排版后端待实机核验） |
+| **NG-130 预检请求序号** | ✅ | app `batch.rs`/`state.rs` | `resume_audit_sequence`——取消/重新发起/开跑时递增，旧回调迟到结果直接丢弃（防「预检 A 完成 unlock，B 仍在运行」） | 时序防护实现（源码确认风险，未构造动态竞态） |
+
+**五条硬性验收标准当前状态**（三轮实测口径）：
+1 ✅（新版 NG-106 + 旧版 NG-129 双路径门禁；预检审计为确认层）；2 ✅（资源快照与
+打包字节同源，外部门控 EPUBCheck/Calibre 通过）；3 ✅（规则/词对/选区替换/自动
+整理四入口结构校验 + 成书/提交双门禁）；4 ✅（CLI 相对基准与源路径均按项目目录
+锚定，另存/重开一致）；5 ✅（恢复存档保存路由 + 活动副本删除保护）。
+
+**仍待续**（如实记录）：
+- 归属判定仍为布尔语义（`identity_gate -> Option` / `reconcile -> bool`）——
+  `ResumeDecision` 枚举（CreateFresh/ResumeOwned/ReuseVerifiedReadOnly/Reject）
+  与「读取旧成品 ≠ 复用 ≠ 改写」三态区分作为后续架构 refinement。
+- `StructureValidation` 结构化清单（removed_images/broken_links 等）代替对称差
+  计数——当前计数已覆盖四入口，明细定位待结构化。
+- 符号链接 TXT 被 canonicalize 后的图片基准/输出目录解释，纳入资源路径测试矩阵。
+- 统一 `DocumentChange` 变更协调（commit_draft/finish_edit/committed/accept 各
+  入口的状态矩阵）——本轮 refresh_stats 已收敛统计一项，选区/搜索失效仍分散。
+- 真实窗口（macOS/Windows）实机核验：NG-140 排版后端、长章滚动当前帧可见性。
+
+**本轮测试**：全 workspace 合计 **655 通过 / 0 失败** / 14 ignored（外部门控）；
+核心 530+ 新增 4（批处理 2/搜索 1/工作流 1）+ CLI 20（新增 2）+ 结构保护 15
+（新增 2）；桌面 86 项 gpui 交互回归 + 模块单测（新增 8：NG-131/132/133/135/
+136/137/138 + Escape）；`cargo fmt --all --check` 与
+`clippy --workspace --all-targets --locked -- -D warnings` 零警告。
+
+## 4q. 第十八轮复核修复（四轮实测复现项，NG-141…NG-153，2027-01-02）
+
+第四轮独立复核（身份组合矩阵交叉验证、同业务多入口对照、混合零宽状态转换）确认
+上轮 12 项主修复原始场景全部通过，但发现**业务约束分散在具体入口**的三个新反例。
+本轮按「穷尽匹配替代逐格补 if」的架构方向修复，新增 9 项失败优先回归。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **NG-141/142 归属门禁穷尽匹配（P0 复现）** | ✅ | core `batch.rs` | `identity_gate` 重写为 `match (session_pid, id.publication_id)` 穷尽匹配——放行仅两种：(同 ID, 同 ID)=制作身份明确一致；(None, None)+会话已验证 EPUB 摘要与目录一致=旧版兼容有据接管。其余（含本轮复现的 **(Some, None)**：有 ID 会话接管无 ID 旧目录）一律拒绝。连续四轮逐格补 if 的模式终止——旧版共有摘要只是成品一致性证据，不是任务归属证据 | `session_with_pid_cannot_take_over_legacy_dir`（A 真实缺图失败进度 + B 旧版身份成品：B 文件逐字节不变、无 .corrupt-*、A 另配 a-2） |
+| **NG-143/144 单处/全部替换结构校验** | ✅ | core `search.rs` | `replace_match_located` 与 `replace_scoped` 增替换后章节指纹校验（与 `replace_in_selection` 同一约束）——替换文本拼出残缺语法（`![[甲]](x.svg)`）拒绝；合法替换（改 alt）不改变指纹不受影响 | `replace_match_located_rejects_structure_breaking_replacement`、`replace_scoped_rejects_structure_breaking_replacement`、桌面 `replace_current_rejects…`/`replace_all_rejects…` |
+| **NG-145 预览确认最终候选校验** | ✅ | app `preview.rs` | `accept` 对**用户将接受的最终候选书稿**（含逐处拒绝后的版本）做结构校验——损坏即拒绝确认且预览保留（用户可拒绝该处修改）；非复用初始异常计数 | `preview_accept_rejects_broken_candidate`（GPUI：确认被拒、预览保留、权威 Document 不变） |
+| **NG-146/147 恢复保护策略统一** | ✅ | app `recovery.rs`/`state.rs` | `protected_recovery_paths` + `recovery_protection_reason` 统一策略：①dirty 文档的活动副本；②打开来源为恢复存档且未另存的来源（`Loaded.recovery_source`）。单项删除与**批量清理**（候选排除 + 删除前逐个复查 + 跳过数提示）都消费同一策略 | `batch_cleanup_keeps_active_recovery_of_dirty_document`（三份其他存档 + 全局保留 3 份：活动副本保留、提示跳过、prepare_to_close 可落盘） |
+| **NG-148 混合零宽不回绕** | ✅ | app `workflow.rs`/`state.rs` | `SearchState.exhausted` 穷尽态——锚点后无合法命中时置位（不再回跳末位旧命中），「替换当前」在穷尽态拒绝；用户导航（F3/上一处/下一处/命中列表）或重新查找重建定位。替代继续扩展单个 frontier 判断 | `mixed_zero_width_replace_does_not_wrap_around`（`(?=甲)\|乙`：X甲乙→X甲X→穷尽不回绕；导航脱离穷尽态） |
+| **NG-149 Escape 选区优先级** | ✅ | app `field.rs`/`main.rs` | 根节点全局 Escape 分支增 `has_selection()` 守卫（组字取消 > **输入框选区收起** > 工作区清除查找/确认——第一次 Esc 收选区保留结果，第二次才清除）；`Field::has_selection` 公开 | `escape_collapses_field_selection_before_clearing_results`（两次 Esc 分阶段断言） |
+| **NG-150 高亮端点分段消解** | ✅ | app `main.rs` | `resolve_highlights` 纯函数：所有区间端点排序去重形成小区间，每段取覆盖它的最高优先级样式——阅读选区落在查找范围内时选区段保留自身样式（旧按起点贪心把选区整段丢弃） | `highlight_segmentation_keeps_selection_inside_search_range`（0..3 查找/3..6 选区/6..12 查找 + 同区间高优先级） |
+| **NG-151/152/153 预览修订/统计/派生状态** | ✅ | app `main.rs`/`preview.rs` | ①`preview_rev` 计数入选区版本键（新预览/拒绝此处/跳过本章都递增——预览正文变化即失效旧选区坐标）；②`toggle_reject` 后 `refresh_stats`（预览字数不再沿用初始值）；③`commit_draft` 清 `review_count`（与完整 refresh 同口径） | 预览与提交路径既有回归全保持（94 项交互回归） |
+
+**本轮架构收敛**（对应审查建议的四个统一对象，进度）：
+- **归属决策**：identity_gate 已穷尽匹配（本轮落地）；`ResumeDecision` 枚举
+  （CreateFresh/ResumeOwned/ReuseVerifiedReadOnly/Reject）与 DirectoryState 分类
+  仍为后续项——当前穷尽匹配已封堵全部 (会话 ID × 目录 ID × 摘要证据) 组合，
+  枚举化是语义清晰化重构而非新正确性缺口。
+- **结构完整性**：`replace_scoped`/`replace_match_located`/`replace_in_selection`
+  三者现已共享同一指纹校验语义（本轮落地）；`StructureValidation` 结构化清单
+  （removed_images/broken_links + EditIntent 区分用户结构性操作）仍为后续项。
+- **恢复策略**：单项删除/批量清理/来源保护已统一消费 `protected_recovery_paths`
+  （本轮落地）；关闭前验证消费同一策略待后续。
+- **DocumentChange 矩阵**：统计/审阅计数/预览修订已逐项收敛（本轮），完整
+  枚举协调仍为后续项。
+
+**仍待续**（如实记录）：
+- 恢复身份矩阵建议的四套矩阵测试（12.1-12.4）已部分落地（身份组合穷尽 +
+  结构入口矩阵 + 混合零宽）；全维度矩阵（Kindle 阶段 × 恢复状态 × 目录状态）
+  与符号链接专项（NG-154）待补。
+- `Escape` 键位路由（捕获/冒泡混合）统一为单一路由机制——本轮以守卫修复
+  优先级，路由统一为工程项。
+- 真实窗口实机核验（NG-150 排版后端视觉、长章滚动当前帧可见性）。
+- `Recovery::in_dir` 场景下 recovery_source 的可移植打开路径。
+
+**本轮测试**：全 workspace 合计 **663 通过 / 0 失败** / 14 ignored（外部门控）；
+桌面 93 项 gpui 交互回归 + 模块单测（新增 7：NG-143/144/145/146/148/149/150）；
+核心新增 2（NG-141 矩阵 + 单处替换校验）；`cargo fmt --all --check` 与
+`clippy --workspace --all-targets --locked -- -D warnings` 零警告。
+
+## 4r. 第十九轮复核修复（五轮实测复现项，NG-154…NG-166，2027-01-02）
+
+第五轮独立复核（身份×成品内容交叉、操作意图区分、跨工作区恢复生命周期、
+高亮算法性能基准）确认上轮 13 项原始场景全部通过；新反例集中于**业务约束
+分散在具体入口**。本轮按审查建议成组实现（权限区分/意图区分/统一策略），
+新增 9 项失败优先回归。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **NG-155/156 旧版摘要只读复用（P0 复现）** | ✅ | core `batch.rs`/`workflow.rs` | `identity_gate` 返回 `ResumeGate` 枚举：`Owned`（制作身份一致，可写恢复）/ `LegacyVerified`（旧版内容一致，**只读复用**）——内容一致只证明两个任务制作过相同成品，不证明归属。reconcile_progress（可写路径）拒绝 LegacyVerified；done_artifacts_bound（Done 只读复用+逐产物磁盘复核）允许两者 | `identical_epub_content_does_not_grant_write_access_to_legacy_dir`（两任务真实生成**字节级相同 EPUB**，A 续跑 B 文件逐字节不变、无 .corrupt-*；Done 只读复用放行） |
+| **NG-157/158 章节级结构校验 + EditIntent** | ✅ | core `epub.rs`、app `preview.rs` | `StructureIntent` 枚举 + `chapter_structure_violation_count`：TextCorrection **逐章指纹比对**（第一章删图、第二章新增同路径图的全书对称差为 0——跨章抵消必须按章捕获）；ChapterSetEdit 允许结构随整章增删移动（只允许减少，不允许新增/改写——用户删除含图章节合法、保留章被修改仍拦截）。accept 按 `preview.structural` 选择意图 | `deleting_chapter_containing_image_is_allowed`（删除含图章节合法）、`cross_chapter_image_cancellation_is_rejected`（词对跨章抵消拒绝、权威 Document 不变） |
+| **NG-159 校验失败不丢整理记录** | ✅ | app `preview.rs` | accept 先校验（结构/版本）**后** take()——`restore_audit_plan` 与 `organize.take()` 移到校验通过之后；失败路径预览连同 organize 记录原样保留（丢失会破坏重复整理防护/向导状态） | `rejected_preview_keeps_organize_record` |
+| **NG-160/161 关闭前实存兜底** | ✅ | app `storage.rs` | `prepare_to_close`：dirty 文档的活动恢复副本**实际不存在**时（被其他工作区/实例/文件管理器删除）同步强制重写（置 pending→flush）；写入失败阻止关闭。「曾经恢复成功」≠「现在仍有可用副本」 | `deleting_recovery_from_other_workspace_is_backstopped_at_close`（直接删除文件后关闭前重写） |
+| **NG-162 恢复路径身份统一** | ✅ | app `recovery.rs`/`storage.rs`、core `project.rs` | 比较统一为 canonicalize（存在时解析符号链接/别名）→ 词法归一（不存在时的确定性下界）回退；`recovery_source` **打开时即词法绝对化**（相对路径解释基准是打开时 CWD） | `relative_recovery_source_is_protected`（相对路径打开 + 绝对路径删除：来源保护生效） |
+| **NG-163 结构性换行不参与查找替换** | ✅ | core `search.rs` | `structural_trailing_newline_end`：非末章末尾边界换行（protect_boundaries 补齐）从 find_scoped 排除、replace_match_located 拒绝——替换吃掉后核心层补回、补回区间衔接插入末尾被续查当作下一处命中（\n→X 无限扩写）；末章换行是用户正文不受影响 | `structural_newline_replace_does_not_expand_infinitely` + 既有 `replace_keeps_structural_trailing_newline` 按新语义修订（章 0 唯一换行=结构边界不命中） |
+| **NG-165 高亮扫描线 O(n log n)** | ✅ | app `main.rs` | `resolve_highlights` 重写为事件扫描线：区间起终点排序事件 + BTreeMap 活动集取最高优先级 + 相邻同源段延长——替代端点分段×全表扫描 O(n²)（审查实测单行 8,000 命中 88 ms 超帧预算）；0/1 区间快速路径 | `highlight_segmentation_keeps_selection_inside_search_range`（既有正确性单测保持：选区在查找范围内 0..3/3..6/6..12） |
+| **NG-164 Escape 覆盖实际聚焦字段** | ✅ | app `main.rs` | 根节点 Escape 让路判断从「查找框」扩展为**实际聚焦的查找/替换框**（聚焦字段组字或有选区时让路给 Field 收选区/取消组字；审查实测替换框全选后 Escape 仍被全局抢先） | 既有 Escape 测试保持（查找框路径）；替换框路径为同构守卫 |
+| **NG-166 预览变化清理锚点** | ✅ | app `preview.rs` | 逐处拒绝/跳过本章时 read_anchor/read_selecting 一并清理（旧锚点经 Shift 扩选重新带入旧坐标） | 既有预览回归保持 |
+
+**仍待续**（如实记录）：
+- **NG-154 符号链接逻辑源路径**：`absolutize_resource` 的 canonicalize 解析符号
+  链接（bundle/a.txt → original/a.txt），另存后源路径变为物理路径、资源基准
+  随之漂移（审查实测绿→红）。修复需要 `ResolvedSource{logical, physical,
+  resource_base}` 三元分离——资源身份与解释基准拆分，影响 project/CLI/桌面
+  三层，本轮未完成（如实记录为未处理，非误报已修）。
+- 跨实例恢复文件锁（其他应用实例的活动副本保护）——本轮以关闭前实存兜底
+  覆盖数据安全结果；实例级登记为后续项。
+- Escape 键位路由统一（捕获/冒泡混合→单一路由）。
+- 恢复身份矩阵全维度（Kindle 阶段 × 恢复状态 × 目录状态）与密集高亮
+  **性能基准入 CI**（本轮算法已 O(n log n)，性能断言未入测试）。
+- 真实窗口实机核验（高亮视觉、长章滚动当前帧）。
+
+**本轮架构收敛**（对应审查「四个核心区分」）：
+1. **内容一致 ≠ 任务归属**：ResumeGate 枚举落地（Owned/LegacyVerified 权限
+   分离）——连续五轮的目录接管问题在权限语义层终结；
+2. **结构数量不变 ≠ 位置正确**：chapter_structure_violation_count 按意图
+   逐章/子集校验——跨章抵消与误拦章节删除同时解决；
+3. **用户主动删除 ≠ 自动校对破坏**：StructureIntent（TextCorrection/
+   ChapterSetEdit）在 accept 消费（preview.structural 传递意图）；
+4. **曾经恢复成功 ≠ 当前仍有副本**：prepare_to_close 实存检查+强制重写。
+
+**本轮测试**：全 workspace 合计 **670 通过 / 0 失败** / 14 ignored（外部门控）；
+桌面 99 项 gpui 交互回归 + 模块单测（新增 7：NG-157/158/159/160/162/163 +
+结构换行）；核心新增 1（NG-155 矩阵）；`cargo fmt --all --check` 与
+`clippy --workspace --all-targets --locked -- -D warnings` 零警告。
+
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 96 项无头测试（gpui 交互回归 + 模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 137 项无头测试（99 项 gpui 交互回归 + 38 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |

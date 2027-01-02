@@ -26,6 +26,10 @@ pub struct PipelineStats {
     /// NG-040：因落在受保护结构（图片路径/URL/HTML）内而被跳过的编辑候选数
     /// （含字面删除与正则）。仅在启用结构保护时非零。
     pub protected_excluded: usize,
+    /// NG-110：替换前后受保护结构指纹差异数（fail-safe 提示，不阻断）——
+    /// 替换文本拼出残缺语法、删除吞掉标记等情况据此暴露。仅在启用结构
+    /// 保护时非零。
+    pub structure_violations: usize,
 }
 
 const MAX_HIGHLIGHTS: usize = 256;
@@ -143,6 +147,12 @@ impl<'a> PipelinePreview<'a> {
         );
         if s.protected_excluded > 0 {
             summary.push_str(&format!("，结构保护跳过 {} 处", s.protected_excluded));
+        }
+        if s.structure_violations > 0 {
+            summary.push_str(&format!(
+                "，结构校验：图片/链接结构变化 {} 处",
+                s.structure_violations
+            ));
         }
         if self.candidates.is_empty() || self.original == self.text() {
             summary.push_str("（正文无修改）");
@@ -444,7 +454,7 @@ impl Pipeline {
         }
         let regex_order: Vec<_> = accepted.into_values().collect();
         let total = candidates.len() - literal_hits;
-        let stats = PipelineStats {
+        let mut stats = PipelineStats {
             literal_hits,
             candidates: total,
             applied: regex_order.len(),
@@ -452,6 +462,7 @@ impl Pipeline {
             highlights: highlight_count,
             deletions,
             protected_excluded: protected_literal + protected_regex,
+            structure_violations: 0,
         };
         let (literals, regex) = candidates.split_at(literal_hits);
         let examples = collect_examples(text, subject, literals, regex, &highlights);
@@ -460,6 +471,12 @@ impl Pipeline {
         } else {
             apply_edit_refs(subject, regex_order.iter().map(|&i| &candidates[i].edit))?
         };
+        // NG-110：结构完整性事后校验——替换前后受保护结构指纹须一致；不一致
+        // （替换文本拼出残缺语法、删除吞掉标记）计入统计提示，不阻断。
+        if self.protect_structure {
+            stats.structure_violations = crate::epub::structure_fingerprint(text)
+                .diff_count(&crate::epub::structure_fingerprint(&output));
+        }
         check()?;
         Ok(PipelinePreview {
             original: text,
@@ -569,6 +586,7 @@ mod tests {
                 highlights: 2,
                 deletions: 2,
                 protected_excluded: 0,
+                structure_violations: 0,
             }
         );
         assert_eq!(

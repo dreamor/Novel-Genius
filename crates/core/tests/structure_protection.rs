@@ -426,3 +426,85 @@ fn find_replace_entry_skips_protected() {
     let err = search::replace_match(&b, &repl, 0, url_han..url_han + "汉".len());
     assert!(err.is_err(), "单处替换保护区命中须拒绝");
 }
+
+/// NG-110：规则替换后结构完整性校验——替换文本引入新受保护结构（URL/图片
+/// 引用/HTML 标签）或破坏既有结构时计入 structure_violations，摘要可见；
+/// 不碰结构的正常替换计 0。
+#[test]
+fn replacement_breaking_image_ref_is_flagged() {
+    use novel_genius_core::{rulelib::RuleEntry, rules::Rule};
+    let body = "甲 ![图](p.png) http://例.com/a.png\n";
+    // 正常替换：不碰结构 → 0。
+    let mut lib = RuleLibrary::default();
+    let mut e = RuleEntry::from(Rule::replace("普通", "甲", "乙"));
+    e.enabled = true;
+    lib.rules.push(e);
+    let (pipe, _) = lib.to_pipeline();
+    let preview = pipe.preview(body).unwrap();
+    assert_eq!(preview.stats().structure_violations, 0);
+    assert!(!preview.summary().contains("结构校验"));
+    // 替换文本引入新 URL：结构指纹变化 → 计数并在摘要可见。
+    let mut lib2 = RuleLibrary::default();
+    let mut e = RuleEntry::from(Rule::replace("插链", "甲", "https://b.com"));
+    e.enabled = true;
+    lib2.rules.push(e);
+    let (pipe2, _) = lib2.to_pipeline();
+    let preview2 = pipe2.preview(body).unwrap();
+    assert_eq!(preview2.stats().structure_violations, 1);
+    assert!(
+        preview2
+            .summary()
+            .contains("结构校验：图片/链接结构变化 1 处"),
+        "{}",
+        preview2.summary()
+    );
+}
+
+/// NG-110：整书整理报告透出结构校验计数（report.json 的 processing 字段）。
+#[test]
+fn workflow_report_flags_structure_violations() {
+    use novel_genius_core::{rulelib::RuleEntry, rules::Rule, workflow::Workflow};
+    let mut lib = RuleLibrary::default();
+    let mut e = RuleEntry::from(Rule::replace("插链", "甲", "https://b.com"));
+    e.enabled = true;
+    lib.rules.push(e);
+    let book = OwnedBook::from_text("第1章 起\n甲\n", "书", None, None).unwrap();
+    let out = Workflow::new(&Plan::default(), &lib, vec![])
+        .unwrap()
+        .run(book)
+        .unwrap();
+    assert!(
+        out.report.structure_violations >= 1,
+        "替换引入新 URL 须计入结构校验"
+    );
+    assert!(
+        out.report.summary().contains("结构变化"),
+        "总摘要须可见结构校验：{}",
+        out.report.summary()
+    );
+}
+
+/// NG-109 入口 8：选区替换（桌面编辑器草稿路径）——保护区间按整章全文
+/// 坐标计算（选区子串无法独立判断结构归属）；选区内保护区命中跳过，
+/// alt 与普通正文照常处理。
+#[test]
+fn selection_replace_entry_skips_protected() {
+    use novel_genius_core::{rules::Rule, search};
+    let body = "甲汉 ![插图](pic...01.png) 乙汉\n";
+    let rule = Rule::replace("替换", "汉", "漢").compile().unwrap();
+    let rep = search::replace_in_selection(body, &rule, 0..body.len()).unwrap();
+    assert_eq!(rep.count, 2);
+    assert_eq!(rep.text, "甲漢 ![插图](pic...01.png) 乙漢\n");
+    // 路径探针：选区覆盖整个图片引用，png 命中在保护区内须跳过。
+    let png = Rule::replace("改扩展名", "png", "jpg").compile().unwrap();
+    let img_start = body.find("![插图]").unwrap();
+    let img_end = body.find(".png)").unwrap() + ".png)".len();
+    let rep = search::replace_in_selection(body, &png, img_start..img_end).unwrap();
+    assert_eq!(rep.count, 0, "图片路径内的命中须跳过");
+    assert_eq!(rep.text, &body[img_start..img_end]);
+    // alt 不在保护区内：选区内可替换。
+    let alt = Rule::replace("改alt", "插图", "配图").compile().unwrap();
+    let rep = search::replace_in_selection(body, &alt, img_start..img_end).unwrap();
+    assert_eq!(rep.count, 1);
+    assert_eq!(rep.text, "![配图](pic...01.png)");
+}

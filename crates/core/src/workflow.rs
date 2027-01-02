@@ -112,6 +112,8 @@ pub struct RuleStats {
     pub deletions: usize,
     pub highlights: usize,
     pub blank_lines_removed: usize,
+    /// NG-110：规则管线替换前后的受保护结构指纹差异数（提示不阻断）。
+    pub structure_violations: usize,
 }
 
 #[derive(Serialize)]
@@ -129,18 +131,28 @@ pub struct Report {
     pub deleted_delta: i64,
     pub formatting: Changes,
     pub other_delta: i64,
+    /// NG-110：规则管线替换前后的受保护结构指纹差异数（提示不阻断）。
+    pub structure_violations: usize,
 }
 
 impl Report {
     pub fn summary(&self) -> String {
         let f = &self.formatting;
         let warnings: usize = self.after.issues.values().map(Vec::len).sum();
-        format!(
+        let mut s = format!(
             "{} 章 · 标题规范化 {} 章 · 按章号重排：移动 {} 章 · 缩进 {} 段 · 续行 {} 处 · 正文替换 {} 处 · 非空白正文 {:+} 字 · 告警 {warnings}{}",
             self.after.chapters, f.titles, f.moved, f.indents, f.joined, self.corrections,
             self.after.body_chars - self.before.body_chars,
             if self.author_missing { " · 未识别作者" } else { "" }
-        )
+        );
+        // NG-110：结构完整性异常须在总摘要可见（fail-safe 提示）。
+        if self.structure_violations > 0 {
+            s.push_str(&format!(
+                " · 图片/链接结构变化 {} 处",
+                self.structure_violations
+            ));
+        }
+        s
     }
 
     /// 面向用户的分项处理报告（每类改动数量与字数变化 + 异常清单）。
@@ -272,6 +284,7 @@ impl Workflow {
             rule_stats.conflicts = stats.conflicts;
             rule_stats.deletions = stats.deletions;
             rule_stats.highlights = stats.highlights;
+            rule_stats.structure_violations = stats.structure_violations;
             examples = preview.examples(16);
             book = document::apply_stages(&book, &preview.stages())?;
         }
@@ -282,6 +295,10 @@ impl Workflow {
         };
         let mut corrections = 0;
         for c in &mut book.chapters {
+            // NG-131（三轮）：词对/拼音阶段承诺结构保持（alt 可转换、路径/URL/HTML
+            // 不动）——阶段前后受保护结构指纹比对，替换文本拼出残缺语法（如把
+            // `]` 换进图片描述）即计入 structure_violations 并在成书时阻断。
+            let stage_before = crate::epub::structure_fingerprint(&c.body);
             if self.remove_blank {
                 c.body = c
                     .body
@@ -319,6 +336,9 @@ impl Workflow {
                     corrections += count.get();
                 }
             }
+            // NG-131（三轮）：词对/拼音破坏结构（如 `甲→[甲]` 截断图片描述）计入。
+            rule_stats.structure_violations +=
+                crate::epub::structure_fingerprint(&c.body).diff_count(&stage_before);
         }
         let after_pairs = if corrections > 0 {
             body_chars(&book)
@@ -359,6 +379,7 @@ impl Workflow {
                 - formatting.dash_delta
                 + formatting.masks as i64,
             plan: self.plan.clone(),
+            structure_violations: rule_stats.structure_violations,
             rule_stats,
             before,
             after,
@@ -538,6 +559,17 @@ pub struct PublishSnapshot {
 }
 
 impl PublishProgress {
+    /// R14/NG-091：制作任务身份（供批处理续跑预检读取会话/进行中状态）。
+    pub fn publication_id(&self) -> Option<u64> {
+        self.publication_id
+    }
+
+    /// NG-106（二轮）：恢复/续跑会话回填制作身份（如从成书身份标记读取）。
+    /// 无身份的会话面对已有归属的目录会被门禁拒绝接管。
+    pub fn set_publication_id(&mut self, pid: Option<u64>) {
+        self.publication_id = pid;
+    }
+
     /// PublicationContext：设置批次/方案版本身份（清单溯源，不参与归属门禁）。
     /// 续跑沿用会话已记录值（仅首次填入），避免重置制作所属批次/方案。
     pub fn set_publication_context(&mut self, batch_id: &str, profile_version: &str) {
@@ -703,15 +735,28 @@ impl Outcome {
         // NG-091/统一恢复门禁：与 Done 共用 identity_gate（输出标记 + 完整身份 +
         // 书籍/输入版本 + 制作任务身份）。无完整身份的历史目录无法证明归属 →
         // 不接管/不隔离/不改写，另配新目录；任务身份不符（同书稿另一次制作，含
-        // 仅完成 TXT 的部分任务）同样拒绝。旧会话无任务身份时退回 EPUB 摘要校验。
-        let identity =
-            match crate::batch::identity_gate(dir, book_id, input_hash, progress.publication_id) {
-                Some(id) => Some(id),
-                None => {
-                    *progress = PublishProgress::default();
-                    return false;
-                }
-            };
+        // 仅完成 TXT 的部分任务）同样拒绝。
+        // NG-155/156（五轮/P0）：LegacyVerified（旧版兼容+内容一致）**拒绝可写
+        // 恢复**——内容一致只证明两个任务制作过相同成品，不证明归属；任何需要
+        // 写目录的流程（隔离/改写/重做/补格式）都另配新目录，旧版目录只允许
+        // Done 完整验证后的只读复用（done_artifacts_bound）。
+        let identity = match crate::batch::identity_gate(
+            dir,
+            book_id,
+            input_hash,
+            progress.publication_id,
+            progress.verified_hashes.get("book.epub").copied(),
+        ) {
+            Some(crate::batch::ResumeGate::Owned(id)) => Some(id),
+            Some(crate::batch::ResumeGate::LegacyVerified(_)) => {
+                *progress = PublishProgress::default();
+                return false;
+            }
+            None => {
+                *progress = PublishProgress::default();
+                return false;
+            }
+        };
         // 接管成功时沿用目录的任务身份（旧会话无身份时继承，避免身份重写丢失）。
         if progress.publication_id.is_none() {
             progress.publication_id = identity.as_ref().and_then(|id| id.publication_id);
@@ -903,6 +948,15 @@ impl Outcome {
         on_stage: Option<&dyn Fn(&PublishSnapshot)>,
         identity: Option<(&str, u64)>,
     ) -> Result<()> {
+        // NG-110（二轮）：结构完整性校验失败即**拒绝成书**——替换破坏了图片/链接
+        // 结构的结果不得写成正式成品（桌面预览面板早已提示；CLI/批处理以
+        // 非零退出拒绝）。用户确需结构性替换时修正规则后重跑。
+        if self.report.structure_violations > 0 {
+            return Err(Error::Book(format!(
+                "结构校验未通过：图片/链接结构变化 {} 处，已拒绝成书；请修正规则后重试（详见报告）",
+                self.report.structure_violations
+            )));
+        }
         // 续跑时输出目录可能已被用户删除：整体重置进度，重新发布。
         if progress.dir_created && !dir.is_dir() {
             *progress = PublishProgress::default();
@@ -979,20 +1033,24 @@ impl Outcome {
 
             // 只有 EPUB 回读通过才交给 Calibre；每种格式生成后立即独立复查。
             if !progress.epub_done {
-                font_embed =
+                // NG-126（二轮）：资源快照与打包字节同源——write_outputs 返回
+                // 由实际写入 EPUB 的插图集合构建的清单，不再发布后重读磁盘。
+                let written =
                     publication::write_outputs(&self.book.as_book(), dir, &[], None, options)?;
+                font_embed = written.font;
+                let resources = written.resources;
                 let epub = dir.join("book.epub");
                 // NG-095/P1-02：一次读取，验证与摘要同份数据。
                 let bytes = fs::read(&epub)?;
                 let h = verify::epub_bytes(&bytes, &self.book, options)?;
                 progress
                     .verified
-                    .insert("book.epub", "元数据、目录、���节与段落回读");
+                    .insert("book.epub", "元数据、目录、章节与段落回读");
                 progress.verified_hashes.insert("book.epub".to_owned(), h);
                 // R14/NG-074：在 EPUB 阶段（资源实际读取时）绑定资源内容版本快照，
                 // 身份记录用此快照，而非发布结束后重读磁盘——制作期间资源变化不会
                 // 被误记为成品实际使用的资源。
-                progress.resource_snapshot = crate::epub::resource_manifest(&self.book, options);
+                progress.resource_snapshot = resources;
                 progress.epub_done = true;
                 if let Some(cb) = on_stage {
                     cb(&progress.snapshot());
@@ -1155,14 +1213,32 @@ impl Outcome {
         let images =
             crate::epub::collect_images(&self.book.as_book(), options.image_base.as_deref());
         // NG-010：embedded 只统计真正写进 EPUB 的图片；EPUB 未生成/未通过
-        // 回读时为 0。readable 单独表示「资源可读」，不与嵌入结果混淆。
+        // 回读时为 0。readable 单独表示「资源当前可读」，不与嵌入结果混淆。
+        // NG-114：embedded 口径改为「验证那一刻绑定的资源快照」（非事后重读
+        // 磁盘）——制作期间/结束后资源被替换或删除不污染报告，与 verified_hashes
+        // 同一哲学；快照为空（旧会话或未执行 EPUB 阶段）退回 0。
+        let snap_images = progress
+            .resource_snapshot
+            .iter()
+            .filter(|(k, _)| k.starts_with("image:"))
+            .count();
         let readable = images.items.len();
         let image_report = serde_json::json!({
             "expected": readable + images.missing.len(),
             "readable": readable,
-            "embedded": if progress.epub_done { readable } else { 0 },
+            "embedded": if progress.epub_done && !progress.resource_snapshot.is_empty() {
+                snap_images
+            } else {
+                0
+            },
             "missing": images.missing,
         });
+        // NG-114：资源内容版本清单（引用路径 → FNV-1a 摘要；缺失图片以 0 标记）
+        // 与成书身份标记同一份验证时快照，供成品核对与审计。
+        let mut resources = progress.resource_snapshot.clone();
+        for m in &images.missing {
+            resources.entry(format!("image:{m}")).or_insert(0u64);
+        }
         // 字体内嵌对齐 images 的口径：embedded 只在请求内嵌且 EPUB 实际生成时计 1；
         // subset_bytes 为本次实际写入 EPUB 的子集大小——续跑沿用既有成品、未重新执行
         // EPUB 阶段时为 null（同 txt_roundtrip 的恢复语义）；未请求内嵌时全 0。
@@ -1184,6 +1260,7 @@ impl Outcome {
             "verified": progress.verified, "ok": result.is_ok(),
             "txt_roundtrip": progress.txt_roundtrip, "warnings": progress.warnings,
             "images": image_report,
+            "resources": resources,
             "fonts": font_report,
             "error": result.as_ref().err().map(ToString::to_string),
         });
@@ -1413,6 +1490,114 @@ mod tests {
         assert_eq!(report["ok"], true);
     }
 
+    /// NG-114：报告的 embedded/resources 口径为「验证那一刻绑定的资源快照」，
+    /// 非事后重读磁盘——EPUB 验证完成后源图片被删除，报告仍如实记录已嵌入。
+    #[test]
+    fn report_reflects_verified_resource_snapshot_not_disk_end_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("res");
+        fs::create_dir_all(&src).unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
+            0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xda, 0x63, 0x64, 0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        fs::write(src.join("p.png"), png).unwrap();
+        let book = OwnedBook::from_text("第1章\n![插图](p.png)\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let dir = tmp.path().join("out");
+        let options = ExportOptions {
+            image_base: Some(src.clone()),
+            ..ExportOptions::default()
+        };
+        let mut progress = PublishProgress::default();
+        // EPUB 验证完成后立刻删除源图片（模拟制作期间资源被删/被换）。
+        let hook = |snap: &PublishSnapshot| {
+            if snap.epub_done {
+                fs::remove_file(src.join("p.png")).unwrap();
+            }
+        };
+        outcome
+            .publish_staged(
+                &dir,
+                &[],
+                None,
+                &options,
+                &mut progress,
+                None,
+                Some(&hook),
+                None,
+            )
+            .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+        // readable 反映当前磁盘（已删）；embedded 反映验证时刻（已嵌入 1 张）。
+        assert_eq!(report["images"]["readable"], 0, "事后磁盘已删");
+        assert_eq!(
+            report["images"]["embedded"], 1,
+            "embedded 须为验证时刻快照，不受事后磁盘变化影响"
+        );
+        let res = &report["resources"];
+        assert!(
+            res.get("image:p.png").and_then(|v| v.as_u64()).unwrap_or(0) != 0,
+            "资源清单须记录验证时摘要：{res}"
+        );
+    }
+
+    /// NG-126（二轮）：资源快照与 EPUB 实际嵌入字节一致——快照由打包时的
+    /// 同一份插图集合构建（无写后重读窗口）；记录摘要 == EPUB 内图片字节摘要。
+    #[test]
+    fn resource_snapshot_matches_embedded_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("res");
+        fs::create_dir_all(&src).unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
+            0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xda, 0x63, 0x64, 0xf8, 0xcf, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        fs::write(src.join("p.png"), png).unwrap();
+        let book = OwnedBook::from_text("第1章\n![插图](p.png)\n", "书", None, None).unwrap();
+        let outcome = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+            .unwrap()
+            .run(book)
+            .unwrap();
+        let dir = tmp.path().join("out");
+        let options = ExportOptions {
+            image_base: Some(src),
+            ..ExportOptions::default()
+        };
+        let mut progress = PublishProgress::default();
+        outcome
+            .publish_staged(&dir, &[], None, &options, &mut progress, None, None, None)
+            .unwrap();
+        // 快照记录的摘要与 EPUB 内实际图片字节一致。
+        let recorded = progress
+            .resource_snapshot
+            .get("image:p.png")
+            .copied()
+            .expect("快照须记录插图");
+        let mut zip = zip::ZipArchive::new(fs::File::open(dir.join("book.epub")).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        zip.by_name("OEBPS/images/img0.png")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(
+            recorded,
+            crate::batch::hash_bytes(&bytes),
+            "资源快照须等于 EPUB 实际嵌入字节摘要"
+        );
+    }
+
     #[test]
     fn reports_effective_plan_and_rule_counts_without_examples() {
         let mut lib = RuleLibrary {
@@ -1553,11 +1738,17 @@ mod tests {
         outcome_a.publish(&a_dir, &[], None, &opts).unwrap();
         fs::copy(a_dir.join("book.epub"), dir.join("book.epub")).unwrap();
         fs::write(dir.join("book.azw3"), kf8_container()).unwrap();
+        // NG-106（二轮）：续跑会话携带自己记录的制作身份（真实会话在发布时
+        // 已写入 pid；无 pid 的会话面对有归属目录会被门禁拒绝）。
+        let pid = crate::batch::publication_identity(&dir)
+            .unwrap()
+            .publication_id;
         let mut prog = PublishProgress {
             dir_created: true,
             txt_checked: true,
             epub_done: true,
             formats_done: vec![KindleFormat::Kf8],
+            publication_id: pid,
             ..PublishProgress::default()
         };
         let owned = outcome_b.reconcile_progress(
@@ -1608,10 +1799,26 @@ mod tests {
                 crate::batch::content_hash(&dir.join(name)).unwrap(),
             );
         }
-        crate::batch::write_publication_identity(&dir, "书", 333, &files).unwrap();
-        // 摘要一致 → 接管。
+        crate::batch::write_publication_identity_full(
+            &dir,
+            "书",
+            333,
+            &files,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(77),
+            None,
+            None,
+        )
+        .unwrap();
+        // 摘要一致 → 接管。NG-155/156（五轮）：可写恢复须制作身份一致——
+        // 旧版兼容（无制作身份）目录即使内容一致也只允许只读复用；
+        // 本测试验证可写路径的 Kindle 摘要绑定，故用新版身份。
+        let session_epub = files.get("book.epub").copied();
         let mut prog = PublishProgress {
             dir_created: true,
+            publication_id: Some(77),
+            verified_hashes: BTreeMap::from([("book.epub".to_owned(), session_epub.unwrap_or(0))]),
             ..PublishProgress::default()
         };
         let owned = outcome.reconcile_progress(
@@ -1636,8 +1843,11 @@ mod tests {
             KindleFormat::Kf8
         );
         fs::write(dir.join("book.azw3"), &kf8_other).unwrap();
+        // NG-129：第二轮续跑同样携带制作身份与已验证摘要（同会话语义）。
         let mut prog2 = PublishProgress {
             dir_created: true,
+            publication_id: Some(77),
+            verified_hashes: BTreeMap::from([("book.epub".to_owned(), session_epub.unwrap_or(0))]),
             ..PublishProgress::default()
         };
         outcome.reconcile_progress(
@@ -1684,8 +1894,13 @@ mod tests {
         );
         // 混入一个容器有效但来源不明的 KF8。
         fs::write(dir.join("book.azw3"), kf8_container()).unwrap();
+        // NG-106（二轮）：续跑会话携带发布时记录的制作身份。
+        let pid = crate::batch::publication_identity(&dir)
+            .unwrap()
+            .publication_id;
         let mut prog = PublishProgress {
             dir_created: true,
+            publication_id: pid,
             ..PublishProgress::default()
         };
         let owned = outcome.reconcile_progress(

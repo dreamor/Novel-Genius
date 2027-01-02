@@ -99,9 +99,10 @@ cargo run --locked --release --bin ng-book -- \
 | `--heading 正则` | 替代默认分章规则，逐行去首尾空白后从行首匹配 |
 | `--additional 正则` | 附加分章表达式，与主规则取并集 |
 | `--split-length 字数` | 按字数均分章节，单本替代标题分章 |
-| `--split-mode 模式` | 均分边界：`lines`（默认）、`paragraphs`、`sentences`、`strict`；`strict` 为严格字数上限，可能切断句子；须配合 `--split-length` |
+| `--split-mode 模式` | 均分边界：`lines`（默认）、`paragraphs`、`sentences`、`strict`；`strict` 按字数硬切但**避让图片引用与成对强调标签**（宁超字数不切断结构，可能略超上限）；须配合 `--split-length` |
 | `--encoding 编码` | `auto`（默认）、`utf8`、`gb18030`、`big5`、`utf16le`、`utf16be`；BIG5 需手工选择 |
 | `--rules JSON文件` | 导入原生规则库 JSON，按文件内启用标记执行 |
+| `--rule-profile 名称` | 加载已保存的规则方案（桌面「保存当前为方案」同源：config 目录 `rule-profiles/名称.json`），方案内启用状态视为已授权执行；与 `--rules` 互斥 |
 | `--custreg 文件` | 导入并执行 txtFormat 自定义正则合集，显式传入即授权；含超 255 字符后顾（如 `{0,4096}`）的 .NET 正则可能无法编译，CLI 需先从合集移除该条三行块再执行（GUI 可在规则库停用该条后执行；可用 `cargo run --locked --example import_check -- <custreg.txt>` 预先检查编译失败条数） |
 | `--remove 文件` | 导入并执行 txtFormat 字面删除清单，显式传入即授权 |
 | `--review 词对文件` | 应用错字到正确字的替换对；支持制表符、等号、空格或两行一组 |

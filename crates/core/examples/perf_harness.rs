@@ -40,6 +40,7 @@ fn twenty_rules() -> RuleLibrary {
     let mut lib = RuleLibrary::default();
     for (i, (name, pattern, repl)) in specs.iter().enumerate() {
         lib.rules.push(RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
             name: format!("{name}{i}"),
             pattern: (*pattern).to_owned(),
             replacement: repl.map(|s| (*s).to_owned()),

@@ -304,3 +304,104 @@ fn verify_distinguishes_text_that_looks_like_inline_encoding() {
         "纯文本与真实换行结构须区分，不得误判相同"
     );
 }
+
+/// NG-124（二轮，EPUB 实测）：规则替换把换行插进图片描述（alt）会破坏引用
+/// 语法——结构识别与逐行渲染须同一语法（alt 不跨行），结构指纹捕获丢失，
+/// 且**拒绝成书**（不得只提示、把损坏结果写成正式成品）。
+#[test]
+fn newline_in_image_alt_is_detected_and_blocks_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("x.svg"), PNG).unwrap();
+    let text = "第1章\n见 ![甲。乙](x.svg)\n";
+    let b = OwnedBook::from_text(text, "书", None, None).unwrap();
+    let mut lib = RuleLibrary::default();
+    let mut e = novel_genius_core::rulelib::RuleEntry::from(
+        novel_genius_core::rules::Rule::replace("句号换行", "。", "。\n"),
+    );
+    e.enabled = true;
+    lib.rules.push(e);
+    let out = Workflow::new(&Plan::default(), &lib, vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    assert!(
+        out.report.structure_violations >= 1,
+        "描述被插入换行破坏引用语法须计入结构校验（summary: {}）",
+        out.report.summary()
+    );
+    // 损坏结果不得进入正式制作：publish 拒绝并说明原因。
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    let dir = tmp.path().join("out");
+    let err = out.publish(&dir, &[], None, &opts).unwrap_err();
+    assert!(
+        err.to_string().contains("结构校验"),
+        "结构损坏须拒绝成书：{err}"
+    );
+    assert!(!dir.join("book.epub").is_file(), "不得写出损坏成品");
+}
+
+/// NG-124（二轮）：上一行的未闭合图片前缀（`![甲`）不得吞并下一行的合法
+/// 引用——逐行语法下两者各自处理，下一行引用正常嵌入为 <img>。
+#[test]
+fn unclosed_image_prefix_does_not_break_next_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("map.svg"), PNG).unwrap();
+    let text = "第1章\n![甲\n![好](map.svg)\n";
+    let b = OwnedBook::from_text(text, "书", None, None).unwrap();
+    let out = Workflow::new(&Plan::default(), &RuleLibrary::default(), vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    let dir = tmp.path().join("out");
+    out.publish(&dir, &[], None, &opts).unwrap();
+    let html = read_part(&dir, "OEBPS/chapter0.html");
+    assert_eq!(
+        html.matches("<img").count(),
+        1,
+        "下一行合法引用须正常嵌入：{html}"
+    );
+}
+
+/// NG-124（二轮，CLI 实测）：IPv6 字面量 URL（https://[2001:db8::1]/old）
+/// 与普通 URL 同受结构保护——替换规则不得改写其中的任何部分。
+#[test]
+fn ipv6_url_is_protected_from_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "第1章\n见 https://[2001:db8::1]/old 甲\n";
+    let b = OwnedBook::from_text(text, "书", None, None).unwrap();
+    let mut lib = RuleLibrary::default();
+    let mut e = novel_genius_core::rulelib::RuleEntry::from(
+        novel_genius_core::rules::Rule::replace("改词", "old", "new"),
+    );
+    e.enabled = true;
+    lib.rules.push(e);
+    let out = Workflow::new(&Plan::default(), &lib, vec![])
+        .unwrap()
+        .run(b)
+        .unwrap();
+    let text = out.book.to_text();
+    assert!(
+        text.contains("https://[2001:db8::1]/old"),
+        "IPv6 URL 须原样保留：{text}"
+    );
+    assert!(!text.contains("/new"), "URL 内不得被替换：{text}");
+    let dir = tmp.path().join("out");
+    out.publish(&dir, &[], None, &ExportOptions::default())
+        .unwrap();
+    let html = read_part(&dir, "OEBPS/chapter0.html");
+    assert!(
+        html.contains("https://[2001:db8::1]/old"),
+        "成品内 IPv6 URL 须原样：{html}"
+    );
+}

@@ -64,6 +64,9 @@ ng-book --batch <输出目录> <输入1.txt> <输入2.txt> ... [选项]
                            须先从合集移除该条三行块再执行
   --remove 文件            导入 txtFormat 字面删除清单并执行（显式传入即授权）
   --rules JSON文件         导入原生规则库 JSON，按文件内启用标记执行
+  --rule-profile 名称      加载已保存的规则方案（桌面「保存当前为方案」同源；
+                           config 目录 rule-profiles/名称.json），方案内启用状态视为
+                           已授权执行；与 --rules 互斥
   --audit                  附加 18 项只读审计（报告命中与样例，不改正文、不授权修改）；
                            成书流程照常执行，仅要报告不写文件请配合 --check-only
   --auto                   一键自动整理：安全排版+规范化+按章号重排，一次完成无需逐步确认
@@ -108,6 +111,9 @@ struct Options {
     custreg: Option<PathBuf>,
     remove: Option<PathBuf>,
     rules_json: Option<PathBuf>,
+    /// NG-120：用户保存的规则方案名（config_dir/rule-profiles），与 --rules
+    /// 互斥。CLI 为用户显式动作，方案内启用状态视为授权（与桌面切换同一语义）。
+    rule_profile: Option<String>,
     audit: bool,
     check_only: bool,
     reorder: bool,
@@ -153,6 +159,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         custreg: None,
         remove: None,
         rules_json: None,
+        rule_profile: None,
         audit: false,
         check_only: false,
         reorder: false,
@@ -265,6 +272,10 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             options.rules_json = Some(value.into());
             continue;
         }
+        if key == "--rule-profile" {
+            options.rule_profile = Some(value.to_string_lossy().into_owned());
+            continue;
+        }
         if key == "--export-chapter-list" {
             options.chapter_list = Some(value.into());
             continue;
@@ -354,6 +365,12 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
     if options.convert_phrases && options.convert != Some(Variant::Traditional) {
         return Err(Error::Book("--convert-phrases 须配合 --convert s2t".into()));
     }
+    // NG-120：方案与 --rules 都是规则库定义来源，二选一。
+    if options.rule_profile.is_some() && options.rules_json.is_some() {
+        return Err(Error::Book(
+            "--rule-profile 与 --rules 互斥（二选一定义规则库）".into(),
+        ));
+    }
     if options.batch_out.is_some() {
         if positional.is_empty() {
             return Err(usage());
@@ -367,7 +384,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
             ("--additional", options.additional.is_some()),
             ("--split-length", options.split_length.is_some()),
             ("--split-mode", options.split_mode.is_some()),
-            ("--encoding", options.encoding.is_some()),
+            ("--encoding", options.explicit.contains("--encoding")),
             ("--audit", options.audit),
             ("--reorder", options.reorder),
             ("--renumber", options.renumber.is_some()),
@@ -428,7 +445,9 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
         && (options.heading.is_some()
             || options.additional.is_some()
             || options.split_length.is_some()
-            || options.encoding.is_some())
+            // NG-126（二轮）：按显式传入判断——auto 会归一为 None，
+            // is_some() 恰好绕过校验。
+            || options.explicit.contains("--encoding"))
     {
         return Err(Error::Book(
             "--heading/--additional/--split-length/--encoding 对 .ngproj 不可用（会破坏已确认边界）"
@@ -438,14 +457,22 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Options> {
     Ok(options)
 }
 
-/// 由显式 CLI 开关构建规则库：--rules 尊重文件内启用标记；
-/// --custreg/--remove 为显式导入即授权，启用新导入项。
+/// 由显式 CLI 开关构建规则库：--rules 尊重文件内启用标记；--rule-profile
+/// 加载用户保存的方案并保留其启用状态（CLI 为用户显式动作 = 授权，与桌面
+/// 切换方案同一语义，NG-120）；--custreg/--remove 为显式导入即授权，
+/// 启用新导入项。
 fn build_library(opts: &Options) -> Result<RuleLibrary> {
     let mut library = if let Some(path) = &opts.rules_json {
         let json =
             fs::read_to_string(path).map_err(|e| Error::Book(format!("读取 --rules 失败：{e}")))?;
-        serde_json::from_str::<RuleLibrary>(&json)
-            .map_err(|e| Error::Book(format!("--rules JSON 无效：{e}")))?
+        let mut lib = serde_json::from_str::<RuleLibrary>(&json)
+            .map_err(|e| Error::Book(format!("--rules JSON 无效：{e}")))?;
+        // NG-107：外部 JSON 可能缺 id 字段——补齐稳定规则 ID。
+        lib.ensure_rule_ids();
+        lib
+    } else if let Some(name) = &opts.rule_profile {
+        novel_genius_core::rulelib::load_rule_profile(name)
+            .map_err(|e| Error::Book(format!("--rule-profile 加载失败：{e}")))?
     } else {
         RuleLibrary::default()
     };
@@ -750,13 +777,32 @@ fn run(mut opts: Options) -> Result<()> {
         // 与桌面一致——显式 --plan/--auto/--rules/--custreg/--remove/--review/
         // --convert/--reorder/--renumber/--delete-duplicates 才授权再处理。
         let opened = service::open_project(&source)?;
-        let project = opened.project;
+        let mut project = opened.project;
+        // NG-125（二轮）：相对资源基准按项目目录绝对化（与桌面打开同一语义，
+        // NG-112）——另存到资源目录内的副本重开后，不得把相对基准解析到副本
+        // 目录而误用同名插图（审查实测绿图变红图）。
+        if let Some(rb) = project.extras.resource_base.clone() {
+            if Path::new(&rb).is_relative() {
+                let abs = novel_genius_core::project::absolutize_resource(&rb, source.parent());
+                project.extras.resource_base = Some(abs.display().to_string());
+            }
+        }
         let meta = project.encoding_meta()?;
         let newline = project.newline_kind()?;
         // 插图基准目录取存档记录的源 TXT 目录，而不是项目文件所在目录；
         // 另存项目时继续保留原始源路径，资源解析不随存档位置漂移。
         let base = opened.resource_base;
-        let original = project.source_path.clone().map(PathBuf::from);
+        // NG-134（三轮）：相对源路径按**项目目录**绝对化（与资源基准 NG-125
+        // 同一语义）——旧项目的相对 source_path 若按调用时 CWD 解释（另存时
+        // from_book 的 absolute_source_path），副本重开会解析到工作目录的同名
+        // 源稿（审查实测黄图变粉图）。
+        let original = project.source_path.clone().map(|sp| {
+            if Path::new(&sp).is_relative() {
+                novel_genius_core::project::absolutize_resource(&sp, source.parent())
+            } else {
+                PathBuf::from(sp)
+            }
+        });
         // NG-008：另存项目保留原存档的规则/方案/工作现场；导出配置未显式指定时继承。
         let saved = project.clone();
         if !opts.explicit.contains("--format") {
@@ -974,9 +1020,10 @@ fn run(mut opts: Options) -> Result<()> {
         );
         let has = |flag: &str| opts.explicit.contains(flag);
         if let Some(saved) = &saved_project {
-            // NG-008/NG-052：另存保留原规则库。--rules 整套替换；--custreg 追加
-            // 正则不丢原定义；--remove 只改删除清单不丢正则；均未显式则全量继承。
-            if !has("--rules") {
+            // NG-008/NG-052/NG-126（二轮）：另存保留原规则库。--rules/
+            // --rule-profile 整套替换；--custreg 追加正则不丢原定义；--remove
+            // 只改删除清单不丢正则；均未显式则全量继承。
+            if !has("--rules") && !has("--rule-profile") {
                 let mut rules = saved.rules.clone();
                 if has("--custreg") {
                     rules.rules.extend(library.rules.iter().cloned());
@@ -988,8 +1035,8 @@ fn run(mut opts: Options) -> Result<()> {
                 project.rules = rules;
             }
             // NG-008/NG-026：另存保留原方案。显式整套方案（--plan/--auto）整体
-            // 替换；局部开关（--convert/--convert-phrases/--easypub-migrate）只
-            // 覆盖对应字段，不清空原方案的缩进/重排等其余配置。
+            // 替换；局部开关（--convert/--convert-phrases/--easypub-migrate/
+            // --reorder）只覆盖对应字段，不清空原方案的缩进/重排等其余配置。
             if has("--plan") || has("--auto") {
                 project.plan = plan.clone();
             } else {
@@ -999,6 +1046,11 @@ fn run(mut opts: Options) -> Result<()> {
                 }
                 if has("--convert-phrases") {
                     sp.convert_phrases = true;
+                }
+                // NG-126（二轮）：--reorder 本次已执行（plan.reorder |= opts.reorder），
+                // 另存方案须同样记录——重开整理不得回到倒序。
+                if has("--reorder") {
+                    sp.reorder = true;
                 }
                 if has("--easypub-migrate") {
                     if let Some(m) = easypub_migration(&opts)? {

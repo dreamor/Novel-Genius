@@ -269,6 +269,7 @@ mod tests {
         let plan = Plan::default();
         let mut rules = RuleLibrary::default();
         rules.rules.push(crate::rulelib::RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "启用".into(),
             pattern: "甲".into(),
             replacement: Some("乙".into()),
@@ -280,6 +281,7 @@ mod tests {
         // 追加一条未启用规则：指纹不变。
         let mut more = rules.clone();
         more.rules.push(crate::rulelib::RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "未启用".into(),
             pattern: "丙".into(),
             replacement: None,
@@ -303,6 +305,7 @@ mod tests {
         let plan = Plan::default();
         let mut rules = RuleLibrary::default();
         rules.rules.push(crate::rulelib::RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "常用规则".into(),
             pattern: "甲".into(),
             replacement: Some("甲乙".into()),
@@ -371,6 +374,7 @@ mod tests {
         .unwrap();
         let mut rules = RuleLibrary::default();
         rules.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "甲→乙".into(),
             pattern: "甲".into(),
             replacement: Some("乙".into()),

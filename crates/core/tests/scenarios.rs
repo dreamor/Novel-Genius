@@ -46,6 +46,7 @@ fn synthetic(n_chapters: usize, chars_per_chapter: usize) -> String {
 
 fn literal_rule(pattern: &str) -> novel_genius_core::rules::CompiledRule {
     RuleEntry {
+        id: novel_genius_core::rulelib::fresh_rule_id(),
         name: "查找".into(),
         pattern: pattern.into(),
         replacement: None,

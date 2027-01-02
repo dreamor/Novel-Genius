@@ -645,8 +645,20 @@ fn attempt_one(
         &book_id,
         state.input_hash,
     );
+    // NG-106：拒绝接管必须可报告——把具体原因写进结果消息，不再静默换目录。
+    let mut resume_note = String::new();
     if !owned {
         // 目录属其他书籍/版本或来源不明：绝不改写其中文件，重新分配全新目录。
+        let reason = resume_reject_reason(
+            &dir,
+            &book_id,
+            state.input_hash,
+            state.publish.publication_id(),
+        );
+        resume_note = format!(
+            "；注：原目录 {} 归属校验未通过（{reason}），已改用新目录，原目录未改动",
+            dir.display()
+        );
         state.publish = Default::default();
         dir = fresh_output_dir(&job.out_dir, &stem);
         state.dir = Some(dir.clone());
@@ -678,7 +690,10 @@ fn attempt_one(
     };
     Ok((
         chapters,
-        format!("{summary}；已导出到 {}{warning_suffix}", dir.display()),
+        format!(
+            "{summary}；已导出到 {}{warning_suffix}{resume_note}",
+            dir.display()
+        ),
     ))
 }
 
@@ -922,16 +937,34 @@ pub fn publication_identity(dir: &Path) -> Option<PublicationIdentity> {
 
 /// 统一恢复归属门禁（PublicationContext 收敛）：Done 与 Running/Cancelled 共用
 /// 同一目录归属判定，不再各维护一套标准。依次核对：本工具输出标记 → 完整身份
-/// 标记 → 书籍标识与输入内容版本相符 → 独立制作任务身份相符（会话与目录都记录
-/// 且不符则拒绝）。任一不满足返回 None（不接管/不隔离/不改写，另配新目录）。
-/// `session_pid` 为会话记录的制作任务身份（旧会话 None 时跳过任务身份比对，退回
-/// 产物摘要校验，向后兼容）。
+/// 标记 → 书籍标识与输入内容版本相符 → 独立制作任务身份相符。任一不满足返回
+/// None（不接管/不隔离/不改写，另配新目录）。
+/// `session_pid` 为会话记录的制作任务身份。NG-106（二轮/P0）：会话**从未取得
+/// 制作身份**（None——未完成过 EPUB 阶段的失败/中断进度）而目录已有归属
+/// （Some）时必须拒绝——会话不拥有该目录，绝不接管。旧实现「双方都有 ID 才
+/// 比较」，无 ID 会话恰好全部跳过，导致覆盖他任务成品。双方都无身份（旧标记/
+/// 旧会话）仍走产物摘要兼容路径（NG-093 向后兼容）。
+/// NG-155/156（五轮/P0）：归属门禁结论——区分「可信归属」与「旧版内容
+/// 一致证据」。`Owned`＝制作身份明确一致，拥有目录的完整修改权；
+/// `LegacyVerified`＝双方都无制作身份且 EPUB 摘要一致——内容一致只证明
+/// 两个任务制作过相同成品（同书稿同配置完全可能），**不证明任务归属**：
+/// 只允许 Done 完整验证后的只读复用，任何可写恢复（隔离/改写/重做）
+/// 都另配新目录。
+#[derive(Debug, Clone)]
+pub enum ResumeGate {
+    /// 制作身份明确一致：可写恢复（续跑/隔离/补格式/重做）。
+    Owned(PublicationIdentity),
+    /// 旧版兼容 + 内容一致：只读复用（Done 完整验证）；可写恢复拒绝。
+    LegacyVerified(PublicationIdentity),
+}
+
 pub fn identity_gate(
     dir: &Path,
     book_id: &str,
     input_hash: u64,
     session_pid: Option<u64>,
-) -> Option<PublicationIdentity> {
+    session_verified_epub: Option<u64>,
+) -> Option<ResumeGate> {
     if !dir.join(OUTPUT_MARKER).is_file() {
         return None;
     }
@@ -939,12 +972,22 @@ pub fn identity_gate(
     if id.book_id != book_id || id.input_hash != input_hash {
         return None;
     }
-    if let (Some(session_pid), Some(dir_pid)) = (session_pid, id.publication_id) {
-        if session_pid != dir_pid {
-            return None;
-        }
+    // NG-141/142（四轮/P0 复现）：完整身份组合矩阵的穷尽匹配——连续几轮
+    // 逐格补 if 均遗漏合法状态组合（本轮复现：会话有 ID 仅 TXT 摘要 + 旧版
+    // 无 ID 目录仍被接管）。放行仅两种：
+    // (同 ID, 同 ID)＝制作身份明确一致；(None, None)＝旧版兼容且会话持有
+    // 与目录一致的已验证 EPUB 摘要。其余（含 (Some, None)/(None, Some)/
+    // (异 ID)）一律拒绝。
+    match (session_pid, id.publication_id) {
+        (Some(a), Some(b)) if a == b => Some(ResumeGate::Owned(id)),
+        (None, None) => match session_verified_epub {
+            Some(h) if id.files.get("book.epub") == Some(&h) => {
+                Some(ResumeGate::LegacyVerified(id))
+            }
+            _ => None,
+        },
+        _ => None,
     }
-    Some(id)
 }
 
 /// 文件内容 FNV-1a 摘要（产物内容绑定）。
@@ -1212,8 +1255,21 @@ fn done_artifacts_bound(
     }
     // NG-093/统一恢复门禁：Done 与 Running/Cancelled 共用 identity_gate（输出标记
     // + 完整身份 + 书籍/输入版本 + 制作任务身份），不再各维护一套归属标准。
-    let Some(id) = identity_gate(d, book_id, input_hash, session_publication_id) else {
-        return false;
+    // NG-129：旧版兼容目录须会话持有匹配的已验证 EPUB 摘要（本函数另有的
+    // epub_hash 检查与门禁同一证据）。
+    // NG-155/156（五轮）：Done 是**只读复用**——Owned 与 LegacyVerified 都允许
+    // （LegacyVerified 的内容一致证据足以支撑只读复用，且本函数有完整的
+    // 逐产物磁盘摘要复核）；可写恢复见 reconcile_progress（拒绝 LegacyVerified）。
+    let id = match identity_gate(
+        d,
+        book_id,
+        input_hash,
+        session_publication_id,
+        Some(epub_hash),
+    ) {
+        Some(crate::batch::ResumeGate::Owned(id)) => id,
+        Some(crate::batch::ResumeGate::LegacyVerified(id)) => id,
+        None => return false,
     };
     // 会话记录与身份标记双重绑定 EPUB 摘要（标记连同产物被整体替换也能识别）。
     if epub_hash == 0 || id.files.get("book.epub").copied() != Some(epub_hash) {
@@ -1349,6 +1405,142 @@ pub fn load_session() -> Option<BatchSession> {
     load_session_in(&path)
 }
 
+/// 续跑目录预检结论（NG-106）：会话记录的输出目录在续跑前的归属审计结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeDirVerdict {
+    /// 归属校验通过，续跑沿用该目录。
+    Owned,
+    /// 归属校验未通过：目录属其他任务/书籍/版本，或输入已变化，不得接管。
+    Rejected,
+    /// 无既有目录（或尚未开始制作），续跑将分配新目录。
+    Fresh,
+}
+
+/// 单本书的续跑目录预检结果：reason 为人话原因，供续跑确认面板展示。
+#[derive(Debug, Clone)]
+pub struct ResumeDirAudit {
+    pub file: String,
+    pub dir: Option<PathBuf>,
+    pub verdict: ResumeDirVerdict,
+    pub reason: String,
+}
+
+/// 续跑目录归属预检（NG-106）：在确认面板阶段逐书核对会话记录的输出目录——
+/// 输入指纹（大小/修改时间/内容摘要）→ [`identity_gate`] 归属（输出标记 +
+/// 完整身份标记 + 书籍/输入版本 + 制作任务身份）→ 会话级批次身份比对。
+/// 批次比对只出现在本预检层（`identity_gate` 本体保持「批次仅溯源、不参与
+/// 门禁」的语义）。运行中的 `reconcile_progress` 门禁仍是最终强制；本预检
+/// 负责提前报告并拒收，消除「静默换目录」。
+pub fn audit_resume_dirs(session: &BatchSession) -> Vec<ResumeDirAudit> {
+    session
+        .books
+        .iter()
+        .map(|bp| {
+            let (verdict, reason) = match &bp.dir {
+                None => (ResumeDirVerdict::Fresh, "尚无输出目录".to_owned()),
+                Some(dir) => audit_one_dir(Path::new(&bp.file), dir, bp),
+            };
+            ResumeDirAudit {
+                file: bp.file.clone(),
+                dir: bp.dir.clone(),
+                verdict,
+                reason,
+            }
+        })
+        .collect()
+}
+
+/// 单书预检：返回（结论, 原因）。判定顺序与运行时门禁一致，输入指纹从严。
+fn audit_one_dir(input: &Path, dir: &Path, bp: &BookProgress) -> (ResumeDirVerdict, String) {
+    // 输入指纹：原始小说仍可读且未变化（与续跑消费时的重置判定同一标准）。
+    if bp.stage != BookStage::Pending
+        && (bp.input_size > 0 || bp.input_mtime > 0 || bp.input_hash != 0)
+    {
+        match input_fingerprint(input) {
+            None => {
+                return (ResumeDirVerdict::Rejected, "原始小说无法读取".to_owned());
+            }
+            Some((size, mtime, hash)) => {
+                let changed = size != bp.input_size
+                    || mtime != bp.input_mtime
+                    || (bp.input_hash != 0 && hash != bp.input_hash);
+                if changed {
+                    return (
+                        ResumeDirVerdict::Rejected,
+                        "原始小说在上次处理后已修改".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    // 当前内容摘要：与运行时 state.input_hash 同口径（实际读取字节计算），
+    // 旧会话缺省 input_hash=0 时也能与身份标记比对。
+    let Some(bytes) = fs::read(input).ok() else {
+        return (ResumeDirVerdict::Rejected, "原始小说无法读取".to_owned());
+    };
+    let current_hash = fnv1a(&bytes);
+    let book_id = input.display().to_string();
+    match identity_gate(
+        dir,
+        &book_id,
+        current_hash,
+        bp.publish.publication_id,
+        bp.publish.verified_hashes.get("book.epub").copied(),
+    ) {
+        // NG-155/156（五轮）：预检与运行时可写门禁同一权限口径——
+        // LegacyVerified（旧版内容一致）不判 Owned，只读复用仅在 Done 路径。
+        Some(crate::batch::ResumeGate::Owned(id)) => {
+            // 会话级批次身份（仅预检层比对，比运行时门禁更严：他批次的目录
+            // 不接管，避免同书稿不同批次的成品被续跑改写）。
+            if let (Some(session_batch), Some(dir_batch)) = (&bp.publish.batch_id, &id.batch_id) {
+                if session_batch != dir_batch {
+                    return (
+                        ResumeDirVerdict::Rejected,
+                        format!("目录属其他批次（{dir_batch}）"),
+                    );
+                }
+            }
+            (ResumeDirVerdict::Owned, String::new())
+        }
+        Some(crate::batch::ResumeGate::LegacyVerified(_)) => (
+            ResumeDirVerdict::Rejected,
+            "旧版目录仅有内容一致性证据（两个独立任务可能生成相同成品），只允许只读复用；续跑将改用新目录".to_owned(),
+        ),
+        None => (
+            ResumeDirVerdict::Rejected,
+            resume_reject_reason(dir, &book_id, current_hash, bp.publish.publication_id),
+        ),
+    }
+}
+
+/// NG-106：目录拒绝接管的具体原因（与 [`identity_gate`] 同一判定顺序），
+/// 供续跑预检与运行时拒绝分支共用，消除「静默换目录」。
+fn resume_reject_reason(
+    dir: &Path,
+    book_id: &str,
+    input_hash: u64,
+    session_pid: Option<u64>,
+) -> String {
+    if !dir.join(OUTPUT_MARKER).is_file() {
+        return "目录缺少输出标记，来源不明".to_owned();
+    }
+    let Some(id) = publication_identity(dir) else {
+        return "目录缺少成书身份标记，归属无法确认".to_owned();
+    };
+    if id.book_id != book_id {
+        return format!("目录属其他书籍（{}）", id.book_id);
+    }
+    if id.input_hash != input_hash {
+        return "输入内容版本不符（目录属其他版本书稿）".to_owned();
+    }
+    if let (Some(session_pid), Some(dir_pid)) = (session_pid, id.publication_id) {
+        if session_pid != dir_pid {
+            return "制作任务身份不符（目录属其他制作任务）".to_owned();
+        }
+    }
+    "归属校验未通过".to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,6 +1561,7 @@ mod tests {
         };
         rules.literals.push("广告".into());
         rules.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "问候".into(),
             pattern: "你好".into(),
             replacement: Some("您好".into()),
@@ -1494,6 +1687,7 @@ mod tests {
         let b = write_input(tmp.path(), "乙.txt");
         let mut rules = RuleLibrary::default();
         rules.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "坏规则".into(),
             pattern: "[".into(),
             replacement: Some("x".into()),
@@ -1893,9 +2087,12 @@ mod tests {
             !done_artifacts_bound(&dir, &[], "书", input_hash, epub_hash, Some(43)),
             "不同制作任务 Done 须拒绝"
         );
+        // NG-106（二轮）：无制作身份的旧会话面对已有归属目录同样拒绝——
+        // 该目录由（更新版本的）其他运行制作，绝不接管（旧语义退回摘要校验
+        // 正是 P0 覆盖路径）；双方都无身份的兼容路径由旧标记场景覆盖。
         assert!(
-            done_artifacts_bound(&dir, &[], "书", input_hash, epub_hash, None),
-            "旧会话无任务身份退回产物摘要校验"
+            !done_artifacts_bound(&dir, &[], "书", input_hash, epub_hash, None),
+            "无任务身份的会话不得沿用他人制作目录"
         );
     }
 
@@ -2301,17 +2498,931 @@ mod tests {
             Some("prof-y"),
         )
         .unwrap();
-        let id = identity_gate(&dir, "书", 222, Some(42)).expect("归属相符须通过");
+        let id = match identity_gate(&dir, "书", 222, Some(42), None) {
+            Some(crate::batch::ResumeGate::Owned(id)) => id,
+            _ => panic!("归属相符须通过且为 Owned"),
+        };
         assert_eq!(id.batch_id.as_deref(), Some("batch-x"));
         assert_eq!(id.profile_version.as_deref(), Some("prof-y"));
-        assert!(identity_gate(&dir, "他书", 222, Some(42)).is_none());
-        assert!(identity_gate(&dir, "书", 999, Some(42)).is_none());
-        assert!(identity_gate(&dir, "书", 222, Some(43)).is_none());
-        // 旧会话无任务身份 → 跳过任务比对仍通过（向后兼容）。
-        assert!(identity_gate(&dir, "书", 222, None).is_some());
+        assert!(identity_gate(&dir, "他书", 222, Some(42), None).is_none());
+        assert!(identity_gate(&dir, "书", 999, Some(42), None).is_none());
+        assert!(identity_gate(&dir, "书", 222, Some(43), None).is_none());
+        // NG-106（二轮）：无制作身份的会话面对**已有归属**的目录 → 拒绝接管
+        // （旧语义「跳过比对仍通过」正是覆盖他任务成品的 P0 缺口）；
+        // 双方都无身份（旧标记/旧会话）的兼容路径见
+        // identity_gate_rejects_session_without_pid_on_owned_dir。
+        assert!(identity_gate(&dir, "书", 222, None, None).is_none());
         // 无输出标记 → 拒绝。
         fs::remove_file(dir.join(OUTPUT_MARKER)).unwrap();
-        assert!(identity_gate(&dir, "书", 222, Some(42)).is_none());
+        assert!(identity_gate(&dir, "书", 222, Some(42), None).is_none());
+    }
+
+    /// NG-106：续跑预检识别他任务目录并给出具体原因；运行时拒绝接管带原因
+    /// 报告，不再静默换目录，原目录文件不动。
+    #[test]
+    fn resume_audit_rejects_foreign_task_dir_and_reports_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "书.txt");
+        let bytes = fs::read(&input).unwrap();
+        let input_hash = fnv1a(&bytes);
+        // 他任务目录：完整标记（书籍/输入版本相符）但任务身份与会话不符。
+        let out_dir = tmp.path().join("out");
+        let foreign = out_dir.join("书");
+        fs::create_dir_all(&foreign).unwrap();
+        mark_output_dir(&foreign).unwrap();
+        write_publication_identity_full(
+            &foreign,
+            &input.display().to_string(),
+            input_hash,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            Some(999),
+            Some("batch-other"),
+            None,
+        )
+        .unwrap();
+        let marker_before = fs::read(foreign.join(PUBLICATION_MARKER)).unwrap();
+        let session = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir: out_dir.clone(),
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![BookProgress {
+                file: input.display().to_string(),
+                dir: Some(foreign.clone()),
+                stage: BookStage::Failed,
+                input_size: bytes.len() as u64,
+                input_mtime: fs::metadata(&input)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                input_hash,
+                publish: crate::workflow::PublishSnapshot {
+                    publication_id: Some(42),
+                    batch_id: Some("batch-self".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].verdict, ResumeDirVerdict::Rejected);
+        assert!(
+            audit[0].reason.contains("制作任务身份"),
+            "原因须点明任务身份不符：{}",
+            audit[0].reason
+        );
+        // 运行时同场景：拒绝接管带原因报告，原目录标记不动，另配新目录。
+        let job = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: session.books.clone(),
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok, "{}", reports[0].message);
+        assert!(
+            reports[0].message.contains("归属校验未通过"),
+            "拒绝接管必须写进结果消息：{}",
+            reports[0].message
+        );
+        assert_eq!(
+            fs::read(foreign.join(PUBLICATION_MARKER)).unwrap(),
+            marker_before,
+            "他任务目录不得改动"
+        );
+        assert!(out_dir.join("书-2").join("book.epub").is_file());
+    }
+
+    /// NG-106：会话级批次比对只出现在预检层——书籍/输入/任务身份都相符但
+    /// 目录属其他批次时，预检拒绝，运行时门禁（批次仅溯源）仍放行。
+    #[test]
+    fn resume_audit_flags_batch_id_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "书.txt");
+        let bytes = fs::read(&input).unwrap();
+        let input_hash = fnv1a(&bytes);
+        let out_dir = tmp.path().join("out");
+        let dir = out_dir.join("书");
+        fs::create_dir_all(&dir).unwrap();
+        mark_output_dir(&dir).unwrap();
+        write_publication_identity_full(
+            &dir,
+            &input.display().to_string(),
+            input_hash,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            Some(42),
+            Some("batch-other"),
+            None,
+        )
+        .unwrap();
+        let session = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir,
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![BookProgress {
+                file: input.display().to_string(),
+                dir: Some(dir),
+                stage: BookStage::Failed,
+                input_size: bytes.len() as u64,
+                input_mtime: fs::metadata(&input)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                input_hash,
+                publish: crate::workflow::PublishSnapshot {
+                    publication_id: Some(42),
+                    batch_id: Some("batch-self".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session);
+        assert_eq!(audit[0].verdict, ResumeDirVerdict::Rejected);
+        assert!(
+            audit[0].reason.contains("其他批次"),
+            "原因须点明批次归属：{}",
+            audit[0].reason
+        );
+    }
+
+    /// NG-106：正常制作后的会话目录预检应判 Owned（含批次一致）。
+    #[test]
+    fn resume_audit_accepts_owned_dir_after_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "书.txt");
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: PersistHook = {
+            let captured = captured.clone();
+            std::sync::Arc::new(move |books: &[BookProgress]| {
+                *captured.lock().unwrap() = books.to_vec();
+            })
+        };
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![],
+                persist: Some(sink),
+            },
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok, "{}", reports[0].message);
+        let books = captured.lock().unwrap().clone();
+        assert_eq!(books.len(), 1);
+        let session = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir,
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books,
+            finished: true,
+        };
+        let audit = audit_resume_dirs(&session);
+        assert_eq!(audit[0].verdict, ResumeDirVerdict::Owned, "{:?}", audit[0]);
+        assert!(audit[0].reason.is_empty());
+    }
+
+    /// NG-106：原始小说修改后预检拒绝（输入指纹从严）。
+    #[test]
+    fn resume_audit_flags_input_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "书.txt");
+        let bytes = fs::read(&input).unwrap();
+        let input_hash = fnv1a(&bytes);
+        let out_dir = tmp.path().join("out");
+        let dir = out_dir.join("书");
+        fs::create_dir_all(&dir).unwrap();
+        mark_output_dir(&dir).unwrap();
+        write_publication_identity_full(
+            &dir,
+            &input.display().to_string(),
+            input_hash,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            Some(42),
+            Some("batch-self"),
+            None,
+        )
+        .unwrap();
+        let session = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir,
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![BookProgress {
+                file: input.display().to_string(),
+                dir: Some(dir),
+                stage: BookStage::Done,
+                input_size: bytes.len() as u64,
+                input_mtime: fs::metadata(&input)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                input_hash,
+                publish: crate::workflow::PublishSnapshot {
+                    publication_id: Some(42),
+                    batch_id: Some("batch-self".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            finished: false,
+        };
+        assert_eq!(
+            audit_resume_dirs(&session)[0].verdict,
+            ResumeDirVerdict::Owned
+        );
+        // 输入被修改（内容变化，大小/时间可不变）：预检转为拒绝。
+        fs::write(&input, "第1章\n内容已改。\n").unwrap();
+        let audit = audit_resume_dirs(&session);
+        assert_eq!(audit[0].verdict, ResumeDirVerdict::Rejected);
+        assert!(
+            audit[0].reason.contains("已修改"),
+            "原因须点明输入变化：{}",
+            audit[0].reason
+        );
+    }
+
+    /// NG-106（二轮/P0 复现）：**无制作身份的失败会话**（publication_id=None，
+    /// 未完成过 EPUB 阶段）指向已被他任务成功拥有的目录时，预检与运行时门禁
+    /// 都必须拒绝接管——旧实现「双方都有 ID 才比较」，无 ID 会话恰好全部跳过，
+    /// 导致覆盖他任务成品（上轮新增测试只构造了双方都有 ID 的场景，未覆盖此路径）。
+    #[test]
+    fn resume_without_publication_id_never_takes_over_owned_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "a.txt");
+        let out_dir = tmp.path().join("out");
+        // 任务 B：不同规则（你好→您好）正常制作成功，拥有 out/a。
+        let mut rules_b = RuleLibrary::default();
+        rules_b.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
+            name: "任务B规则".into(),
+            pattern: "你好".into(),
+            replacement: Some("您好".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+        let job_b = BatchJob {
+            inputs: vec![input.clone()],
+            rules: rules_b,
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_b = run(&job_b, None, |_, _, _| {});
+        assert!(reports_b[0].ok, "{}", reports_b[0].message);
+        let dir_b = out_dir.join("a");
+        let txt_b = fs::read_to_string(dir_b.join("book.txt")).unwrap();
+        let epub_b = fs::read(dir_b.join("book.epub")).unwrap();
+        let marker_b = fs::read(dir_b.join(PUBLICATION_MARKER)).unwrap();
+        assert!(txt_b.contains("您好"), "任务 B 规则须生效：{txt_b}");
+        // 任务 A 的失败进度：dir 指向 B 的目录，但从未取得制作身份（pid/batch 均 None）。
+        let bytes = fs::read(&input).unwrap();
+        let progress_a = BookProgress {
+            file: input.display().to_string(),
+            dir: Some(dir_b.clone()),
+            stage: BookStage::Failed,
+            input_size: bytes.len() as u64,
+            input_mtime: fs::metadata(&input)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            input_hash: fnv1a(&bytes),
+            ..BookProgress::default()
+        };
+        // 预检必须拒绝（旧实现返回 Owned——P0 复现）。
+        let session_a = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir: out_dir.clone(),
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![progress_a.clone()],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session_a);
+        assert_eq!(
+            audit[0].verdict,
+            ResumeDirVerdict::Rejected,
+            "无制作身份的会话不得判为 Owned：{:?}",
+            audit[0]
+        );
+        // 运行时同场景：B 的成品字节不变，A 另配新目录，拒绝须写明原因。
+        let job_a = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_a = run_controlled_with_hooks(
+            &job_a,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![progress_a],
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(reports_a[0].ok, "{}", reports_a[0].message);
+        assert!(
+            reports_a[0].message.contains("归属校验未通过"),
+            "拒绝接管须写明原因：{}",
+            reports_a[0].message
+        );
+        assert_eq!(
+            fs::read_to_string(dir_b.join("book.txt")).unwrap(),
+            txt_b,
+            "任务 B 的 book.txt 不得被改写"
+        );
+        assert_eq!(fs::read(dir_b.join("book.epub")).unwrap(), epub_b);
+        assert_eq!(fs::read(dir_b.join(PUBLICATION_MARKER)).unwrap(), marker_b);
+        // A 另配新目录制作成功。
+        assert!(out_dir.join("a-2").join("book.epub").is_file());
+    }
+
+    /// NG-129（三轮/P0 复现）：任务 B 成品的身份标记为**旧版兼容格式**（真实
+    /// book_id/input_hash/TXT/EPUB 摘要，但无 publication_id/batch_id），任务 A
+    /// 的失败进度**没有任何已验证摘要**——旧实现「双方都无 ID 走兼容路径 +
+    /// 条件式摘要比对被跳过」导致 A 接管并隔离改写 B 的成品。空手会话不得仅凭
+    /// 输入相同接管旧目录。
+    #[test]
+    fn resume_without_pid_and_hashes_cannot_take_over_legacy_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "a.txt");
+        let out_dir = tmp.path().join("out");
+        // 任务 B：不同规则（你好→您好）正常制作成功，拥有 out/a。
+        let mut rules_b = RuleLibrary::default();
+        rules_b.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
+            name: "任务B规则".into(),
+            pattern: "你好".into(),
+            replacement: Some("您好".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+        let job_b = BatchJob {
+            inputs: vec![input.clone()],
+            rules: rules_b,
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_b = run(&job_b, None, |_, _, _| {});
+        assert!(reports_b[0].ok, "{}", reports_b[0].message);
+        let dir_b = out_dir.join("a");
+        // 把 B 的身份标记改写为旧版兼容格式：保留真实摘要，去掉制作身份。
+        let id = publication_identity(&dir_b).unwrap();
+        write_publication_identity(&dir_b, &id.book_id, id.input_hash, &id.files).unwrap();
+        let legacy = publication_identity(&dir_b).unwrap();
+        assert!(
+            legacy.publication_id.is_none() && legacy.batch_id.is_none(),
+            "前置：已改为旧版兼容身份"
+        );
+        let txt_b = fs::read_to_string(dir_b.join("book.txt")).unwrap();
+        let epub_b = fs::read(dir_b.join("book.epub")).unwrap();
+        let report_b = fs::read(dir_b.join("report.json")).unwrap();
+        let marker_b = fs::read(dir_b.join(PUBLICATION_MARKER)).unwrap();
+        assert!(txt_b.contains("您好"), "任务 B 规则须生效：{txt_b}");
+        // 任务 A 的失败进度：无制作身份（pid=None）、无任何已验证摘要。
+        let bytes = fs::read(&input).unwrap();
+        let progress_a = BookProgress {
+            file: input.display().to_string(),
+            dir: Some(dir_b.clone()),
+            stage: BookStage::Failed,
+            input_size: bytes.len() as u64,
+            input_mtime: fs::metadata(&input)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            input_hash: fnv1a(&bytes),
+            ..BookProgress::default()
+        };
+        assert!(
+            progress_a.publish.verified_hashes.is_empty(),
+            "前置：空手会话（无已验证摘要）"
+        );
+        // 预检必须拒绝（旧实现返回 Owned——P0 复现）。
+        let session_a = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir: out_dir.clone(),
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![progress_a.clone()],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session_a);
+        assert_eq!(
+            audit[0].verdict,
+            ResumeDirVerdict::Rejected,
+            "空手会话不得判为 Owned：{:?}",
+            audit[0]
+        );
+        // 运行时同场景：B 的成品逐字节不变，不得产生 .corrupt-*，A 另配新目录。
+        let job_a = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_a = run_controlled_with_hooks(
+            &job_a,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![progress_a],
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(reports_a[0].ok, "{}", reports_a[0].message);
+        assert!(
+            reports_a[0].message.contains("归属校验未通过"),
+            "拒绝接管须写明原因：{}",
+            reports_a[0].message
+        );
+        assert_eq!(
+            fs::read_to_string(dir_b.join("book.txt")).unwrap(),
+            txt_b,
+            "任务 B 的 book.txt 不得被改写"
+        );
+        assert_eq!(fs::read(dir_b.join("book.epub")).unwrap(), epub_b);
+        assert_eq!(fs::read(dir_b.join("report.json")).unwrap(), report_b);
+        assert_eq!(fs::read(dir_b.join(PUBLICATION_MARKER)).unwrap(), marker_b);
+        assert!(
+            !dir_b.to_string_lossy().contains("corrupt")
+                && fs::read_dir(&dir_b).unwrap().all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("corrupt")),
+            "不得产生 .corrupt-* 隔离文件"
+        );
+        assert!(out_dir.join("a-2").join("book.epub").is_file());
+    }
+
+    /// NG-141（四轮/P0 复现）：身份组合矩阵第四格——**会话有制作 ID**（真实
+    /// 失败于 EPUB 阶段、仅 TXT 摘要）+ **旧版无 ID 目录**（他任务成品以
+    /// write_publication_identity 记录）仍被接管改写。穷尽匹配后该组合
+    /// (Some, None) 拒绝；矩阵其余三格（None+Some、异 ID、None+None 无证据）
+    /// 保持拒绝。A 的失败进度为真实运行产物（缺图失败），非手工伪造。
+    #[test]
+    fn session_with_pid_cannot_take_over_legacy_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        // 自造输入含图片引用但不提供 x.svg：A 将失败于 EPUB 阶段（真实失败进度）。
+        let input = in_dir.join("a.txt");
+        fs::write(&input, "第1章 起\n你好。\n![图](x.svg)\n").unwrap();
+        let out_dir = tmp.path().join("out");
+        // 任务 A：真实运行、缺图失败——已取得制作 ID 与 TXT 摘要。
+        let mut rules_a = RuleLibrary::default();
+        rules_a.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
+            name: "任务A规则".into(),
+            pattern: "你好".into(),
+            replacement: Some("您好".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+        let job_a = BatchJob {
+            inputs: vec![input.clone()],
+            rules: rules_a,
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        // 用持久化钩子捕获 A 的真实失败进度。
+        let progress_slot: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let slot = progress_slot.clone();
+        let persist = std::sync::Arc::new(move |books: &[BookProgress]| {
+            *slot.lock().unwrap() = books.to_vec();
+        });
+        let reports_a = run_controlled_with_hooks(
+            &job_a,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![],
+                persist: Some(persist),
+            },
+            |_, _, _| {},
+        );
+        assert!(!reports_a[0].ok, "缺图须失败：{}", reports_a[0].message);
+        let progress_a = progress_slot.lock().unwrap()[0].clone();
+        assert!(
+            progress_a.publish.publication_id.is_some(),
+            "前置：A 已取得制作 ID（真实失败进度）"
+        );
+        assert!(
+            progress_a.publish.verified_hashes.contains_key("book.txt")
+                && !progress_a.publish.verified_hashes.contains_key("book.epub"),
+            "前置：A 仅 TXT 摘要（EPUB 阶段失败）"
+        );
+        // 归档 A 的部分目录，补齐图片（审查场景：B 正常成书）。
+        let dir_a = out_dir.join("a");
+        let archive = tmp.path().join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        for entry in fs::read_dir(&dir_a).unwrap() {
+            let p = entry.unwrap().path();
+            let _ = fs::rename(&p, archive.join(p.file_name().unwrap()));
+        }
+        let _ = fs::remove_dir(&dir_a);
+        let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>";
+        fs::write(in_dir.join("x.svg"), svg).unwrap();
+        let mut rules_b = RuleLibrary::default();
+        rules_b.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
+            name: "任务B规则".into(),
+            pattern: "你好".into(),
+            replacement: Some("再见".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+        let job_b = BatchJob {
+            inputs: vec![input.clone()],
+            rules: rules_b,
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_b = run(&job_b, None, |_, _, _| {});
+        assert!(reports_b[0].ok, "{}", reports_b[0].message);
+        // 把 B 的身份标记改写为旧版兼容格式（真实摘要，无制作身份）。
+        let id = publication_identity(&dir_a).unwrap();
+        write_publication_identity(&dir_a, &id.book_id, id.input_hash, &id.files).unwrap();
+        let legacy = publication_identity(&dir_a).unwrap();
+        assert!(legacy.publication_id.is_none(), "前置：旧版兼容身份");
+        let txt_b = fs::read_to_string(dir_a.join("book.txt")).unwrap();
+        let epub_b = fs::read(dir_a.join("book.epub")).unwrap();
+        let marker_b = fs::read(dir_a.join(PUBLICATION_MARKER)).unwrap();
+        assert!(txt_b.contains("再见"), "任务 B 规则须生效：{txt_b}");
+        // 预检必须拒绝（旧实现返回 Owned——四轮 P0 复现）。
+        let session_a = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir: out_dir.clone(),
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![progress_a.clone()],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session_a);
+        assert_eq!(
+            audit[0].verdict,
+            ResumeDirVerdict::Rejected,
+            "有 ID 会话不得接管无 ID 旧目录：{:?}",
+            audit[0]
+        );
+        // 运行时同场景：B 成品逐字节不变，A 另配新目录。
+        let job_a2 = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_a2 = run_controlled_with_hooks(
+            &job_a2,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![progress_a],
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(reports_a2[0].ok, "{}", reports_a2[0].message);
+        assert!(
+            reports_a2[0].message.contains("归属校验未通过"),
+            "拒绝接管须写明原因：{}",
+            reports_a2[0].message
+        );
+        assert_eq!(
+            fs::read_to_string(dir_a.join("book.txt")).unwrap(),
+            txt_b,
+            "任务 B 的 book.txt 不得被改写"
+        );
+        assert_eq!(fs::read(dir_a.join("book.epub")).unwrap(), epub_b);
+        assert_eq!(fs::read(dir_a.join(PUBLICATION_MARKER)).unwrap(), marker_b);
+        assert!(
+            fs::read_dir(&dir_a).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("corrupt")),
+            "不得产生 .corrupt-* 隔离文件"
+        );
+        assert!(out_dir.join("a-2").join("book.epub").is_file());
+    }
+
+    /// NG-155/156（五轮/P0 复现）：**两个独立任务真实生成完全相同的 EPUB**（
+    /// 同书稿同配置——正常现象），目录身份切换为旧版兼容格式（双方无制作 ID）
+    /// 后，旧实现把「内容一致」当作归属证据授权可写恢复——任务 A 续跑隔离并
+    /// 改写了任务 B 的成品。内容一致 ≠ 任务归属：旧版目录只允许 Done 只读
+    /// 复用，任何可写恢复另配新目录。
+    #[test]
+    fn identical_epub_content_does_not_grant_write_access_to_legacy_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        // 含图输入（A/B 用同一份真实资源独立制作）。
+        let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>";
+        fs::write(in_dir.join("x.svg"), svg).unwrap();
+        let input = in_dir.join("a.txt");
+        fs::write(&input, "第1章 起\n见 ![图](x.svg)\n").unwrap();
+        let out_dir = tmp.path().join("out");
+        let job = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        // 任务 A 真实制作成功，捕获 EPUB 阶段进度（带 pid 与已验证摘要）。
+        let slot_a: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sa = slot_a.clone();
+        let persist_a = std::sync::Arc::new(move |b: &[BookProgress]| {
+            *sa.lock().unwrap() = b.to_vec();
+        });
+        let reports_a = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![],
+                persist: Some(persist_a),
+            },
+            |_, _, _| {},
+        );
+        assert!(reports_a[0].ok, "{}", reports_a[0].message);
+        let dir_a = out_dir.join("a");
+        let epub_a = fs::read(dir_a.join("book.epub")).unwrap();
+        // 归档 A 目录，任务 B 独立制作（相同输入/配置 → 字节级相同成品）。
+        let archive = tmp.path().join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        for e in fs::read_dir(&dir_a).unwrap() {
+            let p = e.unwrap().path();
+            let _ = fs::rename(&p, archive.join(p.file_name().unwrap()));
+        }
+        let _ = fs::remove_dir(&dir_a);
+        let slot_b: std::sync::Arc<std::sync::Mutex<Vec<BookProgress>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sb = slot_b.clone();
+        let persist_b = std::sync::Arc::new(move |b: &[BookProgress]| {
+            *sb.lock().unwrap() = b.to_vec();
+        });
+        let reports_b = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![],
+                persist: Some(persist_b),
+            },
+            |_, _, _| {},
+        );
+        assert!(reports_b[0].ok, "{}", reports_b[0].message);
+        let epub_b = fs::read(dir_a.join("book.epub")).unwrap();
+        assert_eq!(epub_a, epub_b, "前置：同书稿同配置生成字节级相同成品");
+        // 把 B 的身份标记与 B 的进度都切换为旧版兼容格式（真实摘要，无制作 ID）。
+        let id = publication_identity(&dir_a).unwrap();
+        write_publication_identity(&dir_a, &id.book_id, id.input_hash, &id.files).unwrap();
+        let progress_b = slot_b.lock().unwrap()[0].clone();
+        let mut legacy_progress = progress_b.clone();
+        legacy_progress.publish.publication_id = None;
+        legacy_progress.publish.batch_id = None;
+        // 模拟中断（可写恢复路径；Done 只读复用在测试末尾单独验证）。
+        legacy_progress.stage = BookStage::Failed;
+        let txt_b = fs::read_to_string(dir_a.join("book.txt")).unwrap();
+        let epub_b2 = fs::read(dir_a.join("book.epub")).unwrap();
+        let marker_b = fs::read(dir_a.join(PUBLICATION_MARKER)).unwrap();
+        // 预检必须拒绝（旧实现返回 Owned——五轮 P0 复现）。
+        let session = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir: out_dir.clone(),
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![legacy_progress.clone()],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session);
+        assert_eq!(
+            audit[0].verdict,
+            ResumeDirVerdict::Rejected,
+            "内容一致不判 Owned：{:?}",
+            audit[0]
+        );
+        // 运行时：B 的成品逐字节不变（旧实现隔离改写）。
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![legacy_progress.clone()],
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok, "{}", reports[0].message);
+        assert!(
+            reports[0].message.contains("归属校验未通过"),
+            "拒绝须写明原因：{}",
+            reports[0].message
+        );
+        assert_eq!(fs::read_to_string(dir_a.join("book.txt")).unwrap(), txt_b);
+        assert_eq!(fs::read(dir_a.join("book.epub")).unwrap(), epub_b2);
+        assert_eq!(fs::read(dir_a.join(PUBLICATION_MARKER)).unwrap(), marker_b);
+        assert!(
+            fs::read_dir(&dir_a).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("corrupt")),
+            "不得产生 .corrupt-* 隔离文件"
+        );
+        // Done 只读复用路径：LegacyVerified 允许完整验证复用（跳过重做）。
+        let mut done_progress = legacy_progress;
+        done_progress.stage = BookStage::Done;
+        let done_reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![done_progress],
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(done_reports[0].ok, "{}", done_reports[0].message);
+        assert_eq!(
+            fs::read(dir_a.join("book.epub")).unwrap(),
+            epub_b2,
+            "Done 只读复用不改写成"
+        );
+    }
+
+    /// NG-106（二轮）：门禁单元——会话无制作身份而目录已有归属 → 拒绝；
+    /// 双方都无身份（旧目录/旧会话）仍走产物摘要兼容路径。
+    #[test]
+    fn identity_gate_rejects_session_without_pid_on_owned_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        fs::create_dir_all(&dir).unwrap();
+        mark_output_dir(&dir).unwrap();
+        write_publication_identity_full(
+            &dir,
+            "书",
+            222,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            Some(999),
+            Some("batch-b"),
+            None,
+        )
+        .unwrap();
+        // 无身份会话 + 已归属目录 → 拒绝（P0 复现路径）。
+        assert!(
+            identity_gate(&dir, "书", 222, None, None).is_none(),
+            "会话从未取得制作身份，目录却已有他人归属——必须拒绝接管"
+        );
+        // 有身份会话 + 身份相符 → 通过。
+        assert!(identity_gate(&dir, "书", 222, Some(999), None).is_some());
+        // 有身份会话 + 身份不符 → 拒绝（既有语义）。
+        assert!(identity_gate(&dir, "书", 222, Some(42), None).is_none());
+        // NG-129（三轮）：双方都无身份（旧版兼容标记）→ 须有共同产物证据——
+        // 空手会话拒绝；持有与目录一致的已验证 EPUB 摘要才允许兼容接管。
+        let old = tmp.path().join("old");
+        fs::create_dir_all(&old).unwrap();
+        mark_output_dir(&old).unwrap();
+        let mut old_files = std::collections::BTreeMap::new();
+        old_files.insert("book.epub".to_owned(), 777u64);
+        write_publication_identity_full(
+            &old,
+            "书",
+            222,
+            &old_files,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            identity_gate(&old, "书", 222, None, None).is_none(),
+            "空手会话（无任何已验证摘要）不得接管旧目录（NG-129）"
+        );
+        assert!(
+            identity_gate(&old, "书", 222, None, Some(778)).is_none(),
+            "摘要与目录记录不一致不得接管"
+        );
+        assert!(
+            identity_gate(&old, "书", 222, None, Some(777)).is_some(),
+            "持有与目录一致的已验证摘要方可兼容接管"
+        );
     }
 
     /// NG-076/091：中断目录中混入他书 EPUB，续跑须按归属/内容识别，不接管、

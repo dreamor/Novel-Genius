@@ -11,6 +11,9 @@ use gpui::{
     UTF16Selection, Window, WrappedLine,
 };
 
+#[cfg(test)]
+use gpui::TestAppContext;
+
 const KEY_CONTEXT: &str = "NovelEditor";
 const FONT_SIZE: f32 = 15.0;
 const LINE_HEIGHT: f32 = 26.0;
@@ -240,6 +243,10 @@ impl ImeEdit<'_> {
     }
 }
 
+/// NG-119：shaped 行缓存键与条目（内容修订 + 换行宽度；`WrappedLine` 不可
+/// 克隆故用 Arc 共享）。
+type ShapedCache = Option<(u64, Pixels, std::sync::Arc<Vec<WrappedLine>>)>;
+
 pub struct MultiEditor {
     content: String,
     selected_range: Range<usize>,
@@ -257,6 +264,15 @@ pub struct MultiEditor {
     pub wrap_width: Pixels,
     /// 每次内容变化递增，供外部 observe 判断。
     pub revision: u64,
+    /// NG-119：shaped 行缓存（内容修订 + 换行宽度键控）——同帧的 paint、
+    /// 光标定位与鼠标事件多次 shape 复用同一份 Arc 行集。
+    shaped_cache: std::cell::RefCell<ShapedCache>,
+    /// NG-119：待光标跟随标志——内容变更（键入/选区替换）置位，下一帧
+    /// prepaint 在边界与行高重算后滚动到光标，set_offset 不被旧内容高度钳回。
+    scroll_pending: bool,
+    /// NG-119：实际重排版次数（缓存未命中），供缓存失效回归测试。
+    #[cfg(test)]
+    shape_misses: std::cell::Cell<usize>,
 }
 
 impl MultiEditor {
@@ -276,6 +292,10 @@ impl MultiEditor {
             is_selecting: false,
             wrap_width: px(600.),
             revision: 0,
+            shaped_cache: std::cell::RefCell::new(None),
+            scroll_pending: false,
+            #[cfg(test)]
+            shape_misses: std::cell::Cell::new(0),
         }
     }
     pub fn value(&self) -> &str {
@@ -329,7 +349,9 @@ impl MultiEditor {
     }
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revision += 1;
-        self.scroll_to_caret(window);
+        // NG-119：光标跟随延迟到下一帧 prepaint（边界与行高重算后）执行，
+        // 不再在布局重算前 set_offset 被旧内容高度钳回。
+        self.scroll_pending = true;
         window.notify_text_input_changed(&self.focus_handle);
         window.invalidate_character_coordinates();
         cx.notify();
@@ -416,12 +438,16 @@ impl MultiEditor {
         self.move_caret(byte, extend, window, cx);
     }
     /// 光标跟随滚动：光标移出可视区时调整滚动偏移，避免盲打。
-    fn scroll_to_caret(&mut self, window: &mut Window) {
-        let Some(bounds) = self.last_bounds else {
-            return;
-        };
+    /// NG-128（二轮）：光标目标滚动偏移（纯计算）——供 prepaint 在边界与行高
+    /// 重算后执行。视口高度与滚动范围取自 ScrollHandle（编辑器元素的布局高度
+    /// 是**全文高度**，不是视口）；GPUI 纵向偏移语义为 `[-max_offset, 0]`。
+    fn caret_scroll_target(&self, lines: &[WrappedLine]) -> Option<gpui::Point<Pixels>> {
+        let viewport_h = self.scroll.bounds().size.height;
+        if viewport_h <= px(0.) {
+            // 首帧前无可用视口（bounds 未布局），交由下一帧处理。
+            return None;
+        }
         let caret = self.selected_range.end.min(self.content.len());
-        let lines = self.shape(window);
         let (li, local) = self.line_of(caret);
         let lh = px(LINE_HEIGHT);
         let mut y = px(0.);
@@ -434,16 +460,20 @@ impl MultiEditor {
             }
             y += lh * (wl.wrap_boundaries.len() as f32 + 1.0);
         }
+        // 光标在视口内的内容坐标区间 [offset.y, offset.y + viewport_h]。
         let offset = self.scroll.offset();
-        let height = bounds.size.height;
+        let max = self.scroll.max_offset().y;
         let margin = lh;
-        if y < offset.y {
-            self.scroll
-                .set_offset(gpui::point(px(0.), (y - margin).max(px(0.))));
-        } else if y + lh > offset.y + height {
-            self.scroll
-                .set_offset(gpui::point(px(0.), y + lh - height + margin));
-        }
+        let target = if y + offset.y < px(0.) {
+            // 光标在视口上方：滚到光标行（留上边距）。
+            -(y - margin)
+        } else if y + lh + offset.y > viewport_h {
+            // 光标在视口下方：滚到光标行贴底（留下边距）。
+            -(y + lh + margin - viewport_h)
+        } else {
+            return None;
+        };
+        Some(gpui::point(px(0.), target.clamp(-max, px(0.))))
     }
     fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.push_undo();
@@ -566,7 +596,33 @@ impl MultiEditor {
     pub fn selection_text(&self) -> String {
         self.selected_string()
     }
+    /// 当前选区的字节区间（已排序）。供「选区内替换」按整章草稿全文坐标
+    /// 做结构保护（NG-109）。
+    pub fn selection_range(&self) -> Range<usize> {
+        self.selection_bounds()
+    }
+    /// 程序化设置选区（测试与定位用）：钳制到内容长度与字符边界，不改内容。
+    #[cfg(test)]
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let len = self.content.len();
+        let (start, end) = if range.start <= range.end {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+        let s = floor_boundary(&self.content, start.min(len));
+        let e = floor_boundary(&self.content, end.min(len));
+        self.selected_range = s..e;
+        cx.notify();
+    }
+    /// 草稿撤销（程序化/测试路径，与 Cmd+Z 同一实现）。
+    #[cfg(test)]
+    pub fn undo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_undo(&Undo, w, cx);
+    }
     /// 用给定文本替换当前选区（一次撤销快照）。供「选区内替换」按钮调用。
+    /// NG-119：无窗口上下文——置位待滚动标志，下一帧 prepaint 在行高重算后
+    /// 滚动到光标（与键入同一跟随语义）。
     pub fn replace_selection_with(&mut self, text: &str, cx: &mut Context<Self>) {
         let r = self.selection_bounds();
         self.push_undo();
@@ -576,6 +632,7 @@ impl MultiEditor {
         self.marked_range = None;
         self.before_mark = None;
         self.revision += 1;
+        self.scroll_pending = true;
         cx.notify();
     }
     fn on_copy(&mut self, _: &Copy, _w: &mut Window, cx: &mut Context<Self>) {
@@ -681,7 +738,15 @@ impl MultiEditor {
         self.is_selecting = true;
         self.changed(w, cx);
     }
-    fn shape(&self, w: &mut Window) -> Vec<WrappedLine> {
+    fn shape(&self, w: &mut Window) -> std::sync::Arc<Vec<WrappedLine>> {
+        // NG-119：键控缓存（内容修订 + 换行宽度）——paint、光标定位、鼠标事件
+        // 在同一内容版本上重复 shape 直接复用（Arc 共享，WrappedLine 不可克隆），
+        // 长章不再每键 O(全书) 重排版。
+        if let Some((rev, width, lines)) = self.shaped_cache.borrow().as_ref() {
+            if *rev == self.revision && *width == self.wrap_width {
+                return lines.clone();
+            }
+        }
         let run = TextRun {
             len: self.content.len().max(1),
             font: font(UI_FONT),
@@ -699,16 +764,28 @@ impl MultiEditor {
             len: text.len(),
             ..run
         };
-        w.text_system()
-            .shape_text(
-                text.into(),
-                px(FONT_SIZE),
-                &[run],
-                Some(self.wrap_width),
-                None,
-            )
-            .map(|v| v.into_vec())
-            .unwrap_or_default()
+        let lines = std::sync::Arc::new(
+            w.text_system()
+                .shape_text(
+                    text.into(),
+                    px(FONT_SIZE),
+                    &[run],
+                    Some(self.wrap_width),
+                    None,
+                )
+                .map(|v| v.into_vec())
+                .unwrap_or_default(),
+        );
+        *self.shaped_cache.borrow_mut() = Some((self.revision, self.wrap_width, lines.clone()));
+        #[cfg(test)]
+        self.shape_misses.set(self.shape_misses.get() + 1);
+        lines
+    }
+
+    /// NG-119：实际重排版次数（缓存未命中），供缓存失效回归测试。
+    #[cfg(test)]
+    pub(crate) fn shape_misses(&self) -> usize {
+        self.shape_misses.get()
     }
 }
 
@@ -832,7 +909,7 @@ impl EntityInputHandler for MultiEditor {
 }
 
 struct EditorPrepaint {
-    lines: Vec<WrappedLine>,
+    lines: std::sync::Arc<Vec<WrappedLine>>,
     bounds: Bounds<Pixels>,
 }
 struct EditorElement {
@@ -880,6 +957,17 @@ impl Element for EditorElement {
             this.wrap_width = bounds.size.width;
         });
         let lines = self.input.read(cx).shape(window);
+        // NG-119：内容变更后的光标跟随在此执行——边界与换行宽度已更新、
+        // shape 按新修订重算行高，set_offset 不再被旧内容高度钳回。
+        if self.input.read(cx).scroll_pending {
+            let lines = lines.clone();
+            self.input.update(cx, |this, _| {
+                this.scroll_pending = false;
+                if let Some(off) = this.caret_scroll_target(&lines) {
+                    this.scroll.set_offset(off);
+                }
+            });
+        }
         EditorPrepaint { lines, bounds }
     }
     fn paint(
@@ -1064,6 +1152,70 @@ mod tests {
         assert_eq!(byte_to_utf16(s, 3), 1);
         assert_eq!(prev_char(s, 4), 3);
         assert_eq!(next_char(s, 0), 3);
+    }
+
+    /// NG-128（二轮，审查实测）：长章光标跟随滚动——光标位于长文末尾时，
+    /// 滚动偏移须离开顶部（GPUI 纵向偏移为负值；旧实现停在 0）。
+    #[gpui::test]
+    fn caret_at_end_of_long_content_scrolls(cx: &mut TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| MultiEditor::new("甲\n".repeat(260), cx));
+        cx.run_until_parked();
+        // 在末尾输入一个字符（光标跟随路径：changed → prepaint 滚动）。
+        editor.update_in(cx, |e, w, cx| e.insert("乙", w, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            editor.update(cx, |_, cx| cx.notify());
+            window.refresh();
+        });
+        cx.run_until_parked();
+        editor.update(cx, |e, _| {
+            let max = e.scroll.max_offset().y;
+            assert!(max > px(0.), "长文须可滚动（max={max:?}）");
+            assert!(
+                e.scroll.offset().y < px(0.),
+                "光标在末尾时须向下滚动（offset={:?}）",
+                e.scroll.offset().y
+            );
+        });
+    }
+
+    /// NG-119：shaped 行缓存键控失效——同版本重复 shape 全部命中缓存；
+    /// 换行宽度或内容修订变化才重排版（长章键入摊销 O(1)）。
+    #[gpui::test]
+    fn shape_cache_hits_within_revision_and_invalidates_on_change(cx: &mut TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|_, cx| MultiEditor::new("甲乙丙丁".into(), cx));
+        cx.run_until_parked();
+        // 初始帧 request_layout/prepaint 各自 shape（换行宽度在 prepaint 更新后
+        // 键变化，两次未命中）——以当前计数为基线。
+        let before = editor.update(cx, |e, _| e.shape_misses());
+        editor.update_in(cx, |e, w, _| {
+            let _ = e.shape(w);
+            let _ = e.shape(w);
+            let _ = e.shape(w);
+        });
+        editor.update(cx, |e, _| {
+            assert_eq!(
+                e.shape_misses(),
+                before,
+                "同版本重复 shape 须全部命中缓存（不产生新的重排版）"
+            );
+        });
+        // 换行宽度变化：重排版。
+        editor.update_in(cx, |e, w, _| {
+            e.wrap_width = px(400.);
+            let _ = e.shape(w);
+        });
+        editor.update(cx, |e, _| {
+            assert_eq!(e.shape_misses(), before + 1, "换行宽度变化须重排版");
+        });
+        // 内容修订（set_value 递增 revision）：重排版。
+        editor.update(cx, |e, cx| e.set_value("甲乙丙丁戊".into(), cx));
+        editor.update_in(cx, |e, w, _| {
+            let _ = e.shape(w);
+        });
+        editor.update(cx, |e, _| {
+            assert!(e.shape_misses() >= before + 2, "内容修订须重排版");
+        });
     }
 
     /// 无头 IME 状态载体：与 MultiEditor 共用同一 ImeEdit 状态机。

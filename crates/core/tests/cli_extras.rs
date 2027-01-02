@@ -400,6 +400,7 @@ fn rich_project(src: &Path) -> (OwnedBook, RuleLibrary, Plan) {
     let book = OwnedBook::from_text(text, "书名", None, None).unwrap();
     let rules = RuleLibrary {
         rules: vec![RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
             name: "自定义".into(),
             pattern: "甲".into(),
             replacement: Some("乙".into()),
@@ -858,6 +859,7 @@ fn save_project_remove_keeps_regex_rules() {
     let book = OwnedBook::from_text("第1章 甲\n正文甲\n", "书", None, None).unwrap();
     let mut rules = RuleLibrary::default();
     rules.rules.push(RuleEntry {
+        id: novel_genius_core::rulelib::fresh_rule_id(),
         name: "用户正则".into(),
         pattern: "甲".into(),
         replacement: Some("乙".into()),

@@ -308,6 +308,14 @@ impl AppView {
         if s == e {
             return;
         }
+        // NG-115：选区须属于当前视图版本——正文修改后旧坐标失效，提示重选
+        // 而不是静默复制错位内容。
+        if !self.read_selection_current() {
+            self.read_anchor = None;
+            self.read_sel = None;
+            self.report("正文已修改，选区已失效，请重新选择", cx);
+            return;
+        }
         let Some(c) = self.active().and_then(|bk| bk.chapters.get(self.selected)) else {
             return;
         };
@@ -577,30 +585,32 @@ impl AppView {
             .unwrap_or_else(|e| e.to_string());
         cx.notify();
     }
-    /// 打开规则编辑器：index=None 新建；Some(i) 编辑第 i 条。
-    pub(super) fn open_rule_editor(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
-        self.rule_editor.edit_index = index;
+    /// 打开规则编辑器：id=None 新建；Some(id) 编辑该 ID 的规则（NG-107 稳定
+    /// 身份——列表重排/增删不影响目标定位）。
+    pub(super) fn open_rule_editor(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
+        self.rule_editor.edit_id = id;
         self.rule_editor.open = true;
-        let (name, pattern, repl, mode, group) = match index.and_then(|i| self.rules.rules.get(i)) {
-            Some(r) => (
-                r.name.clone(),
-                r.pattern.clone(),
-                r.replacement.clone().unwrap_or_default(),
-                match &r.replacement {
-                    None => 0,
-                    Some(s) if s.is_empty() => 2,
-                    Some(_) => 1,
-                },
-                r.group.clone(),
-            ),
-            None => (
-                String::new(),
-                String::new(),
-                String::new(),
-                1,
-                self.rule_editor.group_filter.clone(),
-            ),
-        };
+        let (name, pattern, repl, mode, group) =
+            match id.and_then(|id| self.rules.rules.iter().find(|r| r.id == id)) {
+                Some(r) => (
+                    r.name.clone(),
+                    r.pattern.clone(),
+                    r.replacement.clone().unwrap_or_default(),
+                    match &r.replacement {
+                        None => 0,
+                        Some(s) if s.is_empty() => 2,
+                        Some(_) => 1,
+                    },
+                    r.group.clone(),
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    1,
+                    self.rule_editor.group_filter.clone(),
+                ),
+            };
         self.rule_editor.edit_mode = mode;
         self.rule_editor
             .name
@@ -644,6 +654,10 @@ impl AppView {
                 self.rules = lib;
                 self.rule_page = 0;
                 self.rule_editor.conflicts.clear();
+                // NG-107：整库替换使旧编辑会话失效——旧目标 ID 已随旧库消失，
+                // 保存须另存为新规则而不是覆盖新库的任意条目。
+                self.rule_editor.open = false;
+                self.rule_editor.edit_id = None;
                 self.settings_changed(cx);
                 self.report(format!("已切换到规则方案「{name}」"), cx);
             }
@@ -683,6 +697,7 @@ impl AppView {
             return;
         }
         let mut entry = core::rulelib::RuleEntry {
+            id: 0,
             name,
             pattern,
             replacement,
@@ -691,8 +706,20 @@ impl AppView {
             group: self.rule_editor.group.read(cx).value().trim().to_owned(),
         };
         let mut revoked = false;
-        match self.rule_editor.edit_index {
-            Some(i) if i < self.rules.rules.len() => {
+        // NG-107：按稳定 ID 定位编辑目标。目标已被删除或规则库被整库替换时
+        // 拒绝原位覆盖，另存为新规则并提示——绝不写到下标碰巧指向的其他规则上。
+        let lost_target = self.rule_editor.edit_id.is_some()
+            && !self
+                .rules
+                .rules
+                .iter()
+                .any(|r| r.id == self.rule_editor.edit_id.unwrap_or(0));
+        match self
+            .rule_editor
+            .edit_id
+            .and_then(|id| self.rules.rules.iter().position(|r| r.id == id))
+        {
+            Some(i) => {
                 let old = &self.rules.rules[i];
                 // P0-04：仅改名/分组保留原授权；表达式或替换内容变化即收回，
                 // 防止编辑后的规则继承旧的执行授权。
@@ -701,9 +728,11 @@ impl AppView {
                 revoked = old.enabled && !unchanged;
                 entry.enabled = old.enabled && unchanged;
                 entry.legacy = old.legacy;
+                entry.id = old.id;
                 self.rules.rules[i] = entry;
             }
             _ => {
+                entry.id = core::rulelib::fresh_rule_id();
                 self.rules.rules.push(entry);
                 self.rule_page = (self.rules.rules.len() - 1) / 8;
             }
@@ -713,6 +742,8 @@ impl AppView {
         self.report(
             if revoked {
                 "规则内容已修改，原启用授权已收回，请复核后重新启用"
+            } else if lost_target {
+                "原规则已不存在（规则库已被替换），已另存为新规则"
             } else {
                 "规则已保存；启用后才会参与整理"
             },
@@ -736,6 +767,8 @@ impl AppView {
         };
         copy.name = format!("{} 副本", copy.name);
         copy.enabled = false;
+        // NG-107：副本换新 ID——与原规则身份不同，编辑会话不会互相错认。
+        copy.id = core::rulelib::fresh_rule_id();
         self.rules.rules.insert(i + 1, copy);
         self.settings_changed(cx);
         self.report("已复制规则（副本默认关闭）", cx);
@@ -928,22 +961,40 @@ impl AppView {
                     return;
                 }
                 let index = match resume_after {
-                    Some((ch, range)) => match v
-                        .search
-                        .matches
-                        .iter()
-                        .position(|m| (m.chapter, m.range.start) >= (ch, range.end))
-                    {
-                        Some(i) => i,
-                        None => {
-                            // NG-085：锚点之后无命中，停在最后一处并提示，不回绕首处。
-                            v.report("已到最后一处匹配", cx);
-                            v.search.matches.len() - 1
+                    Some((ch, range)) => {
+                        // NG-135（三轮）：定位即排除刚替换插入区间内的命中（含
+                        // 零宽幻影命中）——界面显示的就是下一次替换的目标，
+                        // 「替换当前」不再在点击内临时改道。
+                        let at_inserted = |m: &core::search::SearchMatch| {
+                            m.chapter == ch
+                                && m.range.start >= range.start
+                                && m.range.start <= range.end
+                                && (m.range.start < range.end || m.range.is_empty())
+                        };
+                        match v.search.matches.iter().position(|m| {
+                            (m.chapter, m.range.start) >= (ch, range.end) && !at_inserted(m)
+                        }) {
+                            Some(i) => i,
+                            None => {
+                                // NG-085：锚点之后无命中，停在最后一处并提示，不回绕首处。
+                                // NG-148（四轮）：置穷尽态——末次下标可能指向锚点
+                                // 之前的旧命中（「已到最后一处」提示会被 jump 的
+                                // 定位状态覆盖），穷尽态下「替换当前」拒绝执行，
+                                // 防止回绕历史位置重复插入（混合零宽实测）。
+                                v.report("已到最后一处匹配，替换完成", cx);
+                                v.search.exhausted = true;
+                                v.search.matches.len().saturating_sub(1)
+                            }
                         }
-                    },
+                    }
                     None => 0,
                 };
                 v.jump_to_match(index, cx);
+                // NG-123（二轮）：本次定位来自查找/替换后的自动续查（程序定位），
+                // jump_to_match 置位的用户焦点在此复位（单一复位点）——用户手动
+                // 定位的命中「替换当前」只提示跳过（NG-123），自动定位的即显示
+                // 即目标（NG-135）。
+                v.search.user_focus = false;
             },
         );
     }
@@ -971,6 +1022,8 @@ impl AppView {
         let total = self.search.matches.len();
         self.search.index = i;
         self.search.page = i / 8;
+        // NG-123（二轮）：用户手动定位命中——后续「替换当前」只针对此命中。
+        self.search.user_focus = true;
         self.select(chapter, cx);
         // 按命中前行数定位；近似落地后由布局精确校正（§6.1）。
         if let Some(book) = self.active() {
@@ -990,6 +1043,8 @@ impl AppView {
         if self.search.matches.is_empty() {
             return;
         }
+        // NG-148（四轮）：用户导航重建定位（脱离穷尽态）。
+        self.search.exhausted = false;
         let n = (self.search.index + 1) % self.search.matches.len();
         self.jump_to_match(n, cx);
     }
@@ -997,13 +1052,21 @@ impl AppView {
         if self.search.matches.is_empty() {
             return;
         }
+        // NG-148（四轮）：用户导航重建定位（脱离穷尽态）。
+        self.search.exhausted = false;
         let n = (self.search.index + self.search.matches.len() - 1) % self.search.matches.len();
         self.jump_to_match(n, cx);
     }
     pub(super) fn jump_to_match_index(&mut self, i: usize, cx: &mut Context<Self>) {
+        // NG-148（四轮）：用户导航重建定位（脱离穷尽态）。
+        self.search.exhausted = false;
         self.jump_to_match(i, cx);
     }
     /// 选区内替换（报告 4.1）：仅对编辑器当前选中文本应用查找→替换。
+    /// NG-109/D02：与全部替换/单处替换同一结构保护口径——保护区按整章草稿
+    /// 全文坐标计算（只扫选区子串无法判断 `a.png` 是否在图片引用内），命中
+    /// 必须完全落在选区内且不与图片路径/URL/HTML 重叠。仍走编辑器草稿一次
+    /// 性替换（单步撤销，不提交 Document）。
     pub(super) fn replace_selection(&mut self, cx: &mut Context<Self>) {
         if !self.edit_mode {
             self.report("请先进入章内编辑并选中要替换的文本", cx);
@@ -1019,34 +1082,85 @@ impl AppView {
             Some(self.replace_field.read(cx).value()),
             self.use_regex,
         );
-        match r.and_then(|rule| rule.compile()?.apply(&sel)) {
-            Ok(text) => {
+        let result = {
+            let e = self.editor.read(cx);
+            r.and_then(|rule| rule.compile()).and_then(|rule| {
+                core::search::replace_in_selection(e.value(), &rule, e.selection_range())
+            })
+        };
+        match result {
+            Ok(rep) if rep.count > 0 => {
+                let text = rep.text;
                 self.editor
                     .update(cx, |e, cx| e.replace_selection_with(&text, cx));
-                self.report("已替换选区（可撤销）", cx);
+                self.report(
+                    format!("已替换选区 {} 处（可撤销；受保护结构已跳过）", rep.count),
+                    cx,
+                );
             }
+            Ok(_) => self.report("选区内无可替换命中（受保护结构内的命中已跳过）", cx),
             Err(e) => self.report(e.to_string(), cx),
         }
     }
     /// 替换当前命中（与全部替换同一模板语义），提交后刷新命中并停在下一处。
+    /// NG-135（三轮）：**修改目标必须与当前界面展示的目标一致**——自动续查
+    /// 的定位已在 find_inner 排除刚替换插入区间内的幻影命中（显示即目标），
+    /// 本函数绝不在点击内临时改道修改另一处。
     pub(super) fn replace_current(&mut self, cx: &mut Context<Self>) {
         if !self.idle() {
+            return;
+        }
+        // NG-148（四轮）：穷尽态拒绝替换——查找会话已到末尾，防止回绕锚点
+        // 之前的旧命中重复插入；用户导航/重新查找后重建定位方可继续。
+        if self.search.exhausted {
+            self.report("替换已完成；如需继续请按 F3/上下处导航或重新查找", cx);
             return;
         }
         let Some(m) = self.search.matches.get(self.search.index).cloned() else {
             return;
         };
         // NG-102：当前命中落在最近一次替换实际插入的区间内（末处替换重新引入查询词）
-        // 时停止替换，避免对刚插入的内容反复展开；区间之前的真实命中仍可正常替换。
-        // 零宽命中（前瞻/后顾/行首尾）停在插入结束边界时同样停止——再替换会在同一
+        // 时跳过，避免对刚插入的内容反复展开；区间之前的真实命中仍可正常替换。
+        // 零宽命中（前瞻/后顾/行首尾）停在插入结束边界时同样跳过——再替换会在同一
         // 逻辑位置不断插入文本无限扩写；区间之后真正的 consuming 命中仍可继续。
         if let Some((ch, start, end)) = self.search.replace_frontier {
-            if m.chapter == ch
-                && m.range.start >= start
-                && m.range.start <= end
-                && (m.range.start < end || m.range.is_empty())
-            {
-                self.report("已到最后一处匹配，替换完成", cx);
+            let at_frontier = |m: &core::search::SearchMatch| {
+                m.chapter == ch
+                    && m.range.start >= start
+                    && m.range.start <= end
+                    && (m.range.start < end || m.range.is_empty())
+            };
+            if at_frontier(&m) {
+                // NG-123（二轮）：用户手动定位的命中不得被自动改道——提示跳过，
+                // 绝不无提示修改另一处正文（审查实测：选中第 1 章命中却改了第 2 章）。
+                if self.search.user_focus {
+                    self.report(
+                        "当前命中位于刚替换插入的内容内，为避免反复展开已跳过；如需继续请重新查找或选择后续命中",
+                        cx,
+                    );
+                    return;
+                }
+                // NG-135（三轮）：程序自动路径同样**不在点击内改道**——只定位
+                // 显示下一处非幻影命中（由用户确认后再次点击替换），无后续才
+                // 报完成。find_inner 的自动定位已排除插入区间命中，此为防御层。
+                let next = self
+                    .search
+                    .matches
+                    .iter()
+                    .enumerate()
+                    .skip(self.search.index + 1)
+                    .find(|(_, mm)| !at_frontier(mm))
+                    .map(|(i, _)| i);
+                match next {
+                    Some(i) => {
+                        self.jump_to_match(i, cx);
+                        self.report("已跳过刚替换的位置，定位到下一处", cx);
+                    }
+                    None => {
+                        self.report("已到最后一处匹配，替换完成", cx);
+                    }
+                }
+                // 幻影命中不替换：本轮只定位/报完成，绝不在点击内改道修改。
                 return;
             }
         }
@@ -1460,6 +1574,19 @@ impl AppView {
             self.report("文档已变化，未提交旧快照", cx);
             return;
         }
+        // NG-133（三轮）：结构损坏的整理结果不得提交进权威 Document——旧实现
+        // 提示异常后仍直接污染书稿，用户随后「仅导出当前书稿」会用默认空方案
+        // 绕过 publish 门禁产出无图成品。修正规则/词对后重试。
+        if result.report.structure_violations > 0 {
+            self.report(
+                format!(
+                    "结构校验未通过：图片/链接结构变化 {} 处，已拒绝提交；请修正规则/词对后重试",
+                    result.report.structure_violations
+                ),
+                cx,
+            );
+            return;
+        }
         let lines = result.report.detail_lines();
         if let Some(dir) = &output {
             self.export.last_epub = Some(dir.join("book.epub"));
@@ -1817,6 +1944,7 @@ mod tests {
         // 未启用规则的内容变化不影响指纹：仍视为「刚执行过相同方案」（NG-009）。
         let mut tweaked = rules.clone();
         tweaked.rules.push(core::rulelib::RuleEntry {
+            id: core::rulelib::fresh_rule_id(),
             name: "停用规则".into(),
             pattern: "甲".into(),
             replacement: Some("乙".into()),

@@ -61,9 +61,7 @@ actions!(
         Cut,
         Paste,
         Undo,
-        Redo,
-        Confirm,
-        Cancel
+        Redo
     ]
 );
 
@@ -82,8 +80,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, ctx),
         KeyBinding::new("shift-home", SelectHome, ctx),
         KeyBinding::new("shift-end", SelectEnd, ctx),
-        KeyBinding::new("enter", Confirm, ctx),
-        KeyBinding::new("escape", Cancel, ctx),
+        // NG-127（二轮）：不再绑定 enter→Confirm——Action 分派会消费按键并
+        // 停止传播，使根节点 capture 阶段的「查找框 Enter 执行查找」不可达
+        //（审查在正式键位注册下实测失败）。单行过滤已由 first_line 保证，
+        // Enter 交由根节点全局处理；组字中 Enter 由 IME 层消费。
+        // NG-138（三轮）：escape 同理不再绑定 Cancel——组字取消/选区收起改由
+        // on_key_down 原生处理（有实际状态才消费，否则传播给根节点）。
+        // KeyBinding::new("escape", Cancel, ctx) 已移除。
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -240,6 +243,12 @@ impl Field {
     /// 程序化设置文本：只保留第一行，光标置于末尾；内容有变化才 `cx.notify()`。
     pub fn set_value(&mut self, value: String, cx: &mut Context<Self>) {
         let value = first_line(&value);
+        // NG-122（二轮）：绑定即重置编辑会话——**先清空撤销历史再判断同值**。
+        // 同值字段属于不同文档（换书后两个作者都是「乙」），旧实现提前返回
+        // 保留了上一本书的撤销栈，对 B 字段 Cmd+Z 会把 A 的旧值带回并经
+        // observe 写入 B 的 Document（审查实测）。
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         if value == self.content && self.marked_range.is_none() {
             return;
         }
@@ -249,9 +258,6 @@ impl Field {
         let len = self.content.len();
         self.selected_range = len..len;
         self.scroll_offset = px(0.);
-        // 程序化同步不属于用户编辑：清空本地撤销历史。
-        self.undo_stack.clear();
-        self.redo_stack.clear();
         cx.notify();
     }
 
@@ -557,13 +563,6 @@ impl Field {
         cx.stop_propagation();
     }
 
-    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        // 单行输入框：Enter 不插入换行；IME 组合中则视为上屏。
-        if self.marked_range.is_some() {
-            self.unmark_text(window, cx);
-        }
-    }
-
     fn cancel_mark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((content, selection)) = self.before_mark.take() {
             self.content = content;
@@ -573,13 +572,34 @@ impl Field {
         }
     }
 
-    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+    /// NG-149（四轮）：当前是否有实际选区（非折叠）——根节点全局 Escape
+    /// 优先级判断用（组字取消 > 选区收起 > 工作区清除查找/确认状态）。
+    pub fn has_selection(&self) -> bool {
+        self.selected_range.start != self.selected_range.end
+    }
+
+    /// NG-138（三轮）：Escape 的原生按键处理（替代 escape→Cancel 绑定——
+    /// Action 分派会消费按键并停止传播，使根节点「清除查找结果/关闭确认」
+    /// 不可达）。优先级：IME 组字 → 取消组字；输入框有实际选区 → 收起选区；
+    /// 其余 → 不消费，交给工作区全局处理。
+    fn on_escape_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape" {
+            return;
+        }
         if self.marked_range.is_some() {
             self.cancel_mark(window, cx);
-        } else {
+            cx.stop_propagation();
+        } else if self.selected_range.start != self.selected_range.end {
             self.selected_range = self.selected_range.end..self.selected_range.end;
             cx.notify();
+            cx.stop_propagation();
         }
+        // 无组字且无选区：不停止传播——Escape 冒泡到根节点全局处理。
     }
 }
 
@@ -1065,9 +1085,9 @@ impl Render for Field {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
-            .on_action(cx.listener(Self::on_confirm))
-            .on_action(cx.listener(Self::on_cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            // NG-138（三轮）：Escape 走原生按键（组字/选区才消费，否则传播）。
+            .on_key_down(cx.listener(Self::on_escape_key))
             .child(FieldTextElement {
                 input: cx.entity(),
                 focus_handle: self.focus_handle.clone(),

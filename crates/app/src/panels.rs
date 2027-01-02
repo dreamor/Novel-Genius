@@ -42,7 +42,9 @@ pub(super) fn note(text: impl Into<String>) -> gpui::Div {
         .child(text.into())
 }
 
-fn pill(label: &'static str, active: bool) -> gpui::Div {
+/// NG-118/D06：选中态只做视觉呈现（active 配色），可用性由调用方决定——
+/// 与 [`clickable`] 的 enabled 参数语义解耦，分组筛选 chip 恒可点击。
+pub(super) fn pill(label: impl Into<String>, active: bool) -> gpui::Div {
     div()
         .px_2()
         .h(px(30.))
@@ -58,7 +60,7 @@ fn pill(label: &'static str, active: bool) -> gpui::Div {
         .border_color(rgb(if active { 0xbad2c8 } else { BORDER }))
         .bg(rgb(if active { SELECTED } else { SURFACE }))
         .text_color(rgb(if active { ACCENT } else { TEXT }))
-        .child(label)
+        .child(label.into())
 }
 
 // 禁用时不注册监听器；使用完整点击，避免拖动和滚动时误触。

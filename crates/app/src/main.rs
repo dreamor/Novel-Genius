@@ -9,6 +9,7 @@ mod export_panel;
 mod field;
 mod panels;
 mod preview;
+mod recovery;
 mod review;
 mod rules;
 mod state;
@@ -164,6 +165,17 @@ struct AppView {
     /// 位置为 (绝对逻辑行下标, 行内字节偏移)；支持拖选跨行/跨段。
     read_anchor: Option<(usize, usize)>,
     read_sel: Option<((usize, usize), (usize, usize))>,
+    /// NG-121（二轮）：选区所属的视图版本（文档会话, 文档修订, 是否原书视图,
+    /// 是否有预览）——无操作 refresh 不再吞选区；修订漂移、视图切换或**切换书籍**
+    /// （会话递增，两书修订可以相同）才失效。
+    read_sel_revision: Option<(u64, u64, bool, bool, u64)>,
+    /// NG-151（四轮）：预览内容修订计数——预览内部「拒绝此处/恢复此处/跳过
+    /// 本章」会改变预览正文但不改变文档修订与四个视图字段；选区版本键须含
+    /// 该计数（预览正文变化即失效旧选区坐标）。
+    preview_rev: u64,
+    /// NG-121（二轮）：文档会话计数——每次打开（含换书）递增。选区版本键
+    /// 的一部分：同一会话内的 revision 相同不等于同一本书。
+    document_session: u64,
     /// 左键拖选进行中（松开即止）。
     read_selecting: bool,
     /// 审核/审阅命中定位高亮：(章下标, 正文绝对字节范围)；切章/改稿即清除。
@@ -289,7 +301,7 @@ impl AppView {
                 search: rule_search,
                 search_text: String::new(),
                 open: false,
-                edit_index: None,
+                edit_id: None,
                 edit_mode: 1,
                 name: rule_name,
                 pattern: rule_pattern,
@@ -328,6 +340,9 @@ impl AppView {
                 confirm_run: false,
                 resume_config: None,
                 resume_books: Vec::new(),
+                resume_audit: Vec::new(),
+                resume_audit_pending: false,
+                resume_audit_sequence: 0,
                 session_save_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 font_warning: None,
                 expanded_preview: None,
@@ -337,6 +352,9 @@ impl AppView {
             reading_page: 0,
             read_anchor: None,
             read_sel: None,
+            read_sel_revision: None,
+            document_session: 0,
+            preview_rev: 0,
             read_selecting: false,
             audit_focus: None,
             image_list: Vec::new(),
@@ -603,6 +621,18 @@ impl AppView {
                     self.audit_focus = None;
                     self.processing.term_hits.clear();
                     self.processing.term_hit_page = 0;
+                    // NG-153（四轮）：审阅命中计数一并失效——与完整 refresh 路径
+                    // 同口径（旧实现只清列表不清计数，规则面板仍显示旧命中数）。
+                    self.processing.review_count = None;
+                    // NG-121（二轮）：阅读选区/锚点同样绑定旧坐标——正文缩短后
+                    // 行内偏移可能越界（GPUI 高亮断言崩溃路径），提交时一并清理。
+                    self.read_anchor = None;
+                    self.read_sel = None;
+                    self.read_sel_revision = None;
+                    self.read_selecting = false;
+                    // NG-137（三轮）：正文提交后统计/告警/目录过滤同步刷新——
+                    // 字数、空章告警不得沿用旧值（快照保存/切章提交同一入口）。
+                    self.refresh_stats(cx);
                     // 手工编辑入处理历史（Phase 2：完整记录手工编辑）。
                     self.record_processing(
                         "手工编辑",
@@ -689,6 +719,108 @@ impl AppView {
     }
     /// 窗口坐标 → 阅读区 (绝对逻辑行, 行内字节偏移)；按真实行边界与软换行
     ///  shaping 命中，支持任意字符选取（报告 §6.1）。越界时钳到首/末行。
+    /// NG-121（二轮）：登记当前阅读选区所属的视图版本
+    /// （文档会话, 文档修订, 原书视图, 预览存在）。refresh 据此判断选区是否
+    /// 仍有效——无操作刷新不再吞选区；换书/修订漂移/视图切换即失效。
+    /// NG-150（四轮）：高亮端点分段消解（纯函数，可单测）——把所有区间端点
+    /// 排序去重形成小区间，每个小区间取覆盖它的最高优先级样式。与按起点
+    /// 贪心裁剪的区别：阅读选区落在查找范围内时，选区段保留自己的样式，
+    /// 查找范围被切分为前后两段（0..3 查找、3..6 选区、6..12 查找）。
+    /// NG-165（五轮）：扫描线消解，O(n log n)（区间已按起点有序时接近 O(n)）。
+    /// 事件（位置, 起点/终点, 优先级, 样式索引）按位置排序；维护当前活动区间的
+    /// 最高优先级样式，逐小区间输出。替代端点分段×全表扫描的 O(n²)——
+    /// 单行 8,000 个查找命中时旧实现单次消解 88 ms（超过完整帧预算）。
+    pub(crate) fn resolve_highlights(
+        tagged: Vec<(std::ops::Range<usize>, u8, gpui::HighlightStyle)>,
+    ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+        if tagged.len() <= 1 {
+            // 快速路径：0/1 个区间直接返回。
+            return tagged.into_iter().map(|(r, _, s)| (r, s)).collect();
+        }
+        // 事件表：(位置, 是否起点, 优先级, 区间序)。区间样式按序存表。
+        let styles: Vec<gpui::HighlightStyle> = tagged.iter().map(|(_, _, s)| *s).collect();
+        let mut events: Vec<(usize, bool, u8, usize)> = Vec::with_capacity(tagged.len() * 2);
+        for (idx, (r, p, _)) in tagged.iter().enumerate() {
+            events.push((r.start, true, *p, idx));
+            events.push((r.end, false, *p, idx));
+        }
+        // 排序键：位置 → 起点事件先于终点事件（零长区间不产生独立段；
+        // 同位置的终点先处理可让紧邻区间正确衔接）。
+        events.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut out: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+        // 活动区间：优先级 → 计数（多重），最高优先级样式索引。
+        let mut active: std::collections::BTreeMap<u8, (usize, usize)> =
+            std::collections::BTreeMap::new(); // (计数, 样式表索引)
+        let mut pos = events[0].0;
+        let mut last_style: Option<(u8, usize)> = None;
+        for (e, is_start, p, idx) in events {
+            if e > pos {
+                // 输出 [pos, e) 段的当前最高优先级样式（与上段相同则延长）。
+                if let Some((&top, _)) = active.iter().next_back() {
+                    let style_idx = active[&top].1;
+                    match &last_style {
+                        Some((lp, lidx)) if *lp == top && *lidx == style_idx => {
+                            // 与上一段同样式同来源：延长上一段。
+                            if let Some(last) = out.last_mut() {
+                                last.0.end = e;
+                            }
+                        }
+                        _ => {
+                            out.push((pos..e, styles[style_idx]));
+                            last_style = Some((top, style_idx));
+                        }
+                    }
+                } else {
+                    last_style = None;
+                }
+                pos = e;
+            }
+            let entry = active.entry(p).or_insert((0, idx));
+            if is_start {
+                entry.0 += 1;
+                // 同优先级多个区间：保留首个样式（先注册）。
+                if entry.0 == 1 {
+                    entry.1 = idx;
+                }
+            } else {
+                entry.0 -= 1;
+                if entry.0 == 0 {
+                    active.remove(&p);
+                }
+            }
+        }
+        out
+    }
+
+    fn stamp_read_selection(&mut self) {
+        self.read_sel_revision = self.loaded.as_ref().map(|l| {
+            (
+                self.document_session,
+                l.doc.revision(),
+                self.show_original,
+                self.preview.is_some(),
+                // NG-151（四轮）：预览正文修订计入版本键。
+                self.preview_rev,
+            )
+        });
+    }
+
+    /// NG-121（二轮）：阅读选区是否仍属于当前视图版本
+    /// （会话/修订漂移/视图切换即失效）。
+    fn read_selection_current(&self) -> bool {
+        let view = self.loaded.as_ref().map(|l| {
+            (
+                self.document_session,
+                l.doc.revision(),
+                self.show_original,
+                self.preview.is_some(),
+                // NG-151（四轮）：预览正文修订计入版本键。
+                self.preview_rev,
+            )
+        });
+        self.read_sel.is_some() && self.read_sel_revision == view
+    }
+
     fn read_position_at(
         &self,
         pos: gpui::Point<gpui::Pixels>,
@@ -785,15 +917,6 @@ impl AppView {
                 f.sync_value(doc.author.as_deref().unwrap_or_default(), cx)
             });
         }
-        // 先取共享快照（已确认书稿为 O(1) Arc；预览书稿才克隆），
-        // 结束对 self 的借用，再重置计数并后台计算。
-        let snapshot: std::sync::Arc<OwnedBook> = match &self.preview {
-            Some(p) if !self.show_original => p.next.clone(),
-            _ => match &self.loaded {
-                Some(l) => l.doc.snapshot(),
-                None => return,
-            },
-        };
         self.issue_page = 0;
         self.invalidate_search();
         self.processing.review_count = None;
@@ -801,12 +924,43 @@ impl AppView {
         self.processing.term_hit_page = 0;
         self.audit.clear_results();
         self.audit_focus = None;
-        // 文档变化后章节下标可能位移，清空多选避免误删；阅读区选区同样失效。
+        // 文档变化后章节下标可能位移，清空多选避免误删；阅读区选区绑定视图
+        // 版本（NG-121）：无操作 refresh（统计/分页刷新）不再吞选区，
+        // 换书（会话变化）、修订漂移或原书/预览视图切换才失效。
         self.selected_set.clear();
-        self.read_anchor = None;
-        self.read_sel = None;
+        let read_sel_view = self.loaded.as_ref().map(|l| {
+            (
+                self.document_session,
+                l.doc.revision(),
+                self.show_original,
+                self.preview.is_some(),
+                // NG-151（四轮）：预览正文修订计入版本键。
+                self.preview_rev,
+            )
+        });
+        if self.read_sel_revision != read_sel_view {
+            self.read_anchor = None;
+            self.read_sel = None;
+            self.read_sel_revision = None;
+        }
         // 全书统计扫描移入后台：序号守卫丢弃过期结果，不置 busy，
         // 导航/编辑不被 O(全书字符) 的统计阻塞。标题/作者字段已在上面同步。
+        // NG-137（三轮）：统计刷新抽为 refresh_stats——refresh 与 commit_draft
+        // 共用（正文提交后字数/告警/目录过滤同步更新）。
+        self.refresh_stats(cx);
+        self.select(self.selected, cx);
+    }
+
+    /// NG-137（三轮）：全书统计后台刷新（序号守卫丢弃过期结果）。
+    fn refresh_stats(&mut self, cx: &mut Context<Self>) {
+        // 先取共享快照（已确认书稿为 O(1) Arc；预览书稿才克隆）。
+        let snapshot: std::sync::Arc<OwnedBook> = match &self.preview {
+            Some(p) if !self.show_original => p.next.clone(),
+            _ => match &self.loaded {
+                Some(l) => l.doc.snapshot(),
+                None => return,
+            },
+        };
         self.stats_sequence += 1;
         let seq = self.stats_sequence;
         let task = cx
@@ -825,7 +979,6 @@ impl AppView {
             });
         })
         .detach();
-        self.select(self.selected, cx);
     }
 
     /// 所有长操作在后台执行。工作期间隐藏可变操作，保持调用快照和原文的对应关系。
@@ -1107,6 +1260,21 @@ impl AppView {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window);
+            // NG-164（五轮）：Escape 让路判断覆盖**实际聚焦的查找/替换框**——
+            // 旧实现只查查找框：替换框聚焦且有选区/组字时全局 Escape 仍抢先
+            // 清除查找结果，输入框选区未收起（组字/选区 > 工作区全局操作）。
+            let replace_focused = self
+                .replace_field
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let field_holds_escape = (search_focused || replace_focused)
+                && ((search_focused
+                    && (self.search_field.read(cx).composing()
+                        || self.search_field.read(cx).has_selection()))
+                    || (replace_focused
+                        && (self.replace_field.read(cx).composing()
+                            || self.replace_field.read(cx).has_selection())));
             let handled = match (key, modifiers.shift) {
                 ("f3", false) if self.edit_mode || !self.search.matches.is_empty() => {
                     // NG-032：编辑中按 F3 先提交草稿再重新查找定位（find 内部
@@ -1126,11 +1294,19 @@ impl AppView {
                     }
                     true
                 }
-                ("escape", _) if self.rerun_prompt.is_some() => {
+                // NG-138（三轮）：输入法组字优先——Escape 先交给聚焦输入框取消
+                // 组字，不清除查找结果/确认状态（组字中不处理全局 Escape）。
+                // NG-149（四轮）：聚焦查找框**有实际选区**时同样让路——第一
+                // 次 Escape 收起选区（Field 冒泡处理），第二次才清除查找/确认。
+                ("escape", _) if !field_holds_escape && self.rerun_prompt.is_some() => {
                     self.cancel_rerun(cx);
                     true
                 }
-                ("escape", _) if !self.search.matches.is_empty() && !self.edit_mode => {
+                ("escape", _)
+                    if !field_holds_escape
+                        && !self.search.matches.is_empty()
+                        && !self.edit_mode =>
+                {
                     self.invalidate_search();
                     cx.notify();
                     true
@@ -1644,7 +1820,12 @@ impl Render for AppView {
             let pages = total_lines.div_ceil(READING_PAGE_LINES);
             let page = self.reading_page.min(pages.saturating_sub(1));
             let skip = page * READING_PAGE_LINES;
-            let read_sel = self.read_sel;
+            // NG-121（二轮）：渲染守卫——过期选区（版本不符）不进入高亮构建；
+            // 坐标级防线在行内钳制（见下方 sel_range）。
+            let read_sel = self
+                .read_selection_current()
+                .then_some(self.read_sel)
+                .flatten();
             let mut offset: usize = c.body.split_inclusive('\n').take(skip).map(str::len).sum();
             let pager = (pages > 1).then(|| {
                 div()
@@ -1692,6 +1873,8 @@ impl Render for AppView {
                         if let Some(p) = v.read_position_at(e.position, window) {
                             if let Some(a) = v.read_anchor {
                                 v.read_sel = Some((a.min(p), a.max(p)));
+                                // NG-115：拖选扩展保持视图版本登记。
+                                v.stamp_read_selection();
                                 cx.notify();
                             }
                         }
@@ -1749,18 +1932,40 @@ impl Render for AppView {
                             let line_start = offset;
                             offset += raw.len();
                             // 字符级选区在本行的字节范围（报告 §6.1）。
+                            // NG-121（二轮）：坐标级防线——过期选区可能超出
+                            // 当前行长度或落在多字节字符中间（审查实测触发
+                            // GPUI text.rs is_char_boundary 断言）；钳制到
+                            // 行内字符边界，绝不把越界区间交给高亮构建。
                             let sel_range = read_sel.and_then(|(s, e)| {
                                 if s == e || idx < s.0 || idx > e.0 {
                                     return None;
                                 }
-                                let a = if idx == s.0 { s.1 } else { 0 };
-                                let b = if idx == e.0 { e.1 } else { line.len() };
+                                let floor_boundary = |mut p: usize| {
+                                    p = p.min(line.len());
+                                    while p > 0 && !line.is_char_boundary(p) {
+                                        p -= 1;
+                                    }
+                                    p
+                                };
+                                let a = floor_boundary(if idx == s.0 { s.1 } else { 0 });
+                                let b = floor_boundary(
+                                    if idx == e.0 { e.1 } else { line.len() }.max(a),
+                                );
                                 (a < b).then_some((a, b))
                             });
-                            let mut hs = Vec::new();
+                            // NG-140（三轮）：多种高亮（阅读选区/审核定位/查找
+                            // 命中）统一排序并消解重叠——GPUI 文本 run 构造依赖
+                            // 区间有序且互不重叠；重叠时按确定优先级裁剪：
+                            // 阅读选区 > 审核定位 > 查找命中。
+                            let mut tagged: Vec<(
+                                std::ops::Range<usize>,
+                                u8,
+                                gpui::HighlightStyle,
+                            )> = Vec::new();
                             if let Some((a, b)) = sel_range {
-                                hs.push((
+                                tagged.push((
                                     a..b,
+                                    3,
                                     gpui::HighlightStyle {
                                         background_color: Some(rgb(0xd6e9e3).into()),
                                         ..Default::default()
@@ -1771,8 +1976,9 @@ impl Render for AppView {
                                 let s = r.start.max(line_start);
                                 let e = r.end.min(line_start + line.len());
                                 if s < e {
-                                    hs.push((
+                                    tagged.push((
                                         s - line_start..e - line_start,
+                                        2,
                                         gpui::HighlightStyle {
                                             background_color: Some(rgb(0xf0a8a0).into()),
                                             ..Default::default()
@@ -1784,8 +1990,9 @@ impl Render for AppView {
                                 let s = range.start.max(line_start);
                                 let e = range.end.min(line_start + line.len());
                                 if s < e {
-                                    hs.push((
+                                    tagged.push((
                                         s - line_start..e - line_start,
+                                        1,
                                         gpui::HighlightStyle {
                                             background_color: Some(
                                                 rgb(if *current { 0xf0b45c } else { 0xf5e0b0 })
@@ -1796,6 +2003,12 @@ impl Render for AppView {
                                     ));
                                 }
                             }
+                            tagged.sort_by_key(|(r, p, _)| (r.start, std::cmp::Reverse(*p)));
+                            // NG-150（四轮）：端点分段消解——对每个小区间选取
+                            // 覆盖它的**最高优先级**样式（旧实现按起点贪心裁剪，
+                            // 阅读选区落在查找范围内时被整段丢弃，与声明的
+                            // 优先级不符）。
+                            let hs = Self::resolve_highlights(tagged);
                             let base = div()
                                 .id(("line", line_start))
                                 .flex_shrink_0()
@@ -1821,6 +2034,8 @@ impl Render for AppView {
                                                 v.read_anchor = Some(p);
                                                 v.read_sel = Some((p, p));
                                             }
+                                            // NG-115：选区登记所属视图版本。
+                                            v.stamp_read_selection();
                                             v.read_selecting = true;
                                             cx.notify();
                                         }

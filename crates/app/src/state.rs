@@ -146,10 +146,25 @@ impl TaskState {
     }
 }
 
+/// 打开来源（NG-108）：保存与资源行为按来源决定，不靠文件名前缀猜测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentOrigin {
+    /// TXT 导入：尚无项目存档，Cmd/Ctrl+S 走「另存项目」。
+    ImportedText,
+    /// 正式项目（含可移植 .ngproj）：Cmd/Ctrl+S 直接覆盖保存原项目。
+    FormalProject,
+    /// 自动恢复存档（recovery.ngproj / recovery-*.ngproj）：不是正式保存，
+    /// Cmd/Ctrl+S 走「另存为正式项目」，绝不覆盖恢复副本。
+    RecoverySnapshot,
+}
+
 pub(crate) struct Loaded {
     pub(crate) doc: Document,
     pub(crate) source: Option<PathBuf>,
-    pub(crate) from_project: bool,
+    pub(crate) origin: DocumentOrigin,
+    /// NG-147（四轮）：打开来源为恢复存档时记录其路径——该文件可能是用户
+    /// 唯一可用的书稿版本，未正式另存前受删除/清理保护。
+    pub(crate) recovery_source: Option<PathBuf>,
     pub(crate) meta: text::EncodingMeta,
     pub(crate) newline: text::Newline,
     pub(crate) recovery: Recovery,
@@ -170,6 +185,14 @@ pub(crate) struct SearchState {
     /// 插入的内容反复展开（NG-102）；区间之前的真实命中仍可正常替换。
     /// 重新查找/失效时清空。
     pub replace_frontier: Option<(usize, usize, usize)>,
+    /// NG-148（四轮）：查找会话已穷尽——锚点之后无合法命中（含全部为幻影
+    /// 命中）时置位；「替换当前」在穷尽态拒绝（防止回绕历史命中重复插入）。
+    /// 用户导航（F3/上一处/下一处/命中列表）或重新查找时重建定位。
+    pub exhausted: bool,
+    /// NG-123（二轮）：当前命中是否由用户手动定位（命中列表点击/上下处导航）。
+    /// 用户定位的命中不得被自动续查改道——「替换当前」只修改用户选中的目标；
+    /// 仅程序自动定位（查找/替换后的续查）允许跳过幻影命中继续替换（NG-116）。
+    pub user_focus: bool,
 }
 
 impl SearchState {
@@ -183,9 +206,12 @@ impl SearchState {
             last_text: String::new(),
             revision: None,
             replace_frontier: None,
+            user_focus: false,
+            exhausted: false,
         }
     }
     /// 查询/正则开关变化、文档修订后调用：旧命中立即失效。
+    /// 查找失效、位置锚与上一次替换插入区间（NG-102/NG-085）。
     pub fn invalidate(&mut self) {
         self.match_count = None;
         self.matches.clear();
@@ -193,6 +219,10 @@ impl SearchState {
         self.page = 0;
         self.revision = None;
         self.replace_frontier = None;
+        // NG-123（二轮）：新查找自动定位，非用户手动选中的命中。
+        self.user_focus = false;
+        // NG-148（四轮）：失效即重建会话（穷尽态复位）。
+        self.exhausted = false;
     }
 }
 
@@ -315,8 +345,10 @@ pub(crate) struct RuleEditorState {
     pub search: Entity<Field>,
     pub search_text: String,
     pub open: bool,
-    /// Some(i)=编辑第 i 条；None=新建。
-    pub edit_index: Option<usize>,
+    /// NG-107：正在编辑的规则（Some=编辑该 ID 的规则；None=新建）。按稳定 ID
+    /// 定位编辑目标——移动/删除/复制规则不再使会话指向别的规则；整库替换
+    /// （导入/切换方案/打开项目）时由调用方置 None 失效会话。
+    pub edit_id: Option<u64>,
     /// 0=仅审阅 1=替换 2=删除。
     pub edit_mode: u8,
     pub name: Entity<Field>,
@@ -417,6 +449,15 @@ pub(crate) struct BatchState {
     pub resume_config: Option<core::batch::BatchConfig>,
     /// 续跑专用：会话保存的逐书进度（Done 跳过，其余沿用同一输出目录续跑）。
     pub resume_books: Vec<core::batch::BookProgress>,
+    /// NG-106：续跑目录归属预检结果——确认面板展示拒收原因，拒收条目在运行前
+    /// 重置为新目录；核心运行时门禁仍是最终强制（双保险）。
+    pub resume_audit: Vec<core::batch::ResumeDirAudit>,
+    /// NG-106（二轮）：预检进行中标志——确认面板的运行按钮在预检完成前
+    /// 不可用，消除「预检未返回、用户已开跑」的时间窗口。
+    pub resume_audit_pending: bool,
+    /// NG-130（三轮）：预检请求序号——取消/重新发起/切换批次时递增，旧回调
+    /// 的结果直接丢弃（防止预检 A 迟到把 pending 置 false 而 B 仍在运行）。
+    pub resume_audit_sequence: u64,
     /// NG-058：会话保存失败标志（后台钩子置位），面板持续警告续跑可能不可用。
     pub session_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// R11：字体内嵌启用但读取失败的告警（面板持续展示，不被运行状态覆盖）。

@@ -6,6 +6,7 @@ use crate::{
     Error, Result,
 };
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedChapter {
@@ -54,6 +55,21 @@ pub enum SplitMode {
     UseLineAsTitle,
 }
 
+/// NG-111：结构锁区间——图片引用整体（`![alt](path)` 全段）与白名单成对强调
+/// 标签整体，与排版引擎（preset/format.rs 的结构锁）同一口径。分章/切分点
+/// 不得落在锁区间内部，否则引用语法被拆到两章致图片失效。
+fn structural_locks(text: &str) -> Vec<Range<usize>> {
+    let mut locks = crate::epub::image_ref_ranges(text);
+    locks.extend(crate::epub::paired_tag_ranges(text));
+    locks.sort_by_key(|r| r.start);
+    locks
+}
+
+/// 位置是否严格位于某个锁区间内部（在锁起止边界上不算）。
+fn in_locked_range(locks: &[Range<usize>], pos: usize) -> bool {
+    locks.iter().any(|r| pos > r.start && pos < r.end)
+}
+
 /// 按字数均分时的切分边界模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LengthSplitMode {
@@ -69,7 +85,9 @@ pub enum LengthSplitMode {
 }
 
 /// 把文本切成不重叠、完整覆盖的单元（行/段落/句子），供均分累积。
-fn split_units(text: &str, mode: LengthSplitMode) -> Vec<&str> {
+/// `locks` 为结构锁区间（NG-111）：句界落在锁内部（如 alt 含「！」的图片
+/// 引用、成对强调标签内的句读）时不切，继续累积到锁外句界。
+fn split_units<'a>(text: &'a str, mode: LengthSplitMode, locks: &[Range<usize>]) -> Vec<&'a str> {
     match mode {
         LengthSplitMode::Lines => text.split_inclusive('\n').collect(),
         LengthSplitMode::Paragraphs => {
@@ -110,8 +128,12 @@ fn split_units(text: &str, mode: LengthSplitMode) -> Vec<&str> {
                             break;
                         }
                     }
-                    units.push(&text[start..end]);
-                    start = end;
+                    // NG-111：句界在结构锁内部不切（图片引用/成对标签），
+                    // 保证分章不切断结构——整段引用随下一句界一起成章。
+                    if !in_locked_range(locks, end) {
+                        units.push(&text[start..end]);
+                        start = end;
+                    }
                 }
             }
             if start < text.len() {
@@ -220,17 +242,39 @@ impl OwnedBook {
             }
         }
         let mut chapters: Vec<OwnedChapter> = Vec::new();
+        // NG-111：结构锁（图片引用/成对标签）——句界与严格字数切点避让，
+        // 分章绝不切断结构（行/段落模式单元不跨行，天然不切）。
+        let locks = structural_locks(text);
         if mode == LengthSplitMode::Strict {
             // 严格字数上限：按字符计数硬切（保证字符边界），不依赖任何边界。
+            // NG-111：切点落在结构锁内部时推迟到锁结束边界——宁超字数
+            // 不切断图片引用/成对标签。
             let mut start = 0;
             let mut n = 0usize;
-            for (i, _) in text.char_indices() {
-                if n == max_chars {
-                    chapters.push(segment(chapters.len() + 1, text[start..i].to_owned()));
-                    start = i;
+            let mut it = text.char_indices().peekable();
+            while let Some((i, c)) = it.next() {
+                n += 1;
+                if n >= max_chars {
+                    let mut cut = i + c.len_utf8();
+                    if let Some(end) = locks
+                        .iter()
+                        .find(|r| cut > r.start && cut < r.end)
+                        .map(|r| r.end)
+                    {
+                        cut = end;
+                        // 锁内剩余字符属于刚切出的段落，跳过不计入新段。
+                        while let Some(&(j, _)) = it.peek() {
+                            if j < cut {
+                                it.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    chapters.push(segment(chapters.len() + 1, text[start..cut].to_owned()));
+                    start = cut;
                     n = 0;
                 }
-                n += 1;
             }
             if start < text.len() || chapters.is_empty() {
                 chapters.push(segment(chapters.len() + 1, text[start..].to_owned()));
@@ -238,7 +282,7 @@ impl OwnedBook {
         } else {
             let mut cur = String::new();
             let mut count = 0usize;
-            for unit in split_units(text, mode) {
+            for unit in split_units(text, mode, &locks) {
                 let n = unit.chars().count();
                 if count > 0 && count + n > max_chars {
                     chapters.push(segment(chapters.len() + 1, std::mem::take(&mut cur)));
@@ -545,6 +589,13 @@ impl OwnedBook {
         if require_line_start && body_offset > 0 && c.body.as_bytes()[body_offset - 1] != b'\n' {
             return Err(Error::Book("切分点须在行首".into()));
         }
+        // NG-111：切分点落在图片引用/成对强调标签内部会拆散结构致图片失效——
+        // 拒绝并提示，请移到结构之外再切。
+        if in_locked_range(&structural_locks(&c.body), body_offset) {
+            return Err(Error::Book(
+                "切分点位于图片引用或强调标签内部，请移到结构之外".into(),
+            ));
+        }
         let rest = c.body[body_offset..].to_owned();
         let first_line = rest.lines().next().unwrap_or("").trim().to_owned();
         let use_line_as_title = mode == SplitMode::UseLineAsTitle && !first_line.is_empty();
@@ -725,6 +776,66 @@ mod tests {
         assert_eq!(b.chapters.len(), 4);
         let b = OwnedBook::split_by_length_with_mode(&long, "书", None, 30, Lines).unwrap();
         assert_eq!(b.chapters.len(), 1);
+    }
+
+    /// NG-111：分章不得切断图片引用与成对强调标签——句界与严格字数切点
+    /// 避让结构锁（模式 × 字数矩阵），全部文本仍逐字保留。
+    #[test]
+    fn split_by_length_never_cuts_image_ref() {
+        use LengthSplitMode::*;
+        let text = "甲。![乙！](b.png)丙。\n丁。<em>戊。</em>己。庚。\n";
+        for mode in [Lines, Paragraphs, Sentences, Strict] {
+            for max_chars in [2usize, 3, 5, 7, 11] {
+                let b = OwnedBook::split_by_length_with_mode(text, "书", None, max_chars, mode)
+                    .unwrap();
+                assert_eq!(
+                    b.to_text(),
+                    text,
+                    "{mode:?}/{max_chars}：全部文本须逐字保留"
+                );
+                for probe in ["![乙！](b.png)", "<em>戊。</em>"] {
+                    let whole = b.chapters.iter().filter(|c| c.body.contains(probe)).count();
+                    assert_eq!(
+                        whole, 1,
+                        "{mode:?}/{max_chars}：结构不得被切到两章：{probe}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// NG-111：alt 含全角感叹号的图片引用不会被句界分章切断。
+    #[test]
+    fn split_sentences_alt_punctuation_keeps_ref_intact() {
+        let text = "第一句。![好看！](图.png)第二句。第三句。";
+        let b =
+            OwnedBook::split_by_length_with_mode(text, "书", None, 4, LengthSplitMode::Sentences)
+                .unwrap();
+        for c in &b.chapters {
+            assert!(
+                !c.body.contains("](图") || c.body.contains("![好看！](图.png)"),
+                "不得只留引用残片：{}",
+                c.body
+            );
+        }
+        let whole = b
+            .chapters
+            .iter()
+            .filter(|c| c.body.contains("![好看！](图.png)"))
+            .count();
+        assert_eq!(whole, 1, "引用必须完整落在同一章");
+    }
+
+    /// NG-111：光标切分点落在图片引用/成对标签内部时拒绝，结构边界上可切。
+    #[test]
+    fn split_at_cursor_inside_structure_rejected() {
+        let mut b = OwnedBook::from_text("第1章\n![图](p.png)乙\n", "书", None, None).unwrap();
+        let mid = "![图](p".len();
+        assert!(b.split_at_cursor(0, mid).is_err(), "锁内部切分须拒绝");
+        let end = "![图](p.png)".len();
+        b.split_at_cursor(0, end).unwrap();
+        assert_eq!(b.chapters[0].body, "![图](p.png)");
+        assert_eq!(b.chapters[1].body, "乙\n");
     }
 
     #[test]

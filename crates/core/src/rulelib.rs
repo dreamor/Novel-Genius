@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleEntry {
+    /// 稳定规则 ID（NG-107）：移动/删除/复制/整库替换后仍能定位编辑目标。
+    /// 0=未分配（旧 JSON 缺省），加载时由 [`RuleLibrary::ensure_rule_ids`] 补齐。
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     pub pattern: String,
     /// None=仅审阅；Some("")=删除；Some(s)=替换。
@@ -20,6 +24,19 @@ pub struct RuleEntry {
     /// 用户分组标签（空=未分组）；仅用于组织与过滤，不影响执行。
     #[serde(default)]
     pub group: String,
+}
+
+/// 规则 ID 分配器：0 保留为「未分配」，从 1 起单调递增。进程内唯一；
+/// 跨进程靠存档加载时 [`RuleLibrary::ensure_rule_ids`] 抬高水位避免冲突。
+static NEXT_RULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 分配新的规则 ID。
+pub fn fresh_rule_id() -> u64 {
+    NEXT_RULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn reserve_rule_ids_above(max: u64) {
+    NEXT_RULE_ID.fetch_max(max + 1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +57,7 @@ impl From<Rule> for RuleEntry {
             Mode::Replace => rule.replacement,
         };
         Self {
+            id: fresh_rule_id(),
             name: rule.name,
             pattern: rule.pattern,
             replacement,
@@ -103,6 +121,23 @@ impl RuleLibrary {
             r.enabled = false;
         }
     }
+    /// NG-107：补齐缺失（id=0）与重复的规则 ID 并抬高分配器水位，返回修正
+    /// 条数。旧 JSON / 规则方案 / .ngproj 加载后调用，镜像章节 ID 的迁移模式
+    /// （[`crate::model::OwnedBook::ensure_ids`]）。
+    pub fn ensure_rule_ids(&mut self) -> usize {
+        let mut fixed = 0;
+        let mut seen = std::collections::HashSet::new();
+        for r in &mut self.rules {
+            if r.id != 0 && seen.insert(r.id) {
+                reserve_rule_ids_above(r.id);
+            } else {
+                r.id = fresh_rule_id();
+                seen.insert(r.id);
+                fixed += 1;
+            }
+        }
+        fixed
+    }
     pub fn to_pipeline(&self) -> (Pipeline, Vec<String>) {
         // NG-040：用户规则管线启用逐规则结构保护——字面删除与正则编辑凡落在
         // 图片路径/URL/HTML 内一律跳过，避免用户规则破坏图片引用/链接/标签。
@@ -130,6 +165,9 @@ impl RuleLibrary {
     pub fn from_json(s: &str) -> Result<Self> {
         let mut rules: Self = serde_json::from_str(s)
             .map_err(|e| Error::Book(format!("规则库 JSON 解析失败: {e}")))?;
+        // NG-107：导入的旧 JSON 缺 id 字段（serde 缺省 0）——补齐稳定 ID，
+        // 手工编辑造成的重复 ID 也一并重派。
+        rules.ensure_rule_ids();
         rules.disable_all();
         Ok(rules)
     }
@@ -196,7 +234,11 @@ pub fn load_rule_profile(name: &str) -> Result<RuleLibrary> {
     let dir = rule_profiles_dir().ok_or_else(|| Error::Book("无法确定配置目录".into()))?;
     let path = dir.join(format!("{}.json", sanitize_profile_name(name)?));
     let s = std::fs::read_to_string(&path)?;
-    serde_json::from_str(&s).map_err(|e| Error::Book(format!("规则方案 JSON 无效: {e}")))
+    let mut rules: RuleLibrary =
+        serde_json::from_str(&s).map_err(|e| Error::Book(format!("规则方案 JSON 无效: {e}")))?;
+    // NG-107：旧方案文件缺 id 字段时补齐稳定 ID。
+    rules.ensure_rule_ids();
+    Ok(rules)
 }
 
 /// 删除规则方案。
@@ -219,6 +261,58 @@ mod tests {
         ] {
             assert!(sanitize_profile_name(bad).is_err(), "{bad}");
         }
+    }
+
+    /// NG-107：内置/构造的规则持有非零且不重复的稳定 ID；JSON 往返保留 ID。
+    #[test]
+    fn rule_ids_unique_nonzero_and_json_roundtrip() {
+        let lib = RuleLibrary::with_builtin();
+        let ids: Vec<u64> = lib.rules.iter().map(|r| r.id).collect();
+        assert!(ids.iter().all(|&i| i != 0), "内置规则 ID 不得为 0");
+        let mut seen = std::collections::HashSet::new();
+        assert!(ids.iter().all(|i| seen.insert(*i)), "内置规则 ID 不得重复");
+        let restored = RuleLibrary::from_json(&lib.to_json().unwrap()).unwrap();
+        assert_eq!(
+            restored.rules.iter().map(|r| r.id).collect::<Vec<_>>(),
+            ids,
+            "JSON 往返必须保留 ID"
+        );
+    }
+
+    /// NG-107：旧版 JSON 无 id 字段——加载时补齐（serde 缺省 0 → 重派）。
+    #[test]
+    fn legacy_json_without_ids_gets_ids_on_load() {
+        let mut lib = RuleLibrary::default();
+        lib.rules
+            .push(RuleEntry::from(Rule::replace("a", "甲", "乙")));
+        lib.rules.push(RuleEntry::from(Rule::delete("d", "丙")));
+        let json = lib.to_json().unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for r in v["rules"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("id");
+        }
+        let restored = RuleLibrary::from_json(&v.to_string()).unwrap();
+        assert!(restored.rules.iter().all(|r| r.id != 0));
+        assert_ne!(restored.rules[0].id, restored.rules[1].id);
+    }
+
+    /// NG-107：手工编辑 JSON 造成重复 ID——加载时重派避免身份错认。
+    #[test]
+    fn duplicate_ids_in_json_reassigned() {
+        let mut lib = RuleLibrary::default();
+        lib.rules
+            .push(RuleEntry::from(Rule::replace("a", "甲", "乙")));
+        lib.rules
+            .push(RuleEntry::from(Rule::replace("b", "丙", "丁")));
+        let json = lib.to_json().unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let dup = v["rules"][0]["id"].clone();
+        v["rules"][1]["id"] = dup;
+        let restored = RuleLibrary::from_json(&v.to_string()).unwrap();
+        assert_ne!(
+            restored.rules[0].id, restored.rules[1].id,
+            "重复 ID 加载后必须重派"
+        );
     }
 
     #[test]

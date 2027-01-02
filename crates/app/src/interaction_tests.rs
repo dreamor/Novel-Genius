@@ -581,6 +581,91 @@ fn batch_resume_requires_confirmation_before_running(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-106：续跑确认阶段展示目录归属预检的拒收原因——他任务目录在运行前即被
+/// 识别并报告，不再静默换目录；拒收条目由 batch_run 重置，不交给核心接管。
+#[gpui::test]
+fn batch_resume_confirm_lists_rejected_output_dirs(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let in_dir = tmp.path().join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let input = in_dir.join("书.txt");
+    std::fs::write(&input, "第1章 开始\n你好世界\n").unwrap();
+    let bytes = std::fs::read(&input).unwrap();
+    let input_hash = core::batch::hash_bytes(&bytes);
+    let mtime = std::fs::metadata(&input)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // 他任务目录：完整标记（书籍/输入版本相符）但任务身份与会话不符。
+    let out_dir = tmp.path().join("out");
+    let foreign = out_dir.join("书");
+    std::fs::create_dir_all(&foreign).unwrap();
+    core::batch::mark_output_dir(&foreign).unwrap();
+    let empty: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    core::batch::write_publication_identity_full(
+        &foreign,
+        &input.display().to_string(),
+        input_hash,
+        &empty,
+        &empty,
+        &empty,
+        Some(999),
+        Some("batch-other"),
+        None,
+    )
+    .unwrap();
+    let cfg = core::project::config_dir().expect("临时 HOME 已设置");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let session = core::batch::BatchSession {
+        inputs: vec![input.clone()],
+        out_dir,
+        recursive: false,
+        reports: vec![],
+        config: None,
+        books: vec![core::batch::BookProgress {
+            file: input.display().to_string(),
+            dir: Some(foreign),
+            stage: core::batch::BookStage::Failed,
+            input_size: bytes.len() as u64,
+            input_mtime: mtime,
+            input_hash,
+            publish: core::workflow::PublishSnapshot {
+                publication_id: Some(42),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        finished: false,
+    };
+    std::fs::write(
+        cfg.join("batch-session.json"),
+        serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    view.update(cx, |v, cx| v.batch_resume(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.batch.confirm_run, "续跑须先确认");
+        let rejected: Vec<&core::batch::ResumeDirAudit> = v
+            .batch
+            .resume_audit
+            .iter()
+            .filter(|a| a.verdict == core::batch::ResumeDirVerdict::Rejected)
+            .collect();
+        assert_eq!(rejected.len(), 1, "预检须识别他任务目录");
+        assert!(
+            rejected[0].reason.contains("制作任务身份"),
+            "原因须点明任务身份不符：{}",
+            rejected[0].reason
+        );
+    });
+}
+
 /// NG-055/056：续跑确认展示保存配置摘要；返回修改清除续跑待执行状态。
 #[gpui::test]
 fn resume_confirm_shows_saved_config_and_cancel_clears(cx: &mut TestAppContext) {
@@ -589,6 +674,7 @@ fn resume_confirm_shows_saved_config_and_cancel_clears(cx: &mut TestAppContext) 
     std::fs::create_dir_all(&cfg_dir).unwrap();
     let mut rules = novel_genius_core::rulelib::RuleLibrary::default();
     rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+        id: novel_genius_core::rulelib::fresh_rule_id(),
         name: "旧规则".into(),
         pattern: "广告".into(),
         replacement: Some("".into()),
@@ -735,6 +821,1297 @@ fn embed_font_false_survives_reload(cx: &mut TestAppContext) {
     });
 }
 
+/// NG-118/D06：分组筛选 chip 恒可点击（enabled 与 selected 解耦）——含选中
+/// 分组时面板正常构建，chip 以 pill 选中态呈现而非禁用。
+#[gpui::test]
+fn group_filter_chips_render_clickable_when_selected(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "分组书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        for (name, group) in [("甲组", "甲"), ("乙组", "乙")] {
+            v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+                id: novel_genius_core::rulelib::fresh_rule_id(),
+                name: name.into(),
+                pattern: "占位".into(),
+                replacement: None,
+                enabled: false,
+                legacy: false,
+                group: group.into(),
+            });
+        }
+        v.rule_editor.group_filter = "甲".into();
+    });
+    // 选中分组「甲」时构建面板：未选中的「乙」「全部」chip 不再被禁用
+    // （渲染冒烟；可用性由 clickable 的 enabled=true 保证）。
+    view.update(cx, |v, cx| {
+        let _ = v.rules_panel(cx);
+    });
+}
+
+/// NG-122（二轮，审查实测）：Field 局部撤销历史跨文档污染——用户把 A 书字段
+/// 「甲」改成「乙」后，同值绑定 B 书字段（旧实现 set_value 提前返回、不清空
+/// 撤销栈），对 B 字段按 Cmd+Z 会把 A 书旧值带回（作者字段场景经 observe
+/// 写入 B 的 Document）。同值重绑定必须重置编辑会话。
+#[gpui::test]
+fn field_set_value_same_string_still_resets_undo_history(cx: &mut TestAppContext) {
+    let (field, cx) = cx.add_window_view(|_, cx| Field::new("甲".to_owned(), "作者", cx));
+    cx.run_until_parked();
+    // 走正式启动的键位注册路径（审查二轮：未注册正式绑定是上轮假通过的根因）。
+    cx.update(|_window, cx| {
+        field::bind_keys(cx);
+    });
+    // 点击经真实事件路径取得焦点。
+    cx.simulate_click(
+        gpui::point(gpui::px(10.), gpui::px(10.)),
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        field.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // 模拟用户把「甲」全选改成「乙」（上屏通道，产生一条撤销快照）。
+    // NG-139（三轮）：键位按目标平台条件化（field 的正式绑定为 macOS Cmd /
+    // 其他 Ctrl——固定 cmd-* 在 Windows CI 上无法验证真实路径）。
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(select_all);
+    cx.run_until_parked();
+    field.update_in(cx, |f, w, cx| f.replace_text_in_range(None, "乙", w, cx));
+    cx.run_until_parked();
+    field.update(cx, |f, _| assert_eq!(f.value(), "乙", "编辑须生效"));
+    // 换书绑定同值字段（B 书作者恰好也是「乙」）。
+    field.update(cx, |f, cx| f.set_value("乙".to_owned(), cx));
+    // Cmd/Ctrl+Z：不得把 A 书旧值「甲」带回 B 字段。
+    cx.simulate_keystrokes(undo_key);
+    cx.run_until_parked();
+    field.update(cx, |f, _| {
+        assert_eq!(
+            f.value(),
+            "乙",
+            "同值重绑定必须清空撤销历史（跨文档不得带回旧值）"
+        );
+    });
+}
+
+/// NG-146（四轮，审查实测）：**批量清理**可以删除当前未正式保存书稿的活动
+/// 恢复副本——单项删除已有保护，批量清理入口没有同一策略。清理后
+/// recovery_pending=false，关闭窗口直接放行，正文修改随副本消失。
+#[gpui::test]
+fn batch_cleanup_keeps_active_recovery_of_dirty_document(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "清理书.txt", "第1章 起\nABCD\n");
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    // 修改正文并提交（dirty），等待自动恢复落盘。
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("独有内容\n".into(), cx));
+    view.update(cx, |v, cx| assert!(v.commit_draft(cx)));
+    let _ = view.update(cx, |v, cx| v.flush_recovery(cx));
+    cx.run_until_parked();
+    let active = view.update(cx, |v, _| {
+        assert!(v.project.dirty, "前置：文档未正式保存");
+        v.loaded
+            .as_ref()
+            .and_then(|l| l.recovery.path())
+            .expect("前置：活动恢复副本存在")
+    });
+    // 制造三份更晚的「其他书稿」恢复存档（全局保留 3 份时活动副本成为清理候选）。
+    let cfg = core::project::config_dir().unwrap();
+    for i in 0..3 {
+        let name = format!("recovery-99999990{i}-other.ngproj");
+        std::fs::write(cfg.join(&name), b"placeholder").unwrap();
+    }
+    view.update(cx, |v, _| {
+        v.project.recoveries = core::project::recovery_infos();
+        v.project.keep = 3;
+    });
+    let active_in_candidates = view.update(cx, |v, _| v.cleanup_candidates().contains(&active));
+    assert!(
+        active_in_candidates,
+        "前置：活动副本进入清理候选（审查复现条件）"
+    );
+    // 两次确认执行批量清理：活动副本必须保留。
+    view.update(cx, |v, cx| {
+        v.request_recovery_cleanup(cx);
+        v.request_recovery_cleanup(cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(
+            v.status.contains("受保护") || v.status.contains("跳过"),
+            "须说明受保护跳过：{}",
+            v.status
+        );
+        assert!(active.is_file(), "活动恢复副本不得被批量清理删除");
+        // 关闭前 flush 可正常执行（副本仍在）。
+        assert!(v.prepare_to_close(cx));
+    });
+}
+
+/// NG-137（三轮，审查实测）：编辑正文后 Cmd+S（commit_draft 同路径）统计须
+/// 刷新——ABCD→甲后目录字数 4→1（旧实现沿用旧统计）。
+#[gpui::test]
+fn commit_draft_refreshes_chapter_stats(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "统计书.txt", "第1章 起\nABCD\n");
+    open_book(&view, cx, path);
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(v.chapter_chars.first(), Some(&4), "前置：初始统计 4 字");
+    });
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("甲\n".into(), cx));
+    view.update(cx, |v, cx| assert!(v.commit_draft(cx)));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.chapter_chars.first(),
+            Some(&1),
+            "正文提交后统计须刷新为 1 字"
+        );
+    });
+}
+
+/// NG-138（三轮，审查实测）：查找框聚焦、非组字时按 Escape 须清除查找结果
+///（README 承诺；旧实现被 field 的 escape→Cancel 绑定拦截不传播）。
+#[gpui::test]
+fn escape_in_focused_search_field_clears_results(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // 注册正式启动的键位（与真实应用一致的初始化路径）。
+    cx.update(|_window, cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+    let path = write_book(home.path(), "Esc书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "你好");
+    // 聚焦查找框，Enter 触发查找。
+    view.update_in(cx, |v, window, cx| {
+        let h = v.search_field.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        search.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.search.match_count.is_some_and(|n| n > 0),
+            "前置：查找命中（status: {}）",
+            v.status
+        );
+    });
+    // Escape：清除查找结果（非组字状态）。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.search.matches.is_empty() && v.search.match_count.is_none(),
+            "Escape 须清除查找结果（status: {}）",
+            v.status
+        );
+    });
+}
+
+/// NG-136（三轮，审查实测）：删除**当前活动会话的恢复副本**后，未正式保存的
+/// 书稿不得失去保护——旧实现删除副本后 recovery_pending=false，关闭窗口直接
+/// 放行，正文修改只存在于已删除的副本里。当前书稿 dirty 且该副本是其唯一恢复
+/// 副本时必须拒绝删除（删除历史存档 ≠ 放弃当前文档的未保存修改）。
+#[gpui::test]
+fn deleting_active_recovery_of_dirty_document_is_rejected(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "恢复删除书.txt", "第1章 起\nABCD\n");
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    // 修改正文并提交（dirty），等待自动恢复落盘。
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("改稿\n".into(), cx));
+    view.update(cx, |v, cx| assert!(v.commit_draft(cx)));
+    let _ = view.update(cx, |v, cx| v.flush_recovery(cx));
+    cx.run_until_parked();
+    let active = view.update(cx, |v, _| {
+        assert!(v.project.dirty, "前置：文档未正式保存");
+        v.loaded
+            .as_ref()
+            .and_then(|l| l.recovery.path())
+            .expect("前置：活动恢复副本存在")
+    });
+    assert!(
+        active.is_file(),
+        "前置：恢复副本已落盘：{}",
+        active.display()
+    );
+    // 确认删除当前活动副本：必须拒绝（dirty 文档的唯一保护）。
+    view.update(cx, |v, cx| {
+        v.request_delete_recovery(active.clone(), cx);
+        v.request_delete_recovery(active.clone(), cx);
+    });
+    cx.run_until_parked();
+    let closed = view.update(cx, |v, cx| (v.prepare_to_close(cx), v.status.clone()));
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("当前书稿"),
+            "须说明是活动副本保护：{}",
+            v.status
+        );
+        assert!(active.is_file(), "活动恢复副本不得被删除");
+    });
+    let (can_close, status) = closed;
+    assert!(status.contains("当前书稿"), "须拒绝并说明：{status}");
+    // 关闭前 flush 可正常执行（副本仍在，未保存内容可落盘）。
+    assert!(can_close, "副本保留时关闭前可正常落盘");
+}
+/// NG-135（三轮，审查实测）：零宽自动续查的定位目标必须与界面显示一致——
+/// 第一次替换后界面须定位到**下一处真实命中**（第 2 章）；再次点击「替换当前」
+/// 修改的就是显示中的目标。旧实现在点击内临时改道：显示第 1 章的当前命中，
+/// 实际替换第 2 章。
+#[gpui::test]
+fn zero_width_auto_advance_displays_next_target(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "零宽三.txt", "第1章 起\n甲\n第2章 承\n甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "(?=甲)");
+    set_field(&replace, cx, "X");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    // 第一次替换：第 1 章 X甲。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲\n"
+        );
+        // 界面必须已定位到下一处真实命中（第 2 章）——显示即替换目标。
+        assert_eq!(v.selected, 1, "界面须定位到第 2 章的命中");
+        assert!(
+            v.status.contains("第 2 章"),
+            "状态须显示第 2 章：{}",
+            v.status
+        );
+    });
+    // 第二次替换：修改的是显示中的第 2 章目标，第 1 章不受影响。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[1].body,
+            "X甲\n",
+            "第二次点击须替换显示中的第 2 章目标"
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲\n"
+        );
+    });
+}
+
+/// NG-123（二轮，审查实测）：用户通过命中列表重新选中某处命中后点「替换当前」，
+/// 只能修改**当前选中的**命中——旧实现（NG-116 的自动续查）会在同一次点击里
+/// 跳去替换插入区间之后的另一处（审查复现：选中第 1 章的甲，实际改了第 2 章）。
+#[gpui::test]
+fn replace_current_respects_user_selected_match(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(
+        home.path(),
+        "重选书.txt",
+        "第1章 起\n甲你好\n第2章 承\n乙甲\n",
+    );
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "甲乙");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    // 第一次替换：第 1 章甲 → 甲乙（插入区间含查找词，frontier 生效）。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "甲乙你好\n"
+        );
+    });
+    // 用户通过命中列表重新选中第 1 章的甲（位于插入区间内，NG-102 拒绝展开）。
+    let ch1_hit = view.update(cx, |v, _| {
+        v.search
+            .matches
+            .iter()
+            .position(|m| m.chapter == 0)
+            .expect("第 1 章命中须存在")
+    });
+    view.update(cx, |v, cx| v.jump_to_match_index(ch1_hit, cx));
+    cx.run_until_parked();
+    // 点击替换当前：不得修改用户未选中的第 2 章。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[1].body,
+            "乙甲\n",
+            "用户选中第 1 章命中时，第 2 章不得被无提示修改"
+        );
+        assert!(
+            v.status.contains("跳过") || v.status.contains("插入"),
+            "须提示而非静默：{}",
+            v.status
+        );
+    });
+}
+
+/// NG-131（三轮，CLI 实测）：`--review` 词对破坏图片描述（甲→[甲]）——词对
+/// 阶段结构指纹须捕获并阻断成书。旧实现 structure_violations 只来自规则管线，
+/// 词对路径静默丢图（报告 embedded=0、实际 img=0、退出码 0）。
+#[test]
+fn review_pair_breaking_image_alt_blocks_publish() {
+    use novel_genius_core::{epub::ExportOptions, workflow::Workflow};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("res");
+    std::fs::create_dir_all(&src).unwrap();
+    let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>";
+    std::fs::write(src.join("x.svg"), svg).unwrap();
+    let book = OwnedBook::from_text("第1章\n见 ![甲。乙](x.svg)\n", "书", None, None).unwrap();
+    let out = Workflow::new(
+        &Plan::default(),
+        &RuleLibrary::default(),
+        vec![("甲".into(), "[甲]".into())],
+    )
+    .unwrap()
+    .run(book)
+    .unwrap();
+    assert!(
+        out.report.structure_violations >= 1,
+        "词对破坏结构须计入（summary: {}）",
+        out.report.summary()
+    );
+    let opts = ExportOptions {
+        image_base: Some(src),
+        ..ExportOptions::default()
+    };
+    let dir = tmp.path().join("out");
+    let err = out.publish(&dir, &[], None, &opts).unwrap_err();
+    assert!(
+        err.to_string().contains("结构校验"),
+        "词对破坏结构须拒绝成书：{err}"
+    );
+    assert!(!dir.join("book.epub").is_file(), "不得写出损坏成品");
+}
+
+/// NG-132（三轮，GPUI 实测）：替换文本破坏图片描述结构（甲→[甲] 拼出
+/// `![[甲]](x.svg)`）时拒绝应用——合法的描述/正文转换不受影响。
+#[test]
+fn selection_replace_rejects_structure_breaking_replacement() {
+    use novel_genius_core::{rules::Rule, search};
+    let body = "见 ![甲](x.svg) 尾\n";
+    let rule = Rule::replace("加括号", "甲", "[甲]").compile().unwrap();
+    let err = search::replace_in_selection(body, &rule, 0..body.len()).unwrap_err();
+    assert!(err.to_string().contains("结构"), "破坏结构须拒绝：{err}");
+    // 合法替换（普通正文，不动结构）不受影响。
+    let rule_ok = Rule::replace("正常", "尾", "巴").compile().unwrap();
+    let rep = search::replace_in_selection(body, &rule_ok, 0..body.len()).unwrap();
+    assert_eq!(rep.count, 1);
+    assert_eq!(rep.text, "见 ![甲](x.svg) 巴\n");
+}
+
+/// NG-133（三轮，GPUI 实测）：自动整理检测到结构损坏时**拒绝提交进权威
+/// Document**——旧实现提示异常后仍提交，用户「仅导出当前书稿」重建默认空
+/// 方案（violations=0）绕过成书门禁，产出无图成品。
+#[gpui::test]
+fn auto_organize_rejects_committing_broken_structure(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "整理书.txt", "第1章 起\n![甲](x.svg)\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
+            name: "加括号".into(),
+            pattern: "甲".into(),
+            replacement: Some("[甲]".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+    });
+    view.update(cx, |v, cx| v.auto_organize(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("结构校验"),
+            "须提示结构校验未通过：{}",
+            v.status
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "![甲](x.svg)\n",
+            "损坏结果不得提交进权威 Document"
+        );
+    });
+}
+
+/// NG-121（二轮）：打开另一本书后旧阅读选区不得保留——A/B 两书 revision 可以
+/// 相同（都是 0），仅按 revision 判断选区归属不够，版本键须包含文档会话。
+#[gpui::test]
+fn opening_another_book_clears_read_selection(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let a = write_book(home.path(), "甲书.txt", "第1章 起\n甲你好\n");
+    open_book(&view, cx, a);
+    view.update(cx, |v, _| {
+        v.read_sel = Some(((0, 0), (0, 3)));
+        v.stamp_read_selection();
+    });
+    let b = write_book(home.path(), "乙书.txt", "第1章 起\n乙乙\n");
+    open_book(&view, cx, b);
+    view.update(cx, |v, _| {
+        assert!(
+            v.read_sel.is_none(),
+            "切换书籍后旧选区必须清除（跨书不得沿用）"
+        );
+        assert!(v.read_anchor.is_none());
+    });
+}
+
+/// NG-121（二轮，审查实测崩溃路径）：编辑提交（Cmd+S 同路径 commit_draft）后
+/// 阅读选区必须清理；渲染侧对过期坐标（超出缩短后的行边界/字符中间）有
+/// 钳制防线——不再触发 GPUI text.rs 的 is_char_boundary 断言。
+#[gpui::test]
+fn commit_draft_clears_read_selection_and_render_guards_stale_coords(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "提交书.txt", "第1章 起\nABCD\n");
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    // 阅读区已有选区（行内字节 1..4，审查复现同款）。
+    view.update(cx, |v, _| {
+        v.read_sel = Some(((0, 1), (0, 4)));
+        v.stamp_read_selection();
+    });
+    // 进入章内编辑并把正文改为「甲」。
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("甲\n".into(), cx));
+    view.update(cx, |v, cx| assert!(v.commit_draft(cx)));
+    view.update(cx, |v, _| {
+        assert!(v.read_sel.is_none(), "正文提交后阅读选区必须清理");
+        assert!(v.read_anchor.is_none());
+        assert!(!v.read_selecting, "拖选状态一并清理");
+    });
+    // 渲染防线：伪造「版本当前但坐标过期」的选区（1..4 超出「甲」行 3 字节，
+    // 且 1 落在多字节字符中间），重绘不得崩溃（旧实现在此触发 GPUI 断言）。
+    view.update(cx, |v, _| {
+        v.read_sel = Some(((0, 1), (0, 4)));
+        v.stamp_read_selection();
+    });
+    view.update(cx, |v, cx| v.refresh(cx));
+    cx.update(|window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // 存活即通过（崩溃路径在渲染高亮区间构造）。
+}
+
+/// NG-115：阅读选区绑定视图版本——无操作 refresh 不吞选区；修订漂移即失效；
+/// 过期选区复制提示重选而非静默错位。
+/// 过期选区复制提示重选而非静默错位。
+#[gpui::test]
+fn selection_survives_no_op_refresh_and_invalidates_after_edit(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "选区书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.read_sel = Some(((0, 0), (0, 3)));
+        v.stamp_read_selection();
+    });
+    // 无操作 refresh（统计/分页刷新同路径）：选区保留。
+    view.update(cx, |v, cx| v.refresh(cx));
+    view.update(cx, |v, _| {
+        assert!(v.read_sel.is_some(), "无操作 refresh 不得吞掉阅读选区");
+    });
+    // 正文修改（修订漂移）：选区失效。
+    view.update(cx, |v, _| {
+        v.loaded
+            .as_mut()
+            .unwrap()
+            .doc
+            .replace_body(0, "改稿\n")
+            .unwrap();
+    });
+    view.update(cx, |v, cx| v.refresh(cx));
+    view.update(cx, |v, _| {
+        assert!(v.read_sel.is_none(), "修订漂移后选区须失效");
+    });
+    // 过期选区复制：提示失效并清除，而不是静默复制错位内容。
+    view.update(cx, |v, _| {
+        v.read_sel = Some(((0, 0), (0, 3)));
+        // 伪造过期版本（旧实现会直接按旧坐标复制）。
+        v.read_sel_revision = Some((0, 0, false, false, 0));
+    });
+    view.update(cx, |v, cx| v.copy_read_selection(cx));
+    view.update(cx, |v, _| {
+        assert!(v.status.contains("失效"), "{}", v.status);
+        assert!(v.read_sel.is_none(), "过期选区须清除");
+    });
+}
+
+/// NG-108/D03 复现：旧版 recovery.ngproj 打开即按恢复存档标记（提示另存），
+/// Cmd+S 路由判据为「不得原地覆盖」——正式项目路径判据与恢复来源互斥。
+/// （不直接调用 save_project：另存对话框在无头环境不可用；路由由
+/// can_overwrite_project 决定，其翻转即本缺陷的根因。）
+#[gpui::test]
+fn cmd_s_on_recovery_snapshot_does_not_overwrite_it(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let book = OwnedBook::from_text(SAMPLE, "恢复书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    let rec = home.path().join("recovery.ngproj");
+    p.save(&rec).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    open_book(&view, cx, rec.clone());
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().origin,
+            DocumentOrigin::RecoverySnapshot,
+            "旧版 recovery.ngproj 必须按恢复存档打开，不得当作正式项目"
+        );
+        assert!(v.status.contains("已恢复自动存档"), "{}", v.status);
+        assert!(
+            !v.can_overwrite_project(),
+            "恢复存档不得路由到原地覆盖保存（旧实现按 recovery- 前缀误判为正式项目）"
+        );
+    });
+}
+
+/// NG-108：正式项目 Cmd+S 原地覆盖保存（来源判定的正向路径）。
+#[gpui::test]
+fn cmd_s_on_formal_project_saves_in_place(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let book = OwnedBook::from_text("第1章 起\n甲\n", "正式书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    let proj = home.path().join("正式.ngproj");
+    p.save(&proj).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    open_book(&view, cx, proj.clone());
+    view.update(cx, |v, _| {
+        assert!(v.can_overwrite_project(), "正式项目必须可原地保存");
+    });
+    view.update(cx, |v, _| {
+        v.loaded
+            .as_mut()
+            .unwrap()
+            .doc
+            .replace_body(0, "第1章 起\n乙\n")
+            .unwrap();
+    });
+    view.update(cx, |v, cx| v.save_project(cx));
+    cx.run_until_parked();
+    let reloaded = Project::load(&proj).unwrap();
+    assert!(
+        reloaded.book.to_text().contains("乙"),
+        "正式项目 Cmd+S 须原地覆盖保存"
+    );
+}
+
+/// NG-160/161（五轮，审查实测）：**另一工作区删除了当前书稿的活动恢复副本**
+///（保护集合只知道本工作区状态）——关闭前实存兜底必须重新写入未保存书稿，
+/// 不得「曾经恢复成功」就直接放行丢失修改。
+#[gpui::test]
+fn deleting_recovery_from_other_workspace_is_backstopped_at_close(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "跨区书.txt", "第1章 起\nABCD\n");
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    editor.update(cx, |e, cx| e.set_value("跨区独有\n".into(), cx));
+    view.update(cx, |v, cx| assert!(v.commit_draft(cx)));
+    let _ = view.update(cx, |v, cx| v.flush_recovery(cx));
+    cx.run_until_parked();
+    let active = view.update(cx, |v, _| {
+        assert!(v.project.dirty);
+        v.loaded
+            .as_ref()
+            .and_then(|l| l.recovery.path())
+            .expect("前置：活动副本存在")
+    });
+    // 模拟另一工作区/文件管理器直接删除文件（绕过本工作区保护）。
+    std::fs::remove_file(&active).unwrap();
+    assert!(!active.is_file());
+    // 关闭前：实存兜底重写。
+    let can_close = view.update(cx, |v, cx| v.prepare_to_close(cx));
+    cx.run_until_parked();
+    view.update(cx, |_, _| {
+        assert!(can_close, "重写成功须放行");
+        assert!(active.is_file(), "关闭前须重新写入未保存书稿的恢复副本");
+    });
+}
+
+/// NG-162（五轮，审查实测）：**相对路径打开**恢复存档——恢复列表给出绝对
+/// 路径，`recovery_source` 记录的是打开时的相对路径；直接 PathBuf 相等比较
+/// 失败导致来源保护失效。统一词法归一后须拒绝删除自身来源。
+#[gpui::test]
+fn relative_recovery_source_is_protected(cx: &mut TestAppContext) {
+    let (_g, _home) = lock_env();
+    // 在配置目录写入旧版恢复存档（正文仅存于该文件）。
+    let cfg = core::project::config_dir().unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let book = OwnedBook::from_text("第1章 起\n仅存于恢复文件\n", "恢复源书", None, None).unwrap();
+    let mut p = Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    p.source_path = None;
+    let rec = cfg.join("recovery.ngproj");
+    p.save(&rec).unwrap();
+    // 相对路径打开（cwd = 配置目录；后台读取完成后再恢复原 CWD——
+    // recovery_source 记录的是打开时给出的相对路径）。
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    {
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&cfg).unwrap();
+        view.update(cx, |v, cx| v.open(PathBuf::from("recovery.ngproj"), cx));
+        cx.run_until_parked();
+        std::env::set_current_dir(old).unwrap();
+    }
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.loaded.as_ref().unwrap().recovery_source.is_some(),
+            "前置：恢复来源已记录"
+        );
+    });
+    // 从恢复列表取得绝对路径，确认删除：必须被拒（来源保护）。
+    view.update(cx, |v, cx| {
+        v.request_delete_recovery(rec.clone(), cx);
+        v.request_delete_recovery(rec.clone(), cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("打开来源"),
+            "相对路径来源须受保护：{}",
+            v.status
+        );
+        assert!(rec.is_file(), "来源文件不得被删除");
+    });
+}
+/// 输入框选区（保留查找结果），第二次才清除查找结果。旧实现根节点捕获阶段
+/// 直接清空结果，输入框选区未收起。
+#[gpui::test]
+fn escape_collapses_field_selection_before_clearing_results(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    cx.update(|_window, cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+    let path = write_book(home.path(), "Esc选区书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "你好");
+    view.update_in(cx, |v, window, cx| {
+        let h = v.search_field.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        search.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.search.match_count.is_some_and(|n| n > 0),
+            "前置：查找命中"
+        );
+    });
+    // 全选查询文本（产生输入框选区）。
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    cx.simulate_keystrokes(select_all);
+    cx.run_until_parked();
+    // 第一次 Escape：收起输入框选区，查找结果保留。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(
+            !v.search_field.read(cx).has_selection(),
+            "第一次 Escape 须收起输入框选区"
+        );
+        assert!(
+            v.search.match_count.is_some_and(|n| n > 0),
+            "第一次 Escape 不得清除查找结果"
+        );
+    });
+    // 第二次 Escape：清除查找结果。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.search.matches.is_empty() && v.search.match_count.is_none(),
+            "第二次 Escape 须清除查找结果"
+        );
+    });
+}
+
+/// NG-150（四轮，源码算法核对）：阅读选区落在查找范围内——端点分段消解，
+/// 选区段保留自己的样式，查找范围切分为前后两段（旧实现按起点贪心把选区
+/// 整段丢弃）。
+#[test]
+fn highlight_segmentation_keeps_selection_inside_search_range() {
+    let style_of = |p: u8| gpui::HighlightStyle {
+        background_color: Some(rgb(if p == 3 { 0xd6e9e3 } else { 0xf5e0b0 }).into()),
+        ..Default::default()
+    };
+    // 查找命中 0..12（甲乙丙丁），阅读选区 3..6（乙，选区优先级 3 > 查找 1）。
+    let tagged = vec![
+        (0usize..12usize, 1u8, style_of(1)),
+        (3usize..6usize, 3u8, style_of(3)),
+    ];
+    let resolved = AppView::resolve_highlights(tagged);
+    assert_eq!(
+        resolved,
+        vec![
+            (0..3, style_of(1)),
+            (3..6, style_of(3)),
+            (6..12, style_of(1)),
+        ],
+        "选区段须保留自身样式，查找范围切分前后两段"
+    );
+    // 同起点重叠：高优先级胜出。
+    let tagged = vec![(0..6, 1u8, style_of(1)), (0..6, 2u8, style_of(2))];
+    let resolved = AppView::resolve_highlights(tagged);
+    assert_eq!(resolved, vec![(0..6, style_of(2))], "同区间高优先级胜出");
+}
+
+/// NG-148（四轮，审查实测）：混合零宽正则（`(?=甲)|乙`）连续替换——末次
+/// 无合法后续命中时进入穷尽态，**不得回绕**历史命中重复插入（旧实现第三
+/// 次点击又在已处理过的甲前插入 X：X甲X → XX甲X）。
+#[gpui::test]
+fn mixed_zero_width_replace_does_not_wrap_around(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "混合零宽.txt", "第1章\n甲乙\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "(?=甲)|乙");
+    set_field(&replace, cx, "X");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    // 第一次：零宽位（甲前）→ X甲乙。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲乙\n"
+        );
+    });
+    // 第二次：消耗命中（乙）→ X甲X。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲X\n"
+        );
+    });
+    // 第三次：穷尽态——不得回绕在甲前再插入（旧实现 XX甲X）。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲X\n",
+            "穷尽态不得回绕历史位置重复插入"
+        );
+        assert!(
+            v.status.contains("完成") || v.status.contains("重新查找"),
+            "须提示已完成：{}",
+            v.status
+        );
+    });
+    // 用户导航（F3/下一处）重建定位后方可继续。
+    view.update(cx, |v, cx| v.next_match(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(!v.search.exhausted, "导航须脱离穷尽态");
+    });
+}
+
+/// NG-163（五轮，审查实测）：**消耗型正则**（\n→X）连续替换非末章末尾的
+/// 结构性换行——替换后 protect_boundaries 补回的换行恰好衔接插入区间末尾，
+/// 被自动续查当作下一处命中，同一逻辑位置无限扩写（甲→甲X→甲XX→…）。
+/// 结构性换行（章界）不参与查找替换。
+#[gpui::test]
+fn structural_newline_replace_does_not_expand_infinitely(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "换行书.txt", "第1章 起\n甲\n第2章 承\n乙\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "\\n");
+    set_field(&replace, cx, "X");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    // 两次「替换当前」：吃掉章末换行的命中被跳过（结构性边界），正文不扩写。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    let body = view.update(cx, |v, _| {
+        v.loaded.as_ref().unwrap().doc.book().chapters[0]
+            .body
+            .clone()
+    });
+    assert!(
+        !body.contains("XX"),
+        "章末结构性换行替换不得无限扩写：{body:?}"
+    );
+    assert!(
+        body == "甲X\n" || body == "甲\n",
+        "正文保持章界稳定：{body:?}"
+    );
+}
+
+/// NG-157（五轮，审查实测回归）：用户**明确删除含图片/URL 的章节**是合法的
+/// 结构性操作——ChapterSetEdit 意图允许结构随整章删除而减少，不得被当作
+/// 自动校对破坏结构而拒绝（旧全书对称差校验误拦）。
+#[gpui::test]
+fn deleting_chapter_containing_image_is_allowed(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(
+        home.path(),
+        "删图章.txt",
+        "第1章 起\n![甲](x.svg)\n第2章 承\n乙\n",
+    );
+    open_book(&view, cx, path);
+    // 多选第一章并删除（预览确认路径）。
+    view.update(cx, |v, _| {
+        v.selected_set.insert(0);
+    });
+    view.update(cx, |v, cx| v.delete_selected(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(v.preview.is_some(), "删除预览须生成");
+        v.accept(cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("已应用"),
+            "删除含图章节是合法操作：{}",
+            v.status
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters.len(),
+            1,
+            "章节删除须生效"
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].title,
+            "第2章 承"
+        );
+    });
+}
+
+/// NG-158（五轮，审查实测）：**跨章节同路径图片抵消**——第一章图片描述被
+/// 词对破坏（图消失）、第二章被词对新增同路径图片，全书多重集对称差为 0
+/// 而逐章比对捕获（图片已跑到错误章节）。旧全书聚合校验漏报。
+#[gpui::test]
+fn cross_chapter_image_cancellation_is_rejected(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(
+        home.path(),
+        "抵消书.txt",
+        "第1章 起\n![甲](x.svg)\n第2章 承\n乙\n",
+    );
+    open_book(&view, cx, path);
+    // 词对：甲→[甲]（破坏第一章描述）；乙→![图](x.svg)（第二章新增同路径图）。
+    view.update(cx, |v, _| {
+        v.processing.review_pairs = vec![
+            ("甲".to_owned(), "[甲]".to_owned()),
+            ("乙".to_owned(), "![图](x.svg)".to_owned()),
+        ];
+        v.processing.pairs_enabled = true;
+    });
+    view.update(cx, |v, cx| v.apply_review_pairs(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(v.preview.is_some(), "词对预览须生成");
+        v.accept(cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("结构校验"),
+            "跨章抵消须按章捕获：{}",
+            v.status
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "![甲](x.svg)\n",
+            "权威 Document 不得被污染"
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[1].body,
+            "乙\n"
+        );
+    });
+}
+
+/// NG-159（五轮，审查实测）：预览确认被结构校验拒绝后，整理记录
+/// （organize）不得丢失——丢失会破坏重复整理防护与向导状态。
+#[gpui::test]
+fn rejected_preview_keeps_organize_record(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "记录书.txt", "第1章 起\n![甲](x.svg)\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
+            name: "加括号".into(),
+            pattern: "甲".into(),
+            replacement: Some("[甲]".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+    });
+    view.update(cx, |v, cx| v.rule_preview(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.preview.as_ref().is_some_and(|p| p.organize.is_some()),
+            "前置：预览携带整理记录"
+        );
+    });
+    view.update(cx, |v, cx| v.accept(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.status.contains("结构校验"), "{}", v.status);
+        assert!(
+            v.preview.as_ref().is_some_and(|p| p.organize.is_some()),
+            "拒绝确认后整理记录必须保留（丢失会破坏重复整理防护）"
+        );
+    });
+}
+
+/// NG-145（四轮，审查实测）：规则/整理预览确认对**最终候选书稿**做结构
+/// 校验——损坏结构拒绝确认（自动整理直接提交路径已有 commit_organized
+/// 门禁，预览确认路径此前缺失同一门禁）。
+#[gpui::test]
+fn preview_accept_rejects_broken_candidate(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "预览书.txt", "第1章 起\n![甲](x.svg)\n");
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
+            name: "加括号".into(),
+            pattern: "甲".into(),
+            replacement: Some("[甲]".into()),
+            enabled: true,
+            legacy: false,
+            group: String::new(),
+        });
+    });
+    view.update(cx, |v, cx| v.rule_preview(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(v.preview.is_some(), "预览须生成");
+        v.accept(cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("结构校验"),
+            "预览确认须拒绝损坏候选：{}",
+            v.status
+        );
+        assert!(v.preview.is_some(), "预览须保留（用户可拒绝该处修改）");
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "![甲](x.svg)\n",
+            "权威 Document 不得被污染"
+        );
+    });
+}
+
+/// NG-143（四轮，桌面入口）：替换当前破坏图片描述结构时拒绝提交。
+#[gpui::test]
+fn replace_current_rejects_structure_breaking_replacement(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "单处书.txt", "第1章 起\n![甲](x.svg)\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "[甲]");
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("结构"),
+            "单处替换须拒绝破坏结构：{}",
+            v.status
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "![甲](x.svg)\n"
+        );
+    });
+}
+
+/// NG-144（四轮，桌面入口）：全部替换破坏图片描述结构时预览作业直接失败，
+/// 不生成可确认的损坏预览。
+#[gpui::test]
+fn replace_all_rejects_structure_breaking_replacement(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "全书.txt", "第1章 起\n![甲](x.svg)\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "甲");
+    set_field(&replace, cx, "[甲]");
+    view.update(cx, |v, cx| v.replace_all(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.status.contains("结构"),
+            "全部替换须拒绝破坏结构：{}",
+            v.status
+        );
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "![甲](x.svg)\n"
+        );
+    });
+}
+
+/// NG-109/D02：选区替换走核心结构保护路径——编辑态选区覆盖图片引用时，
+/// 路径内命中跳过、普通正文照常替换；一次撤销回到原文。
+#[gpui::test]
+fn replace_selection_preserves_image_ref_and_single_undo(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let body = "第1章 起\n甲a ![图](a.png) 乙\n";
+    let path = write_book(home.path(), "选区书.txt", body);
+    open_book(&view, cx, path);
+    let editor = view.update(cx, |v, _| v.editor.clone());
+    view.update(cx, |v, cx| v.begin_edit(cx));
+    // 查找字面「a」替换「b」：普通正文命中 1 处，图片路径内命中受保护跳过。
+    let (search_f, repl_f) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search_f, cx, "a");
+    set_field(&repl_f, cx, "b");
+    editor.update(cx, |e, cx| e.select_range(0..e.value().len(), cx));
+    view.update(cx, |v, cx| v.replace_selection(cx));
+    view.update(cx, |v, _| {
+        assert!(v.status.contains("已替换选区 1 处"), "{}", v.status);
+    });
+    editor.update(cx, |e, _| {
+        assert_eq!(
+            e.value(),
+            "甲b ![图](a.png) 乙\n",
+            "图片路径内命中须跳过，普通正文照常替换"
+        );
+    });
+    // 一次撤销回到原文（草稿层单步撤销语义保持）。
+    editor.update_in(cx, |e, window, cx| e.undo(window, cx));
+    editor.update(cx, |e, _| assert_eq!(e.value(), "甲a ![图](a.png) 乙\n"));
+}
+
+/// NG-113：另存后 Loaded 源路径与落盘存档一致（不再滞留旧值到重开），
+/// 来源升级为正式项目；重开后源路径与资源状态一致。
+#[gpui::test]
+fn save_to_syncs_loaded_source_and_resource_state(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let src_dir = home.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let path = write_book(&src_dir, "书.txt", SAMPLE);
+    open_book(&view, cx, path.clone());
+    let target = home.path().join("存档.ngproj");
+    view.update(cx, |v, cx| v.save_project_to(target.clone(), cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        let l = v.loaded.as_ref().unwrap();
+        let got = l
+            .source
+            .as_deref()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        let want = path.canonicalize().unwrap_or_else(|_| path.clone());
+        assert_eq!(
+            got.as_deref(),
+            Some(want.as_path()),
+            "另存后源路径须与存档记录一致"
+        );
+        assert_eq!(l.origin, DocumentOrigin::FormalProject);
+    });
+    open_book(&view, cx, target.clone());
+    view.update(cx, |v, _| {
+        let got = v
+            .loaded
+            .as_ref()
+            .unwrap()
+            .source
+            .as_deref()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        let want = path.canonicalize().unwrap_or_else(|_| path.clone());
+        assert_eq!(got.as_deref(), Some(want.as_path()), "重开后源路径不得漂移");
+    });
+    let p = Project::load(&target).unwrap();
+    let recorded = p.source_path.as_deref().map(|s| {
+        std::path::Path::new(s)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(s))
+    });
+    let want = path.canonicalize().unwrap_or_else(|_| path.clone());
+    assert_eq!(recorded.as_deref(), Some(want.as_path()));
+}
+
+/// NG-112：恢复存档打开时，相对源路径与相对资源基准按**存档所在目录**锚定
+/// （迁移/外部编辑过的存档不再把相对路径解析到打开时的工作目录）。
+#[gpui::test]
+fn recovery_open_anchors_relative_paths_to_archive_dir(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let book = OwnedBook::from_text("第1章\n甲\n", "书", None, None).unwrap();
+    let p = Project::from_book(
+        book,
+        RuleLibrary::default(),
+        Plan::default(),
+        text::EncodingMeta {
+            encoding: text::Encoding::Utf8,
+            has_bom: false,
+        },
+        text::Newline::Lf,
+        None,
+    );
+    // 手工构造含相对源路径/相对资源基准的存档 JSON（正常 save 会归一，须绕开）。
+    let mut v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+    v["source_path"] = serde_json::json!("稿/书.txt");
+    v["extras"]["resource_base"] = serde_json::json!("res");
+    let rec = home.path().join("recovery-1-2.ngproj");
+    std::fs::write(&rec, v.to_string()).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    open_book(&view, cx, rec.clone());
+    view.update(cx, |v, _| {
+        let l = v.loaded.as_ref().unwrap();
+        assert_eq!(l.origin, DocumentOrigin::RecoverySnapshot);
+        let expected = home.path().join("稿").join("书.txt");
+        assert_eq!(
+            l.source.as_deref(),
+            Some(expected.as_path()),
+            "相对源路径须按存档目录锚定"
+        );
+        assert_eq!(
+            v.export.resource_base.as_deref(),
+            Some(home.path().join("res").as_path()),
+            "相对资源基准须按存档目录锚定"
+        );
+    });
+}
+
+/// NG-108：正式项目另存完成后升级为正式来源——后续 Cmd+S 直接覆盖保存。
+#[gpui::test]
+fn save_as_upgrades_origin_to_formal_project(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "来源.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().origin,
+            DocumentOrigin::ImportedText,
+            "TXT 导入按 ImportedText 打开"
+        );
+    });
+    let target = home.path().join("正式.ngproj");
+    view.update(cx, |v, cx| v.save_project_to(target.clone(), cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().origin,
+            DocumentOrigin::FormalProject,
+            "另存完成后来源必须升级为正式项目"
+        );
+        assert!(target.is_file(), "另存须落盘");
+    });
+}
+
 /// #7 修改已启用规则的表达式/替换后授权收回；仅改名保留授权。
 #[gpui::test]
 fn editing_enabled_rule_revokes_authorization(cx: &mut TestAppContext) {
@@ -759,7 +2136,7 @@ fn editing_enabled_rule_revokes_authorization(cx: &mut TestAppContext) {
     set_field(&repl_f, cx, old.replacement.as_deref().unwrap_or(""));
     set_field(&group_f, cx, "");
     view.update(cx, |v, cx| {
-        v.rule_editor.edit_index = Some(0);
+        v.rule_editor.edit_id = Some(v.rules.rules[0].id);
         v.rule_editor.edit_mode = if old.replacement.is_none() { 0 } else { 1 };
         v.save_rule_editor(cx);
     });
@@ -770,7 +2147,7 @@ fn editing_enabled_rule_revokes_authorization(cx: &mut TestAppContext) {
     // 改表达式：收回授权并提示。
     set_field(&pattern_f, cx, "完全不同的表达式");
     view.update(cx, |v, cx| {
-        v.rule_editor.edit_index = Some(0);
+        v.rule_editor.edit_id = Some(v.rules.rules[0].id);
         v.save_rule_editor(cx);
     });
     view.update(cx, |v, _| {
@@ -780,6 +2157,133 @@ fn editing_enabled_rule_revokes_authorization(cx: &mut TestAppContext) {
     // 复制规则默认关闭。
     view.update(cx, |v, cx| v.duplicate_rule(0, cx));
     view.update(cx, |v, _| assert!(!v.rules.rules[1].enabled));
+}
+
+/// NG-107/D01 复现：编辑会话期间规则库被整库替换（导入 JSON / 切换方案走同一
+/// 失效路径），保存绝不覆盖新库下标碰巧指向的规则——目标 ID 已失效时另存为
+/// 新规则并提示，其他规则无损。
+#[gpui::test]
+fn rule_editor_save_after_library_import_writes_new_rule_not_stale_index(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "规则书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    // 旧库两条可识别规则，打开第二条的编辑器。
+    view.update(cx, |v, _| {
+        v.rules.rules.clear();
+        for (name, pat, repl) in [("规则A", "甲", "X"), ("规则B", "乙", "Y")] {
+            v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+                id: novel_genius_core::rulelib::fresh_rule_id(),
+                name: name.into(),
+                pattern: pat.into(),
+                replacement: Some(repl.into()),
+                enabled: false,
+                legacy: false,
+                group: String::new(),
+            });
+        }
+    });
+    let name_f = view.update(cx, |v, _| v.rule_editor.name.clone());
+    let b_id = view.update(cx, |v, cx| {
+        let id = v.rules.rules[1].id;
+        v.open_rule_editor(Some(id), cx);
+        id
+    });
+    // 编辑期间整库替换：新库两条与旧库无关的规则（模拟导入外部规则库后
+    // 编辑会话未失效的路径——直接赋值保留旧会话状态）。
+    view.update(cx, |v, _| {
+        let mut lib = novel_genius_core::rulelib::RuleLibrary::default();
+        for (name, pat, repl) in [("新C", "丙", "W"), ("新D", "丁", "V")] {
+            lib.rules.push(novel_genius_core::rulelib::RuleEntry {
+                id: novel_genius_core::rulelib::fresh_rule_id(),
+                name: name.into(),
+                pattern: pat.into(),
+                replacement: Some(repl.into()),
+                enabled: false,
+                legacy: false,
+                group: String::new(),
+            });
+        }
+        v.rules = lib;
+    });
+    set_field(&name_f, cx, "规则B改");
+    view.update(cx, |v, cx| {
+        v.rule_editor.open = true;
+        v.rule_editor.edit_id = Some(b_id);
+        v.save_rule_editor(cx);
+    });
+    view.update(cx, |v, _| {
+        // 新库两条规则原样无损；编辑结果另存为新规则，绝不覆盖下标 1 的「新D」。
+        assert_eq!(v.rules.rules.len(), 3, "{}", v.status);
+        assert_eq!(v.rules.rules[0].name, "新C");
+        assert_eq!(v.rules.rules[1].name, "新D", "{}", v.status);
+        assert_eq!(v.rules.rules[2].name, "规则B改");
+        assert!(v.status.contains("另存"), "须提示另存：{}", v.status);
+    });
+}
+
+/// NG-107/D01 复现：编辑期间上移/删除其他规则——编辑目标按稳定 ID 跟随，
+/// 保存只改目标规则，其余规则（含被移动的）无损。
+#[gpui::test]
+fn move_and_delete_rule_keeps_edit_target(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "规则书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    view.update(cx, |v, _| {
+        v.rules.rules.clear();
+        for (name, pat, repl) in [
+            ("规则A", "甲", "X"),
+            ("规则B", "乙", "Y"),
+            ("规则C", "丙", "Z"),
+        ] {
+            v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+                id: novel_genius_core::rulelib::fresh_rule_id(),
+                name: name.into(),
+                pattern: pat.into(),
+                replacement: Some(repl.into()),
+                enabled: false,
+                legacy: false,
+                group: String::new(),
+            });
+        }
+    });
+    let name_f = view.update(cx, |v, _| v.rule_editor.name.clone());
+    let b_id = view.update(cx, |v, cx| {
+        let id = v.rules.rules[1].id;
+        v.open_rule_editor(Some(id), cx);
+        id
+    });
+    // 上移目标规则（编辑会话仍打开）：列表变为 [B, A, C]。
+    view.update(cx, |v, cx| v.move_rule(1, true, cx));
+    set_field(&name_f, cx, "规则B改");
+    view.update(cx, |v, cx| {
+        v.rule_editor.open = true;
+        v.rule_editor.edit_id = Some(b_id);
+        v.save_rule_editor(cx);
+    });
+    view.update(cx, |v, _| {
+        assert_eq!(v.rules.rules.len(), 3);
+        assert_eq!(v.rules.rules[0].name, "规则B改", "保存须命中被移动的目标");
+        assert_eq!(
+            v.rules.rules[1].name, "规则A",
+            "上移交换的另一条规则不得被覆盖"
+        );
+        assert_eq!(v.rules.rules[2].name, "规则C");
+    });
+    // 删除目标前面的规则（下标左移）：编辑会话按 ID 继续命中目标。
+    view.update(cx, |v, cx| v.delete_rule(1, cx));
+    set_field(&name_f, cx, "规则B再改");
+    view.update(cx, |v, cx| {
+        v.rule_editor.open = true;
+        v.rule_editor.edit_id = Some(b_id);
+        v.save_rule_editor(cx);
+    });
+    view.update(cx, |v, _| {
+        assert_eq!(v.rules.rules.len(), 2);
+        assert_eq!(v.rules.rules[0].name, "规则B再改", "删除后下标左移不得错位");
+        assert_eq!(v.rules.rules[1].name, "规则C");
+    });
 }
 
 /// #7 词表内容变化收回整表授权：新增/原位编辑/删除替换对与拼音词。
@@ -1094,6 +2598,7 @@ fn organize_export_checks_candidate_not_original(cx: &mut TestAppContext) {
     // 删除规则把第1章正文删空：原稿无空章，整理后才出现。
     view.update(cx, |v, _| {
         v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
             name: "删甲".into(),
             pattern: "甲".into(),
             replacement: Some("".into()),
@@ -1706,6 +3211,54 @@ fn zero_width_regex_replace_stops_no_infinite_expansion(cx: &mut TestAppContext)
     });
 }
 
+/// NG-116/D04：零宽正则的幻影命中（停在插入边界）不得提前终止——
+/// 「甲甲」两处零宽位都要替换到，且不无限扩写。
+#[gpui::test]
+fn zero_width_replace_continues_past_inserted_boundary(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    let path = write_book(home.path(), "零宽二.txt", "第1章\n甲甲\n");
+    open_book(&view, cx, path);
+    let (search, replace) =
+        view.update(cx, |v, _| (v.search_field.clone(), v.replace_field.clone()));
+    set_field(&search, cx, "(?=甲)");
+    set_field(&replace, cx, "X");
+    view.update(cx, |v, _| v.use_regex = true);
+    view.update(cx, |v, cx| v.find(cx));
+    cx.run_until_parked();
+    // 第一处：X甲甲
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲甲\n"
+        );
+    });
+    // 第二处：替换后 find_inner 的自动定位已排除插入边界的幻影命中——界面
+    // 直接显示第二个零宽位，第二次点击替换的就是显示中的目标（NG-135）。
+    view.update(cx, |v, cx| v.replace_current(cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲X甲\n",
+            "第二个零宽位须被替换（NG-116/NG-135：显示即目标）"
+        );
+        // 第三次：真正没有后续命中，报完成且不再扩写。
+        v.replace_current(cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.loaded.as_ref().unwrap().doc.book().chapters[0].body,
+            "X甲X甲\n",
+            "末次须停止，不无限扩写"
+        );
+        assert!(v.status.contains("完成"), "{}", v.status);
+    });
+}
+
 /// NG-102/NG-105 查找替换参数化矩阵：字面/空串删除/替换含查找词反复替换均须
 /// 收敛到不动点，不无限扩写（统一参数化方法）。
 #[gpui::test]
@@ -1876,6 +3429,7 @@ fn rule_hits_count_includes_heading(cx: &mut TestAppContext) {
     open_book(&view, cx, path);
     let idx = view.update(cx, |v, _| {
         v.rules.rules.push(novel_genius_core::rulelib::RuleEntry {
+            id: novel_genius_core::rulelib::fresh_rule_id(),
             name: "改甲".into(),
             pattern: "甲".into(),
             replacement: Some("X".into()),
@@ -2115,6 +3669,93 @@ fn editor_undo_redo_via_focused_editor(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(redo_key);
     cx.run_until_parked();
     editor.update(cx, |e, _| assert_eq!(e.value(), "x甲", "重做键须恢复文本"));
+}
+
+/// NG-117/D05：查找框聚焦时 Enter 执行查找（README 快捷键承诺）——真实按键
+/// 分派验证：Field 的 enter→Confirm 绑定不得在 NovelField 上下文吞掉 Enter，
+/// 使 AppView 根节点的查找分支不可达。
+#[gpui::test]
+fn enter_in_search_field_triggers_find(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // NG-127（二轮）：注册正式启动的键位（上轮未注册导致假通过——真实
+    // 应用启动会调用 field::bind_keys/editor::bind_keys）。
+    cx.update(|_window, cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+    let path = write_book(home.path(), "回车书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    set_field(&search, cx, "你好");
+    // 聚焦查找框并重绘一帧（焦点节点进入动作投递树）。
+    view.update_in(cx, |v, window, cx| {
+        let h = v.search_field.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        search.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(
+            v.search.match_count.is_some_and(|n| n > 0),
+            "Enter 须触发查找（status: {}）",
+            v.status
+        );
+    });
+}
+
+/// NG-117：组字中 Enter 留在输入法（上屏组字），不触发查找。
+#[gpui::test]
+fn enter_while_composing_stays_in_ime(cx: &mut TestAppContext) {
+    let (_g, home) = lock_env();
+    let (view, cx) = cx.add_window_view(|_, cx| AppView::new(cx));
+    // NG-127（二轮）：注册正式启动的键位（与真实应用一致的初始化路径）。
+    cx.update(|_window, cx| {
+        editor::bind_keys(cx);
+        field::bind_keys(cx);
+    });
+    let path = write_book(home.path(), "组字回车书.txt", SAMPLE);
+    open_book(&view, cx, path);
+    let search = view.update(cx, |v, _| v.search_field.clone());
+    view.update_in(cx, |v, window, cx| {
+        let h = v.search_field.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        search.update(cx, |_, cx| cx.notify());
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // 进入组字（marked text）后按 Enter：上屏组字内容，不执行查找。
+    search.update_in(cx, |f, window, cx| {
+        f.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+    });
+    cx.run_until_parked();
+    search.update(cx, |f, _| {
+        assert_eq!(f.value(), "ni", "组字须先进入（预检）");
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert!(
+            v.search.match_count.is_none(),
+            "组字中的 Enter 不得触发查找（status: {}）",
+            v.status
+        );
+        assert!(
+            !v.status.contains("未找到") && !v.status.contains("处"),
+            "不得有任何查找结果报告：{}",
+            v.status
+        );
+        let _ = cx;
+    });
 }
 
 /// R11：整理（规则）预览文本 == 提交文本，含非末章边界换行保护。

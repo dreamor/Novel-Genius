@@ -90,6 +90,27 @@ impl AppView {
         let recursive = self.batch.recursive;
         // 续跑优先用会话保存的执行配置；新跑则快照当前界面配置（P1-05）。
         let resume_books = std::mem::take(&mut self.batch.resume_books);
+        // NG-106：预检拒收的目录不交给核心续跑——重置为无目录的新进度并携带
+        // 拒收原因（核心运行时门禁仍是最终强制，双保险）。
+        let resume_audit = std::mem::take(&mut self.batch.resume_audit);
+        self.batch.resume_audit_pending = false;
+        // NG-130（三轮）：开跑即失效在途预检请求（其迟到结果不落状态）。
+        self.batch.resume_audit_sequence += 1;
+        let resume_books = resume_books
+            .into_iter()
+            .map(|bp| {
+                match resume_audit.iter().find(|a| {
+                    a.file == bp.file && a.verdict == core::batch::ResumeDirVerdict::Rejected
+                }) {
+                    Some(a) => core::batch::BookProgress {
+                        file: bp.file.clone(),
+                        message: format!("续跑预检拒收原目录（{}），改用新目录", a.reason),
+                        ..Default::default()
+                    },
+                    None => bp,
+                }
+            })
+            .collect::<Vec<_>>();
         let config = match self.batch.resume_config.take() {
             Some(cfg) => cfg,
             None => {
@@ -411,6 +432,39 @@ impl AppView {
         if self.batch.resume_config.is_none() {
             self.report("旧会话未保存执行配置，按当前配置续跑", cx);
         }
+        // NG-106：后台预检会话目录归属——确认面板展示拒收原因；拒收目录在
+        // 运行前重置为新目录，不交给核心接管。读取输入字节可能较重，移出 UI 线程。
+        // NG-106（二轮）：置位 pending，确认面板的运行按钮在预检完成前不可用
+        //（消除「预检未返回、用户已开跑」的时间窗口）。
+        // NG-130（三轮）：递增请求序号——旧请求迟到的结果直接丢弃。
+        self.batch.resume_audit_pending = true;
+        self.batch.resume_audit_sequence += 1;
+        let audit_seq = self.batch.resume_audit_sequence;
+        let audit_session = core::batch::BatchSession {
+            books: self.batch.resume_books.clone(),
+            finished: session.finished,
+            recursive: self.batch.recursive,
+            out_dir: self.batch.out.clone().unwrap_or_default(),
+            inputs: self.batch.inputs.clone(),
+            reports: Vec::new(),
+            config: None,
+        };
+        cx.spawn(async move |this, cx| {
+            let audits = cx
+                .background_executor()
+                .spawn(async move { core::batch::audit_resume_dirs(&audit_session) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                // NG-130（三轮）：仅当仍是当前请求时应用（旧请求迟到直接丢弃）。
+                if v.batch.resume_audit_sequence != audit_seq {
+                    return;
+                }
+                v.batch.resume_audit = audits;
+                v.batch.resume_audit_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
         // NG-038：续跑使用上次保存的执行配置（含规则与授权），运行前须再次确认，
         // 不直接执行。确认面板展示输入/输出/规则摘要。
         self.batch.confirm_run = true;
@@ -475,7 +529,10 @@ impl AppView {
         let ready = idle
             && self.batch.out.is_some()
             && !self.batch.inputs.is_empty()
-            && self.plan.validate().is_ok();
+            && self.plan.validate().is_ok()
+            // NG-106（二轮）：续跑预检完成前不可开跑（预检未返回时拒收信息
+            // 缺失，用户可能带着待拒收目录直接执行）。
+            && !self.batch.resume_audit_pending;
         let books = self.batch.books_slot.lock().unwrap().clone();
         // NG-072：续跑确认期间锁定输入/输出配置，避免产物分散到不同目录；
         // 需修改则返回修改（清除续跑状态）转为新批处理。
@@ -595,6 +652,39 @@ impl AppView {
                         ),
                         summary
                     )))
+                    // NG-106：续跑目录归属预检——拒收条目在确认阶段可见，
+                    // 用户知道哪些目录不会被接管及原因。
+                    .children({
+                        let rejected: Vec<&core::batch::ResumeDirAudit> = self
+                            .batch
+                            .resume_audit
+                            .iter()
+                            .filter(|a| a.verdict == core::batch::ResumeDirVerdict::Rejected)
+                            .collect();
+                        let mut items = Vec::new();
+                        if !rejected.is_empty() {
+                            items.push(
+                                note(format!(
+                                    "目录归属预检：{} 个目录不接管，将改用新目录",
+                                    rejected.len()
+                                ))
+                                .text_color(rgb(0xa34a17)),
+                            );
+                            for a in rejected.iter().take(5) {
+                                items.push(note(format!(
+                                    "拒收 {}：{}",
+                                    a.dir
+                                        .as_ref()
+                                        .map_or_else(|| "—".into(), |d| d.display().to_string()),
+                                    a.reason
+                                )));
+                            }
+                            if rejected.len() > 5 {
+                                items.push(note(format!("…另有 {} 个拒收目录", rejected.len() - 5)));
+                            }
+                        }
+                        items
+                    })
                     .child(
                         row()
                             .child(button(cx, "确认运行", ready, |v, cx| {
@@ -607,6 +697,10 @@ impl AppView {
                                 // 避免随后重新选择输入仍沿用旧续跑配置。
                                 v.batch.resume_config = None;
                                 v.batch.resume_books.clear();
+                                v.batch.resume_audit.clear();
+                                v.batch.resume_audit_pending = false;
+                                // NG-130（三轮）：作废在途预检请求。
+                                v.batch.resume_audit_sequence += 1;
                                 cx.notify();
                             })),
                     )

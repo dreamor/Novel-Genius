@@ -1,19 +1,16 @@
 //! 文件操作及恢复会话。只在创建文档时解析 TXT；项目往返与成书直接消费确认过的书籍。
 use super::*;
+use crate::recovery::is_recovery_file_name;
 use novel_genius_core::text::{Encoding, EncodingMeta, Newline};
 use std::{
     fs,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-/// 恢复快照：共享书稿 + 随行配置 + 可选编辑草稿覆盖（章下标, 正文）。
-type RecoverySnapshot = (
-    std::sync::Arc<OwnedBook>,
-    project::RecoveryParts,
-    Option<(usize, String)>,
-);
-
+/// 恢复快照与恢复会话生命周期（快照采集/防抖落盘/删除/清理）已收敛到
+/// [`crate::recovery`]；本模块只保留正式项目保存/另存与打开/导入导出。
+///
 /// 内嵌开关以存档为准；旧存档无此字段时退回「有字体即内嵌」（NG-012 #12）。
 /// 显式 Some(false) 绝不因重载时恰好有字体字节而被翻回开启。
 fn embed_font_on_load(saved: Option<bool>, has_font_bytes: bool) -> bool {
@@ -276,6 +273,9 @@ impl AppView {
                 v.rule_page = 0;
                 v.literal_page = 0;
                 v.rule_editor.open = false;
+                // NG-107：整库替换使旧编辑会话失效——保存不得落到新库下标
+                // 碰巧指向的规则上。
+                v.rule_editor.edit_id = None;
                 v.rule_editor.search_text.clear();
                 v.rule_editor.group_filter.clear();
                 v.rule_editor.conflicts.clear();
@@ -302,7 +302,14 @@ impl AppView {
                     Cover::Text => "文字封面".into(),
                 };
                 v.export.font_path = p.extras.font_path.clone();
-                v.export.resource_base = p.extras.resource_base.as_ref().map(PathBuf::from);
+                // NG-112：相对资源基准按存档所在目录绝对化——恢复存档（尤其
+                // 被迁移或从 config 目录打开时）不得把相对基准解析到错误位置，
+                // 与另存时的钉死语义一致。可移植存档本就不记录基准，不受影响。
+                v.export.resource_base = p
+                    .extras
+                    .resource_base
+                    .as_ref()
+                    .map(|rb| core::project::absolutize_resource(rb, path.parent()));
                 // 相对字体路径按项目文件目录解析（可移植项目素材随存档迁移）。
                 v.export.font_bytes = p.extras.font_path.as_ref().and_then(|fp| {
                     let fp = Path::new(fp);
@@ -436,10 +443,40 @@ impl AppView {
                 let file = path.display().to_string();
                 project::push_recent(&file);
                 v.project.recent = project::load_recent();
+                // NG-121（二轮）：新文档会话——阅读选区等绑定视图版本的状态
+                // （两书修订可以相同）随会话递增一并失效。
+                v.document_session += 1;
+                // NG-108：打开来源一次判定——恢复存档（含旧版 recovery.ngproj）
+                // 与正式项目、TXT 导入分别记录，保存行为据此决定。
+                let origin = if project_file {
+                    if is_recovery_file_name(&path) {
+                        DocumentOrigin::RecoverySnapshot
+                    } else {
+                        DocumentOrigin::FormalProject
+                    }
+                } else {
+                    DocumentOrigin::ImportedText
+                };
                 v.loaded = Some(Loaded {
                     doc: Document::new(p.book),
-                    source: p.source_path.map(PathBuf::from),
-                    from_project: project_file,
+                    // NG-112：相对源路径按存档所在目录绝对化（与落盘归一同一锚点），
+                    // 恢复存档打开后资源定位不再依赖打开时的工作目录。
+                    source: p
+                        .source_path
+                        .as_ref()
+                        .map(|sp| core::project::absolutize_resource(sp, path.parent())),
+                    origin,
+                    // NG-147（四轮）：记录恢复来源路径（未正式另存前受保护）。
+                    // NG-162（五轮）：来源路径**打开时即词法绝对化**（相对路径
+                    // 的解释基准是打开时 CWD，后续比较时 CWD 已变；存绝对+
+                    // 比较时词法归一，构成确定性的文件身份判断）。
+                    recovery_source: (origin == DocumentOrigin::RecoverySnapshot).then(|| {
+                        if path.is_absolute() {
+                            path.clone()
+                        } else {
+                            std::env::current_dir().unwrap_or_default().join(&path)
+                        }
+                    }),
                     meta,
                     newline: nl,
                     recovery: Recovery::new(),
@@ -451,11 +488,7 @@ impl AppView {
                     v.content_scroll
                         .set_offset(gpui::point(px(0.), px(restored_scroll)));
                 }
-                let restored_recovery = project_file
-                    && path
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("recovery-"));
-                if restored_recovery {
+                if origin == DocumentOrigin::RecoverySnapshot {
                     v.report(
                         format!("{file} · 已恢复自动存档，请用「保存项目」另存为正式项目"),
                         cx,
@@ -514,7 +547,7 @@ impl AppView {
     }
     /// 完整工作现场：词对/拼音定义（不含执行授权）、封面、字体引用、导出配置。
     /// 正式保存与自动恢复快照共用同一构造，避免两条路径漂移。
-    fn build_extras(&self, cx: &App) -> project::ProjectExtras {
+    pub(super) fn build_extras(&self, cx: &App) -> project::ProjectExtras {
         let extras = project::ProjectExtras {
             review_pairs: self.processing.review_pairs.clone(),
             pinyin_pairs: self.processing.pinyin_pairs.clone(),
@@ -564,7 +597,7 @@ impl AppView {
         };
         extras
     }
-    fn view_state(&self) -> serde_json::Value {
+    pub(super) fn view_state(&self) -> serde_json::Value {
         serde_json::json!({
             "selected": self.selected,
             "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
@@ -596,109 +629,6 @@ impl AppView {
         let trim = |s: &str| s.trim_end_matches(['\n', '\r']).to_owned();
         trim(&text::normalize_to_lf(stable)) != trim(&ch.body)
     }
-    fn apply_draft_overlay(
-        book: std::sync::Arc<OwnedBook>,
-        overlay: Option<(usize, String)>,
-    ) -> std::sync::Arc<OwnedBook> {
-        match overlay {
-            Some((idx, body)) => {
-                // NG-041：复用 Document::replace_body 的统一章节边界保护——
-                // 非末章草稿补结构性换行，避免与下一章标题粘连；标题无换行时
-                // 首次写正文补分隔符。克隆在后台执行，不阻塞 UI 线程。
-                let mut doc = Document::new((*book).clone());
-                match doc.replace_body(idx, &body) {
-                    Ok(_) => std::sync::Arc::new(doc.into_book()),
-                    Err(_) => book,
-                }
-            }
-            None => book,
-        }
-    }
-    pub(super) fn recovery_parts(&self, cx: &App) -> Option<RecoverySnapshot> {
-        let l = self.loaded.as_ref()?;
-        // §8.3：取 O(1) 共享快照，编辑草稿作为独立覆盖数据返回，
-        // 全书克隆推迟到后台保存任务，不在 UI 线程克隆整本书。
-        let book = l.doc.snapshot();
-        let overlay = if self.edit_mode {
-            let editor = self.editor.read(cx);
-            let stable = if editor.composing() {
-                &self.draft
-            } else {
-                editor.value()
-            };
-            Some((self.selected, text::normalize_to_lf(stable)))
-        } else {
-            None
-        };
-        // 恢复副本写进配置目录：相对源/资源/字体路径须固定为绝对（基于当前项目
-        // 目录），否则从恢复副本打开会按配置目录解析而找错插图/字体。正式「另存为」
-        // 做了路径修正，恢复路径同样需要——保证恢复后仍读到原图/原字体。
-        let project_dir = Path::new(&self.project.label)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf);
-        // R14：与「另存为」共用核心资源解析——相对路径以项目目录为基准拼接后
-        // 真正绝对化（存在 canonicalize，否则 CWD 补全），相对参数启动也不漂移。
-        let absolutize = |p: &Path| -> PathBuf {
-            core::project::absolutize_resource(&p.to_string_lossy(), project_dir.as_deref())
-        };
-        // image_base() 已按项目目录解析过资源基准，直接绝对化即可（不能再拼项目
-        // 目录，否则相对启动下会重复拼接成 书包/书包/…）。
-        let canonical = |p: &Path| -> PathBuf {
-            fs::canonicalize(p).unwrap_or_else(|_| {
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    std::env::current_dir()
-                        .map(|c| c.join(p))
-                        .unwrap_or_else(|_| p.to_path_buf())
-                }
-            })
-        };
-        let mut extras = self.build_extras(cx);
-        if let Some(base) = self.image_base() {
-            extras.resource_base = Some(canonical(&base).display().to_string());
-        }
-        if let Some(fp) = extras.font_path.as_deref() {
-            extras.font_path = Some(absolutize(Path::new(fp)).display().to_string());
-        }
-        let parts = project::RecoveryParts {
-            source_path: l
-                .source
-                .as_ref()
-                .map(|p| absolutize(p).display().to_string()),
-            encoding: project::encoding_label(l.meta).to_owned(),
-            newline: project::newline_label(l.newline).to_owned(),
-            rules: self.rules.clone(),
-            plan: self.plan.clone(),
-            view_state: Some(self.view_state()),
-            extras,
-        };
-        Some((book, parts, overlay))
-    }
-    /// 关闭/换书不能依赖下一帧或异步回调。用同一会话的更高序号同步提交，
-    /// 即使先前的后台任务迟到，也不能把最终快照覆盖回去。
-    pub(super) fn flush_recovery(&mut self, cx: &App) -> core::Result<()> {
-        let Some(l) = &self.loaded else {
-            return Ok(());
-        };
-        let editor = self.editor.read(cx);
-        let unobserved = self.edit_mode && !editor.composing() && editor.value() != self.draft;
-        if !self.project.recovery_pending && !unobserved {
-            return Ok(());
-        }
-        self.project.edit_timer = None;
-        self.project.recovery_pending = true;
-        self.project.save_sequence += 1;
-        let (book, parts, overlay) = self
-            .recovery_parts(cx)
-            .ok_or_else(|| core::Error::Book("无法创建恢复快照".into()))?;
-        let book = Self::apply_draft_overlay(book, overlay);
-        l.recovery
-            .save_parts(self.project.save_sequence, &book, &parts)?;
-        self.project.recovery_pending = false;
-        Ok(())
-    }
     pub(super) fn prepare_to_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.edit_mode && self.editor.read(cx).composing() {
             self.report("请先确认输入法组字，再关闭窗口", cx);
@@ -708,17 +638,44 @@ impl AppView {
             self.report(format!("恢复存档失败，操作已取消：{e}"), cx);
             return false;
         }
+        // NG-160/161（五轮）：「曾经恢复成功」≠「现在仍有可用恢复副本」——
+        // 文件可能被其他工作区/实例/文件管理器删除。文档未正式保存
+        //（dirty）且活动恢复副本已不存在时**同步重写**；写入失败阻止关闭。
+        if self.project.dirty {
+            let active_missing = self
+                .loaded
+                .as_ref()
+                .and_then(|l| l.recovery.path())
+                .is_some_and(|p| !p.is_file());
+            if active_missing {
+                self.report("恢复副本已不存在，重新写入未保存书稿…", cx);
+                // 强制同步重写：置 pending 后 flush（save_recovery 是异步的，
+                // 关闭路径不能等待后台落盘）。
+                self.project.recovery_pending = true;
+                if let Err(e) = self.flush_recovery(cx) {
+                    self.report(
+                        format!(
+                            "无法重写未保存书稿的自动存档（{e}），关闭已取消；请先「保存项目」或手动放弃"
+                        ),
+                        cx,
+                    );
+                    return false;
+                }
+                let still_missing = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.recovery.path())
+                    .is_some_and(|p| !p.is_file());
+                if still_missing {
+                    self.report(
+                        "无法恢复未保存书稿的自动存档，关闭将丢失修改；请先「保存项目」或手动放弃",
+                        cx,
+                    );
+                    return false;
+                }
+            }
+        }
         true
-    }
-    pub(super) fn defer_save(&mut self, cx: &mut Context<Self>) {
-        // 不能等到防抖期结束才使上一个后台保存的回调失效。
-        self.project.save_sequence += 1;
-        self.project.recovery_pending = true;
-        let timer = cx.background_executor().timer(Duration::from_millis(800));
-        self.project.edit_timer = Some(cx.spawn(async move |this, cx| {
-            timer.await;
-            let _ = this.update(cx, |v, cx| v.save_recovery(cx));
-        }));
     }
     pub(super) fn settings_changed(&mut self, cx: &mut Context<Self>) {
         if self.loaded.is_some() {
@@ -727,57 +684,24 @@ impl AppView {
         }
         cx.notify();
     }
-    pub(super) fn save_recovery(&mut self, cx: &mut Context<Self>) {
-        self.project.edit_timer = None;
-        let Some(l) = &self.loaded else {
-            return;
-        };
-        let session = l.recovery.clone();
-        self.project.recovery_pending = true;
-        self.project.save_sequence += 1;
-        let Some((book, parts, overlay)) = self.recovery_parts(cx) else {
-            self.report("自动保存失败：无法创建恢复快照", cx);
-            return;
-        };
-        let seq = self.project.save_sequence;
-        let job = cx.background_executor().spawn(async move {
-            // §8.3：草稿覆盖与全书克隆都在后台执行，不阻塞 UI 线程。
-            let book = Self::apply_draft_overlay(book, overlay);
-            session.save_parts(seq, &book, &parts)
-        });
-        cx.spawn(async move |this, cx| {
-            let saved = job.await;
-            let _ = this.update(cx, |v, cx| {
-                if v.project.save_sequence == seq {
-                    if let Err(e) = saved {
-                        v.report(format!("自动保存失败：{e}"), cx);
-                    } else {
-                        v.project.recovery_pending = false;
-                        v.project.recoveries = project::recovery_infos();
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
     /// Cmd/Ctrl+S：已有正式项目路径时直接覆盖保存（原子写）；
     /// 尚未保存过或当前是自动恢复存档时走「另存为」。
     pub(super) fn save_project(&mut self, cx: &mut Context<Self>) {
-        let label = self.project.label.clone();
-        let path = Path::new(&label);
-        let is_formal = !label.is_empty()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ngproj"))
-            && !path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("recovery-"));
-        if is_formal {
-            self.save_project_to(PathBuf::from(label), cx);
+        if self.can_overwrite_project() {
+            self.save_project_to(PathBuf::from(self.project.label.clone()), cx);
         } else {
             self.save_project_as(cx);
         }
+    }
+
+    /// NG-108：当前是否可原地覆盖保存——仅「正式项目来源」且已有项目路径。
+    /// 按打开来源（[`DocumentOrigin`]）判定，不靠文件名前缀猜测：恢复存档
+    /// （含旧版 recovery.ngproj）与 TXT 导入一律走另存为，绝不覆盖恢复副本。
+    pub(super) fn can_overwrite_project(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_some_and(|l| l.origin == DocumentOrigin::FormalProject)
+            && !self.project.label.is_empty()
     }
     /// Cmd/Ctrl+Shift+S：始终弹出另存为。
     pub(super) fn save_project_as(&mut self, cx: &mut Context<Self>) {
@@ -832,6 +756,11 @@ impl AppView {
             );
         }
         let new_font = p.extras.font_path.clone();
+        // NG-113：另存归一后的源路径（与落盘 write_temp_normalized 同一规则），
+        // 完成后同步内存 Loaded，不再滞留旧值到重开。
+        let new_source: Option<String> = p.source_path.as_deref().map(|s| {
+            core::project::normalize_source_path(Some(s), &path).unwrap_or_else(|| s.to_owned())
+        });
         self.work(
             "保存中…",
             cx,
@@ -839,10 +768,16 @@ impl AppView {
                 p.save(&path)?;
                 Ok((path, pinned_base, new_font))
             },
-            |v, (path, pinned_base, new_font), cx| {
+            move |v, (path, pinned_base, new_font), cx| {
                 v.project.label = path.display().to_string();
                 v.project.dirty = false;
                 v.project.last_saved = Some(SystemTime::now());
+                // NG-108：另存完成后即正式项目——后续 Cmd/Ctrl+S 直接覆盖保存，
+                // 恢复存档/TXT 导入来源随之升级；NG-113：源路径同步为归一后的值。
+                if let Some(l) = &mut v.loaded {
+                    l.origin = DocumentOrigin::FormalProject;
+                    l.source = new_source.clone().map(PathBuf::from);
+                }
                 // NG-080：同步当前工作区资源状态（不止写盘快照）——资源基准、
                 // 字体路径与插图清单缓存，使后续直接导出/再保存仍用正确资源。
                 if let Some(base) = pinned_base {
@@ -855,69 +790,6 @@ impl AppView {
                 v.report(format!("已保存 {}", path.display()), cx);
             },
         );
-    }
-    /// 请求删除恢复存档：首次点击标记确认，再次点击才真正删除。
-    /// 只接受恢复文件名，绝不删除正式项目。
-    pub(super) fn request_delete_recovery(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.project.delete_confirm.as_ref() == Some(&path) {
-            self.project.delete_confirm = None;
-            let name_ok = path.file_name().is_some_and(|n| {
-                let n = n.to_string_lossy();
-                n == "recovery.ngproj" || (n.starts_with("recovery-") && n.ends_with(".ngproj"))
-            });
-            if name_ok {
-                match fs::remove_file(&path) {
-                    Ok(()) => {
-                        self.project.recoveries = project::recovery_infos();
-                        self.report(format!("已删除恢复存档 {}", path.display()), cx);
-                    }
-                    Err(e) => self.report(format!("删除失败：{e}"), cx),
-                }
-            }
-        } else {
-            self.project.delete_confirm = Some(path);
-            self.report("再次点击「确认删除」才会删除（可能含未保存书稿）", cx);
-        }
-        cx.notify();
-    }
-    /// 清理候选：全局模式保留最近 N 份；按书籍模式每本书各保留最近 N 份
-    /// （报告 Phase 2：多书交替编辑时旧书存档不被新书挤掉）。
-    pub(super) fn cleanup_candidates(&self) -> Vec<PathBuf> {
-        cleanup_paths(
-            &self.project.recoveries,
-            self.project.keep,
-            self.project.keep_per_book,
-        )
-    }
-    /// 保留最近 N 份恢复存档（份数可配置，可按书籍分组），清理更旧的；需二次确认。
-    pub(super) fn request_recovery_cleanup(&mut self, cx: &mut Context<Self>) {
-        if self.project.cleanup_confirm {
-            self.project.cleanup_confirm = false;
-            let keep = self.project.keep;
-            let old = self.cleanup_candidates();
-            let mut n = 0;
-            for p in old {
-                if fs::remove_file(&p).is_ok() {
-                    n += 1;
-                }
-            }
-            self.project.recoveries = project::recovery_infos();
-            let scope = if self.project.keep_per_book {
-                format!("每本书各保留最近 {keep} 份")
-            } else {
-                format!("保留最近 {keep} 份")
-            };
-            self.report(format!("已清理 {n} 份旧恢复存档（{scope}）"), cx);
-        } else {
-            self.project.cleanup_confirm = true;
-            let scope = if self.project.keep_per_book {
-                format!("每本书各保留最近 {} 份", self.project.keep)
-            } else {
-                format!("保留最近 {} 份", self.project.keep)
-            };
-            self.report(format!("再次点击确认：{scope}恢复存档，删除其余"), cx);
-        }
-        cx.notify();
     }
     /// 导出章节标题列表（顺序/标题/字数/检查标记），对应 txtFormat 的「导出章节标题列表」。
     pub(super) fn export_chapter_list(&mut self, cx: &mut Context<Self>) {
@@ -1020,7 +892,7 @@ impl AppView {
         let l = self.loaded.as_ref()?;
         let base = self.export.base.as_deref().or_else(|| {
             // 恢复存档不是小说所在目录；缺少来源时要求明确选择。
-            if l.from_project {
+            if !matches!(l.origin, DocumentOrigin::ImportedText) {
                 return None;
             }
             let source = l.source.as_deref()?;
@@ -1127,7 +999,8 @@ impl AppView {
         // 无任何锚点（手动基准 / 源路径 / 已保存项目）时没有资源基准。
         let has_anchor = self.export.resource_base.is_some()
             || l.source.is_some()
-            || (l.from_project && !self.project.label.is_empty());
+            || (!matches!(l.origin, DocumentOrigin::ImportedText)
+                && !self.project.label.is_empty());
         if !has_anchor {
             return None;
         }
@@ -1348,6 +1221,9 @@ impl AppView {
                 v.rules = RuleLibrary::from_json(s)?;
                 v.rule_page = 0;
                 v.literal_page = 0;
+                // NG-107：整库替换使旧编辑会话失效。
+                v.rule_editor.open = false;
+                v.rule_editor.edit_id = None;
                 Ok("已导入规则库，请逐条启用".into())
             },
             cx,
@@ -1519,41 +1395,6 @@ impl AppView {
             Ok(_) => self.report(format!("已打开输出目录：{}", dir.display()), cx),
             Err(e) => self.report(format!("打开目录失败：{e}"), cx),
         }
-    }
-}
-
-/// 恢复存档清理候选（纯逻辑）：入参须新→旧排序。
-/// 全局模式保留最近 keep 份；按书籍模式每本书各保留最近 keep 份，
-/// 无标题的存档按文件名（不含扩展名）归组。
-fn cleanup_paths(
-    recoveries: &[project::RecoveryInfo],
-    keep: usize,
-    per_book: bool,
-) -> Vec<PathBuf> {
-    if per_book {
-        let mut groups: std::collections::BTreeMap<String, Vec<&project::RecoveryInfo>> =
-            std::collections::BTreeMap::new();
-        for info in recoveries {
-            let title = info.title.clone().unwrap_or_else(|| {
-                info.path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            groups.entry(title).or_default().push(info);
-        }
-        // 全局新→旧，分组后组内仍保持新→旧。
-        groups
-            .values()
-            .flat_map(|g| g.iter().skip(keep).map(|i| i.path.clone()))
-            .collect()
-    } else {
-        recoveries
-            .iter()
-            .skip(keep)
-            .map(|i| i.path.clone())
-            .collect()
     }
 }
 
@@ -1767,6 +1608,9 @@ mod tests {
         assert!(!embed_font_on_load(None, false));
     }
 
+    /// NG-108：恢复存档文件名判定统一口径——测试已随实现移入
+    /// [`crate::recovery`]（is_recovery_file_name_covers_old_and_new_formats）。
+
     #[test]
     fn manual_txt_encoding_is_strict_and_preserves_source_metadata() {
         let path = Path::new("示例.txt");
@@ -1790,39 +1634,6 @@ mod tests {
         let bytes = b"\xEF\xBB\xBFtxt";
         assert!(parse_txt(path, bytes, Some(Encoding::Big5)).is_err());
         assert_eq!(parse_txt(path, bytes, None).unwrap().book.to_text(), "txt");
-    }
-
-    fn info(path: &str, title: Option<&str>) -> project::RecoveryInfo {
-        project::RecoveryInfo {
-            path: PathBuf::from(path),
-            title: title.map(str::to_owned),
-            modified: None,
-            bytes: 0,
-        }
-    }
-
-    #[test]
-    fn cleanup_paths_global_and_per_book_retention() {
-        // 新→旧：书A 3 份、书B 2 份、无标题 1 份。
-        let list = vec![
-            info("/r/a1.ngproj", Some("书A")),
-            info("/r/b1.ngproj", Some("书B")),
-            info("/r/a2.ngproj", Some("书A")),
-            info("/r/a3.ngproj", Some("书A")),
-            info("/r/b2.ngproj", Some("书B")),
-            info("/r/recovery-x.ngproj", None),
-        ];
-        // 全局保留 2 份：只留最新的 a1、b1。
-        let old = cleanup_paths(&list, 2, false);
-        assert_eq!(old.len(), 4);
-        assert!(!old.contains(&PathBuf::from("/r/a1.ngproj")));
-        assert!(!old.contains(&PathBuf::from("/r/b1.ngproj")));
-        // 按书籍各保留 2 份：书A 删 a3，书B 全留，无标题按文件名归组全留。
-        let old = cleanup_paths(&list, 2, true);
-        assert_eq!(old, vec![PathBuf::from("/r/a3.ngproj")]);
-        // 每书保留 5 份时无可清理；全局保留 6 份（全部）时无可清理。
-        assert!(cleanup_paths(&list, 5, true).is_empty());
-        assert!(cleanup_paths(&list, 6, false).is_empty());
     }
 
     #[test]

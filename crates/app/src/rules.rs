@@ -1,7 +1,7 @@
 //! 规则库面板：正则规则/字面清单/规则方案/沙盒，以及错字敏感词审阅、
 //! 替换对与拼音词表的管理界面（报告 §6.2 / §7.1 模块拆分）。
 //! 词表增删改的业务逻辑在 dictionary.rs，授权收回规则（P0-04）在那里执行。
-use super::panels::{button, choice, clickable, column, heading, note, pager, row, toggle};
+use super::panels::{button, choice, clickable, column, heading, note, pager, pill, row, toggle};
 use super::*;
 
 impl AppView {
@@ -88,11 +88,17 @@ impl AppView {
                 groups.sort();
                 groups.dedup();
                 let mut r = row().id("rule-groups");
+                // NG-118/D06：分组筛选 chip 恒可点击（enabled 与 selected 解耦）——
+                // 选中态只做 pill 配色呈现。旧实现把 active 传给 clickable 的
+                // enabled，未选中的分组被禁用无法点击切换。
                 r = r.child(clickable(
                     cx,
                     "group-all",
-                    note(format!("全部 ({})", self.rules.rules.len())),
-                    self.rule_editor.group_filter.is_empty(),
+                    pill(
+                        format!("全部 ({})", self.rules.rules.len()),
+                        self.rule_editor.group_filter.is_empty(),
+                    ),
+                    true,
                     |v, cx| {
                         v.rule_editor.group_filter.clear();
                         v.rule_page = 0;
@@ -105,8 +111,8 @@ impl AppView {
                     r = r.child(clickable(
                         cx,
                         ("group", gi),
-                        note(g),
-                        active,
+                        pill(g, active),
+                        true,
                         move |v, cx| {
                             v.rule_editor.group_filter = gg.clone();
                             v.rule_page = 0;
@@ -421,7 +427,7 @@ impl AppView {
             .rounded_md()
             .border_1()
             .border_color(rgb(0xbad2c8))
-            .child(note(if self.rule_editor.edit_index.is_some() {
+            .child(note(if self.rule_editor.edit_id.is_some() {
                 "编辑规则（保存前不生效）"
             } else {
                 "新建规则（保存后默认关闭）"
@@ -448,6 +454,8 @@ impl AppView {
     fn rule_card(&self, i: usize, cx: &Context<Self>) -> gpui::Div {
         use super::core::rules::Mode;
         let rule = &self.rules.rules[i];
+        // NG-107：编辑按钮按稳定 ID 定位目标（列表重排不影响）。
+        let rule_id = rule.id;
         let (mode, color) = match rule.mode() {
             Mode::Highlight => ("仅审阅", 0x167769),
             Mode::Replace => ("替换", 0x90550c),
@@ -498,7 +506,7 @@ impl AppView {
                 row()
                     .id(("rule-ops", i))
                     .child(button(cx, "编辑", true, move |v, cx| {
-                        v.open_rule_editor(Some(i), cx)
+                        v.open_rule_editor(Some(rule_id), cx)
                     }))
                     .child(button(cx, "复制", true, move |v, cx| {
                         v.duplicate_rule(i, cx)

@@ -57,15 +57,18 @@ const ILLUSTRATION_CSS: &str = ".illustration { text-align: center; margin: 1em 
 
 /// 正文插图引用：`![描述](路径)`。描述可空；路径可含空格（P0-05），
 /// 不含换行与右括号，首尾空白在使用处去除。
+/// NG-124（二轮）：描述不得跨行——结构识别（保护/指纹/资源收集）与逐行渲染
+/// 同一语法，跨行「引用」在渲染中本就不成立，不得让上一行的未闭合前缀
+/// 吞并下一行合法引用。
 static IMAGE_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)\n]+)\)").unwrap());
+    LazyLock::new(|| Regex::new(r"!\[([^\]\n]*)\]\(([^)\n]+)\)").unwrap());
 
 /// 行内安全子集：插图引用、白名单成对强调标签（无属性、内层无 `<`）、`<br>`。
 /// 组 1/2=插图 alt/path；组 3/4/5=开标签/内层/闭标签；其余为 br。
 /// 白名单外标签、带属性标签、不配对标签一律 XML 转义为字面（保 EPUB well-formed）。
 static INLINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"!\[([^\]]*)\]\(([^)\n]+)\)|<(em|strong|b|i|sub|sup)>([^<]*)</(em|strong|b|i|sub|sup)>|<br\s*/?>",
+        r"!\[([^\]\n]*)\]\(([^)\n]+)\)|<(em|strong|b|i|sub|sup)>([^<]*)</(em|strong|b|i|sub|sup)>|<br\s*/?>",
     )
     .unwrap()
 });
@@ -86,13 +89,15 @@ pub(crate) struct ImageItem {
 }
 
 /// 全书插图集合：去重后的图片项 + 原始路径到项下标的映射。
+/// NG-126（二轮）：pub 供 `write_epub_with_images` 返回实际写入 EPUB 的同一份
+/// （字段保持 crate 可见）。
 #[derive(Default)]
-pub(crate) struct Images {
-    pub items: Vec<ImageItem>,
-    pub by_path: HashMap<String, usize>,
+pub struct Images {
+    pub(crate) items: Vec<ImageItem>,
+    pub(crate) by_path: HashMap<String, usize>,
     /// 无法嵌入的插图引用（文件缺失/不可读/空文件/格式不支持/无基准目录），
     /// 按首次出现顺序去重。导出前据此明确报错，不再静默保留字面。
-    pub missing: Vec<String>,
+    pub(crate) missing: Vec<String>,
 }
 
 /// 资源内容版本清单（R13/NG-074）：插图（按原始引用路径）、字体、封面的实际内容
@@ -102,8 +107,18 @@ pub fn resource_manifest(
     book: &crate::model::OwnedBook,
     options: &ExportOptions,
 ) -> std::collections::BTreeMap<String, u64> {
-    let mut m = std::collections::BTreeMap::new();
     let images = collect_images(&book.as_book(), options.image_base.as_deref());
+    resource_manifest_from_images(&images, options)
+}
+
+/// NG-126（二轮）：从**实际读取并写入 EPUB 的**插图集合构建资源清单——
+/// 与打包使用同一份字节，消除「打包读 A、清单重读磁盘 B」的时间窗口；
+/// 字体/封面仍取 options 的源字节（与续跑重算同一比较基准）。
+pub fn resource_manifest_from_images(
+    images: &Images,
+    options: &ExportOptions,
+) -> std::collections::BTreeMap<String, u64> {
+    let mut m = std::collections::BTreeMap::new();
     for (raw, &idx) in &images.by_path {
         m.insert(
             format!("image:{raw}"),
@@ -240,8 +255,11 @@ static PROTECTED_SPAN: LazyLock<Regex> = LazyLock::new(|| {
     // 字符（! [ ] ( )）与中文句读（。，、；：！？「」『』），避免吞并后续图片
     // 引用或正文，也不误改中文 URL 本身。图片引用优先匹配。
     // NG-100：URL 还须止于 `<`，避免把紧邻的 HTML 标签（如 `…com<a>`）吞进 URL。
+    // NG-124（二轮）：图片描述不跨行（与逐行渲染同一语法，未闭合前缀不吞并
+    // 下一行）；IPv6 字面量主机（https://[2001:db8::1]/…）整体受保护——通用
+    // URL 分支止于 `[`/`]`，须在它之前给出 IPv6 分支。
     Regex::new(
-        r"!\[([^\]]*)\]\(([^)\n]+)\)|<[^>\n]+>|(?i:https?://)[^\s!\[\]（）。，、；：！？「」『』<]+",
+        r"!\[([^\]\n]*)\]\(([^)\n]+)\)|<[^>\n]+>|(?i:https?://)\[[0-9a-fA-F:.]+\][^\s!（）。，、；：！？「」『』<]*|(?i:https?://)[^\s!\[\]（）。，、；：！？「」『』<]+",
     )
     .unwrap()
 });
@@ -307,6 +325,110 @@ pub fn overlaps_protected(
     protected
         .iter()
         .any(|p| range.start < p.end && p.start < range.end)
+}
+
+/// NG-110：结构指纹——受保护结构（图片引用按路径归一、URL、HTML 标签）的
+/// 文本序列，按出现顺序。alt 不计入（可转换）。替换前后指纹不一致即结构被
+/// 改写（如替换文本拼出残缺语法、删除吞掉标记），供规则管线事后校验
+/// （fail-safe 提示，不阻断）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StructureFingerprint(pub Vec<String>);
+
+/// 提取正文的受保护结构指纹（NG-110）。
+pub fn structure_fingerprint(body: &str) -> StructureFingerprint {
+    let mut spans = Vec::new();
+    for m in PROTECTED_SPAN.captures_iter(body) {
+        match (m.get(1), m.get(2)) {
+            (Some(_alt), Some(path)) => spans.push(format!("![]({})", path.as_str())),
+            _ => spans.push(m.get(0).expect("必有整体匹配").as_str().to_owned()),
+        }
+    }
+    StructureFingerprint(spans)
+}
+
+impl StructureFingerprint {
+    /// 多重集对称差：替换前后不一致的结构处数（0=结构完好）。
+    pub fn diff_count(&self, other: &StructureFingerprint) -> usize {
+        let mut counts: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+        for s in &self.0 {
+            *counts.entry(s.as_str()).or_default() += 1;
+        }
+        for s in &other.0 {
+            *counts.entry(s.as_str()).or_default() -= 1;
+        }
+        counts.values().map(|c| c.unsigned_abs() as usize).sum()
+    }
+}
+
+/// NG-133（三轮）：两份书稿的受保护结构差异数——供桌面整理确认提交前校验：
+/// 损坏结构的自动整理结果不得提交进权威 Document（用户明确的结构性操作由
+/// 调用方区分，不经本函数）。
+pub fn structure_violation_count(
+    before: &crate::model::OwnedBook,
+    after: &crate::model::OwnedBook,
+) -> usize {
+    structure_fingerprint(&before.to_text()).diff_count(&structure_fingerprint(&after.to_text()))
+}
+
+/// NG-157/158（五轮）：结构校验须理解**操作意图**与**章节归属**——
+/// 文本校对逐章比对（第一章删一张图、第二章新增同路径图的全书对称差为 0，
+/// 必须按章捕获）；章节集合编辑（删除/去重/重排/拆分/合并）允许结构随整章
+/// 增删移动，但只允许**减少**结构（删除章），不允许新增或改写结构字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructureIntent {
+    /// 文本校对（规则/词对/查找替换/排版/自动整理）：逐章指纹必须不变。
+    TextCorrection,
+    /// 章节集合编辑（删除/去重/重排/拆分/合并/重分章）：结构随整章增删移动。
+    ChapterSetEdit,
+}
+
+/// NG-157/158（五轮）：按意图的章节级结构校验，返回违例数。
+/// - `TextCorrection`：章节数须相同且每章受保护结构指纹不变（防跨章抵消）；
+/// - `ChapterSetEdit`：全书结构多重集只允许**减少**（删除整章带走其结构），
+///   新增或改写结构字符串（保留章被修改）均计入违例。
+pub fn chapter_structure_violation_count(
+    before: &crate::model::OwnedBook,
+    after: &crate::model::OwnedBook,
+    intent: StructureIntent,
+) -> usize {
+    match intent {
+        StructureIntent::TextCorrection => {
+            let mut violations = before.chapters.len().abs_diff(after.chapters.len());
+            for (b, a) in before.chapters.iter().zip(after.chapters.iter()) {
+                violations +=
+                    structure_fingerprint(&b.body).diff_count(&structure_fingerprint(&a.body));
+            }
+            violations
+        }
+        StructureIntent::ChapterSetEdit => {
+            // 全书结构多重集（有序去重比较）：只允许减少，不允许新增/改写。
+            let spans = |book: &crate::model::OwnedBook| {
+                let mut v: Vec<String> = book
+                    .chapters
+                    .iter()
+                    .flat_map(|c| structure_fingerprint(&c.body).0)
+                    .collect();
+                v.sort();
+                v
+            };
+            let before_spans = spans(before);
+            let after_spans = spans(after);
+            let mut violations = 0usize;
+            let mut i = 0;
+            let mut j = 0;
+            while j < after_spans.len() {
+                if i < before_spans.len() && before_spans[i] == after_spans[j] {
+                    i += 1;
+                    j += 1;
+                } else {
+                    // after 中的结构在 before 找不到同串（新增或改写）。
+                    violations += 1;
+                    j += 1;
+                }
+            }
+            violations
+        }
+    }
 }
 
 /// NG-096/101（§8.2 区域模型）：图片引用的**整体**字节区间（`![alt](路径)` 全段）。
@@ -573,6 +695,17 @@ pub fn write_epub<W: Write + Seek>(
     book: &Book<'_>,
     options: &ExportOptions,
 ) -> Result<()> {
+    write_epub_with_images(writer, book, options).map(|_| ())
+}
+
+/// NG-126（二轮）：与 [`write_epub`] 相同，另返回**实际读取并写入 EPUB 的**
+/// 插图集合——调用方据此构建资源快照，消除「打包读 A、清单重读 B」的时间窗口
+///（资源快照与打包字节同源）。
+pub fn write_epub_with_images<W: Write + Seek>(
+    writer: W,
+    book: &Book<'_>,
+    options: &ExportOptions,
+) -> Result<Images> {
     let author = book.author.as_deref().filter(|s| !s.trim().is_empty());
     let cover_image = match &options.cover {
         Cover::Text => None,
@@ -670,7 +803,7 @@ pub fn write_epub<W: Write + Seek>(
         })?;
     }
     zip.finish()?.flush()?;
-    Ok(())
+    Ok(images)
 }
 
 /// 校验封面图片并给出扩展名；只接受 EPUB 核心图片类型。

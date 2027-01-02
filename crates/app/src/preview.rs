@@ -235,6 +235,8 @@ impl AppView {
         self.preview = Some(preview);
         self.show_original = false;
         self.selected = index;
+        // NG-151（四轮）：新预览即新正文版本——递增预览修订（旧选区坐标失效）。
+        self.preview_rev = self.preview_rev.wrapping_add(1);
         self.refresh(cx);
         self.report("预览中 · 确认前不会修改正文", cx);
     }
@@ -242,7 +244,33 @@ impl AppView {
         let Some(mut preview) = self.preview.take() else {
             return;
         };
-        // 先恢复审核临时方案（结束 self 的可变借用），再取文档提交预览。
+        // NG-159（五轮）：先校验后消费——所有可能失败的验证（结构/版本）
+        // 发生在 take() 整理记录与 restore_audit_plan 之前；校验失败时预览
+        // 连同 organize 记录原样保留（丢失记录会破坏重复整理防护）。
+        // NG-145/157/158（四/五轮）：预览确认对**最终候选书稿**按操作意图做
+        // 结构校验——用户可能在预览中拒绝了破坏性修改，最终结果恢复合法即
+        // 允许确认。文本校对预览（structural=false）逐章比对（防跨章抵消）；
+        // 章节集合编辑预览（structural=true）允许结构随整章增删移动。
+        if let Some(l) = self.loaded.as_ref() {
+            let intent = if preview.structural {
+                core::epub::StructureIntent::ChapterSetEdit
+            } else {
+                core::epub::StructureIntent::TextCorrection
+            };
+            let violations =
+                core::epub::chapter_structure_violation_count(l.doc.book(), &preview.next, intent);
+            if violations > 0 {
+                self.preview = Some(preview);
+                self.report(
+                    format!(
+                        "结构校验未通过：图片/链接结构变化 {violations} 处，已拒绝确认；请在预览中拒绝该处修改或修正规则"
+                    ),
+                    cx,
+                );
+                return;
+            }
+        }
+        // 校验通过后才恢复审核临时方案并消费整理记录。
         self.restore_audit_plan(cx);
         let record = preview.organize.take();
         let Some(l) = self.loaded.as_mut() else {
@@ -360,6 +388,11 @@ impl AppView {
                     move |v, cx| {
                         if let (Some(p), Some(l)) = (&mut v.preview, &v.loaded) {
                             p.toggle_skip(i, &l.doc);
+                            // NG-151/152（四轮）：整章跳过/恢复同样改变预览正文。
+                            // NG-166（五轮）：锚点/拖选一并清理。
+                            v.preview_rev = v.preview_rev.wrapping_add(1);
+                            v.read_anchor = None;
+                            v.read_selecting = false;
                             v.show_original = false;
                             v.refresh(cx);
                         }
@@ -474,6 +507,15 @@ impl AppView {
                                     move |v, cx| {
                                         if let (Some(p), Some(l)) = (&mut v.preview, &v.loaded) {
                                             p.toggle_reject(i, kk, &l.doc);
+                                            // NG-151/152（四轮）：预览正文变化——
+                                            // 递增预览修订（选区版本键失效）并刷新
+                                            // 统计（预览字数不再沿用初始值）。
+                                            // NG-166（五轮）：锚点/拖选一并清理
+                                            //（旧锚点经 Shift 扩选重新带入旧坐标）。
+                                            v.preview_rev = v.preview_rev.wrapping_add(1);
+                                            v.read_anchor = None;
+                                            v.read_selecting = false;
+                                            v.refresh_stats(cx);
                                             cx.notify();
                                         }
                                     },

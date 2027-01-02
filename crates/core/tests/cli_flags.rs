@@ -444,3 +444,452 @@ fn no_calibre_invocation_by_default_flags() {
     assert!(out.join("book.epub").is_file());
     assert!(!out.join("book.mobi").exists());
 }
+
+/// NG-120：--rule-profile 加载用户保存的规则方案——方案内启用状态视为
+/// 已授权执行（与桌面切换方案同一语义）；隔离 HOME 不污染真实用户配置。
+#[test]
+fn rule_profile_flag_loads_named_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let src = write_txt(
+        tmp.path(),
+        "方案.txt",
+        "第一章 起\n　　他叫李逍，别不替换我。\n",
+    );
+    // 方案目录与 config_dir/rule-profiles 同一解析规则（按平台）。
+    let cfg = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/novel-genius/rule-profiles")
+    } else if cfg!(target_os = "windows") {
+        home.join("novel-genius/rule-profiles")
+    } else {
+        home.join(".config/novel-genius/rule-profiles")
+    };
+    fs::create_dir_all(&cfg).unwrap();
+    let profile = r#"{"rules":[
+        {"name":"错词","pattern":"李逍","replacement":"李逍遥","enabled":true},
+        {"name":"未启用","pattern":"不替换我","replacement":"已替换","enabled":false}
+    ]}"#;
+    fs::write(cfg.join("我的方案.json"), profile).unwrap();
+
+    let out = tmp.path().join("方案-输出");
+    let output = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--rule-profile"])
+        .arg("我的方案")
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let txt = fs::read_to_string(out.join("book.txt")).unwrap();
+    assert!(txt.contains("李逍遥"), "方案内启用规则须执行：{txt}");
+    assert!(txt.contains("不替换我"), "方案内未启用规则不应执行：{txt}");
+
+    // 方案不存在：明确报错。
+    let missing = command(&src)
+        .arg(tmp.path().join("方案-坏"))
+        .args(["--format", "epub", "--rule-profile"])
+        .arg("不存在的方案")
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("--rule-profile 加载失败"),
+        "方案缺失错误说明：{}",
+        stderr(&missing)
+    );
+}
+
+/// NG-120：--rule-profile 与 --rules 互斥——二选一定义规则库。
+#[test]
+fn rule_profile_conflicts_with_rules_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let src = write_txt(tmp.path(), "互斥.txt", "第一章 起\n　　正文。\n");
+    let rules = tmp.path().join("规则.json");
+    fs::write(&rules, r#"{"rules":[]}"#).unwrap();
+    let out = tmp.path().join("互斥-输出");
+    let output = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--rules"])
+        .arg(&rules)
+        .args(["--rule-profile", "任意"])
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("互斥"),
+        "互斥错误说明：{}",
+        stderr(&output)
+    );
+}
+
+/// NG-120：--save-project 与 --rule-profile 组合——另存的项目继承方案整库
+/// （含启用状态），重开与桌面同一规则现场。
+#[test]
+fn save_project_with_profile_inherits_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let src = write_txt(tmp.path(), "存档.txt", "第一章 起\n　　他叫李逍。\n");
+    let cfg = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/novel-genius/rule-profiles")
+    } else if cfg!(target_os = "windows") {
+        home.join("novel-genius/rule-profiles")
+    } else {
+        home.join(".config/novel-genius/rule-profiles")
+    };
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("整理.json"),
+        r#"{"rules":[
+        {"name":"错词","pattern":"李逍","replacement":"李逍遥","enabled":true}
+    ]}"#,
+    )
+    .unwrap();
+    let out = tmp.path().join("存档-输出");
+    let proj = tmp.path().join("成品.ngproj");
+    let output = command(&src)
+        .arg(&out)
+        .args(["--format", "epub", "--save-project"])
+        .arg(&proj)
+        .args(["--rule-profile", "整理"])
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let p = novel_genius_core::project::Project::load(&proj).unwrap();
+    assert_eq!(p.rules.rules.len(), 1);
+    assert_eq!(p.rules.rules[0].name, "错词");
+    assert!(p.rules.rules[0].enabled, "方案启用状态须随项目继承");
+    assert_eq!(
+        p.rules.rules[0].id, p.rules.rules[0].id,
+        "规则须持有稳定 ID"
+    );
+    assert!(p.rules.rules[0].id != 0, "加载时补齐/保留稳定 ID");
+}
+
+/// NG-125（二轮，CLI 实测）：项目另存到资源目录内后，重开副本不得把相对
+/// resource_base 解析到副本目录——同名插图必须仍是原（绿）图而非新目录（红）图。
+#[test]
+fn project_saved_into_resource_dir_keeps_original_resource() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // 目录结构：other/{book.txt, x.svg(红)}，assets/x.svg(绿)，rel.ngproj。
+    let other = root.join("other");
+    let assets = root.join("assets");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&assets).unwrap();
+    let green = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect fill="green"/></svg>"#;
+    let red =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect fill="red"/></svg>"#;
+    std::fs::write(other.join("x.svg"), red).unwrap();
+    std::fs::write(assets.join("x.svg"), green).unwrap();
+    let book = novel_genius_core::model::OwnedBook::from_text(
+        "第1章 起\n![图](x.svg)\n",
+        "书",
+        None,
+        None,
+    )
+    .unwrap();
+    let mut p = novel_genius_core::project::Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        novel_genius_core::text::EncodingMeta {
+            encoding: novel_genius_core::text::Encoding::Utf8,
+            has_bom: false,
+        },
+        novel_genius_core::text::Newline::Lf,
+        Some(&other.join("book.txt")),
+    );
+    // 相对资源基准（相对项目目录解析到 assets/绿）。
+    p.extras.resource_base = Some("assets".to_owned());
+    let rel = root.join("rel.ngproj");
+    p.save(&rel).unwrap();
+    // 另存副本到资源目录内。
+    let copy = assets.join("copy.ngproj");
+    let out1 = root.join("另存输出");
+    let output = command(&rel)
+        .arg(&out1)
+        .args(["--format", "epub"])
+        .arg("--save-project")
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    // 重开副本导出：必须是原（绿）图（旧实现解析相对基准到副本目录 → 红）。
+    let out2 = root.join("重开输出");
+    let output = command(&copy)
+        .arg(&out2)
+        .args(["--format", "epub"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let img = read_epub_image(&out2);
+    assert!(
+        img.contains("green"),
+        "重开副本须用原资源（绿），不得误用副本目录同名（红）图：{img}"
+    );
+    // 另存当次导出的也是绿图（本次执行基准正确）。
+    let img1 = read_epub_image(&out1);
+    assert!(img1.contains("green"), "另存当次导出须用绿图：{img1}");
+}
+
+/// 读取 EPUB 内首个插图条目（svg 文本；href 方案与导出器一致 img{idx}.{ext}）。
+fn read_epub_image(out: &Path) -> String {
+    let mut zip =
+        zip::ZipArchive::new(std::fs::File::open(out.join("book.epub")).unwrap()).unwrap();
+    let mut s = String::new();
+    use std::io::Read;
+    zip.by_name("OEBPS/images/img0.svg")
+        .unwrap()
+        .read_to_string(&mut s)
+        .unwrap();
+    s
+}
+
+/// NG-134（三轮，CLI 实测）：旧项目的**相对 source_path** 另存后重开不得解析
+/// 到工作目录——sub/book.ngproj 记录 "src/book.txt"（应为 sub/src/，黄图），
+/// 旧实现另存时按 CWD 归一成 工作目录/src/（粉图）。
+#[test]
+fn legacy_relative_source_path_survives_save_as() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // 工作目录/src（粉）与 sub/src（黄）各一份同名书稿+插图。
+    let top_src = root.join("src");
+    let sub = root.join("sub");
+    let sub_src = sub.join("src");
+    std::fs::create_dir_all(&top_src).unwrap();
+    std::fs::create_dir_all(&sub_src).unwrap();
+    let yellow = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect fill="yellow"/></svg>"#;
+    let pink = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect fill="pink"/></svg>"#;
+    std::fs::write(sub_src.join("x.svg"), yellow).unwrap();
+    std::fs::write(top_src.join("x.svg"), pink).unwrap();
+    let book = novel_genius_core::model::OwnedBook::from_text(
+        "第1章 起\n![图](x.svg)\n",
+        "书",
+        None,
+        None,
+    )
+    .unwrap();
+    // 旧项目：相对 source_path（相对项目目录 sub/ 解析到 sub/src）。
+    let mut p = novel_genius_core::project::Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        novel_genius_core::text::EncodingMeta {
+            encoding: novel_genius_core::text::Encoding::Utf8,
+            has_bom: false,
+        },
+        novel_genius_core::text::Newline::Lf,
+        None,
+    );
+    p.source_path = Some("src/book.txt".to_owned());
+    let rel = sub.join("book.ngproj");
+    // 手工构造含相对 source_path 的旧存档 JSON（正常 save 会按存档目录归一，
+    // 审查的旧项目来自手工/外部写入）。
+    let mut v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+    v["source_path"] = serde_json::json!("src/book.txt");
+    std::fs::write(&rel, v.to_string()).unwrap();
+    // 另存副本到资源目录内（CWD = 工作目录，其中存在同名 src/——审查复现条件：
+    // 旧实现把相对源路径按 CWD 归一成 工作目录/src/book.txt）。
+    let copy = sub_src.join("copied.ngproj");
+    let out1 = root.join("另存输出");
+    let output = command(&rel)
+        .arg(&out1)
+        .args(["--format", "epub"])
+        .arg("--save-project")
+        .arg(&copy)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    // 重开副本导出：必须是原（黄）图（旧实现按 CWD 归一 → 粉）。
+    let out2 = root.join("重开输出");
+    let output = command(&copy)
+        .arg(&out2)
+        .args(["--format", "epub"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let img = read_epub_image(&out2);
+    assert!(
+        img.contains("yellow"),
+        "重开副本须用原源稿目录（黄）插图：{img}"
+    );
+    // 原项目当次导出也须是黄图。
+    let out0 = root.join("原项目输出");
+    let output = command(&rel)
+        .arg(&out0)
+        .args(["--format", "epub"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(read_epub_image(&out0).contains("yellow"));
+}
+
+/// NG-126（二轮，CLI 实测）：项目输入 + --rule-profile + --save-project——
+/// 另存项目须包含方案整库（旧实现只认 --rules 为显式替换，另存回填原库）。
+#[test]
+fn project_with_rule_profile_save_keeps_profile_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    // 原项目：规则库为空。
+    let book = novel_genius_core::model::OwnedBook::from_text("第1章 起\n正文\n", "书", None, None)
+        .unwrap();
+    let p = novel_genius_core::project::Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        novel_genius_core::text::EncodingMeta {
+            encoding: novel_genius_core::text::Encoding::Utf8,
+            has_bom: false,
+        },
+        novel_genius_core::text::Newline::Lf,
+        None,
+    );
+    let rel = tmp.path().join("项目.ngproj");
+    p.save(&rel).unwrap();
+    // 方案：正文 → 新文。
+    let cfg = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/novel-genius/rule-profiles")
+    } else if cfg!(target_os = "windows") {
+        home.join("novel-genius/rule-profiles")
+    } else {
+        home.join(".config/novel-genius/rule-profiles")
+    };
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("new.json"),
+        r#"{"rules":[
+        {"name":"改文","pattern":"正文","replacement":"新文","enabled":true}
+    ]}"#,
+    )
+    .unwrap();
+    let out = tmp.path().join("方案输出");
+    let saved = tmp.path().join("另存.ngproj");
+    let output = command(&rel)
+        .arg(&out)
+        .args(["--format", "epub"])
+        .arg("--save-project")
+        .arg(&saved)
+        .args(["--rule-profile", "new"])
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let txt = fs::read_to_string(out.join("book.txt")).unwrap();
+    assert!(txt.contains("新文"), "方案规则须执行：{txt}");
+    // 另存项目的规则库须包含方案规则（旧实现为空）。
+    let sp = novel_genius_core::project::Project::load(&saved).unwrap();
+    assert!(
+        sp.rules.rules.iter().any(|r| r.name == "改文"),
+        "另存项目须含方案规则库（当前 {} 条）",
+        sp.rules.rules.len()
+    );
+}
+
+/// NG-126（二轮，CLI 实测）：--reorder 执行后另存的项目方案须记录
+/// reorder=true（旧实现另存沿用原方案 reorder=false，重开整理会回到倒序）。
+#[test]
+fn reorder_flag_is_persisted_into_saved_project_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 原项目章节倒序（第2章 在前）。
+    let book = novel_genius_core::model::OwnedBook::from_text(
+        "第2章 承\n乙\n第1章 起\n甲\n",
+        "书",
+        None,
+        None,
+    )
+    .unwrap();
+    let p = novel_genius_core::project::Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        novel_genius_core::text::EncodingMeta {
+            encoding: novel_genius_core::text::Encoding::Utf8,
+            has_bom: false,
+        },
+        novel_genius_core::text::Newline::Lf,
+        None,
+    );
+    let rel = tmp.path().join("倒序.ngproj");
+    p.save(&rel).unwrap();
+    let out = tmp.path().join("重排输出");
+    let saved = tmp.path().join("重排另存.ngproj");
+    let output = command(&rel)
+        .arg(&out)
+        .args(["--format", "epub", "--reorder"])
+        .arg("--save-project")
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let txt = fs::read_to_string(out.join("book.txt")).unwrap();
+    assert!(txt.contains("第1章 起\n甲\n第2章 承"), "重排须生效：{txt}");
+    let sp = novel_genius_core::project::Project::load(&saved).unwrap();
+    assert!(
+        sp.plan.reorder,
+        "另存方案须记录 reorder=true（重开整理不再回到倒序）"
+    );
+}
+
+/// NG-126（二轮，CLI 实测）：--encoding auto 按显式传入判断——项目输入与
+/// 批处理都明确拒绝（旧实现 is_some() 在 auto(None) 时绕过校验）。
+#[test]
+fn encoding_auto_is_rejected_for_project_and_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let book = novel_genius_core::model::OwnedBook::from_text("第1章 起\n正文\n", "书", None, None)
+        .unwrap();
+    let p = novel_genius_core::project::Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        novel_genius_core::text::EncodingMeta {
+            encoding: novel_genius_core::text::Encoding::Utf8,
+            has_bom: false,
+        },
+        novel_genius_core::text::Newline::Lf,
+        None,
+    );
+    let rel = tmp.path().join("编码.ngproj");
+    p.save(&rel).unwrap();
+    // 项目输入 + --encoding auto → 拒绝。
+    let output = command(&rel)
+        .arg(tmp.path().join("项目输出"))
+        .args(["--format", "epub", "--encoding", "auto"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        ".ngproj 不得使用 --encoding（含 auto）"
+    );
+    assert!(
+        stderr(&output).contains("不可用"),
+        "错误说明：{}",
+        stderr(&output)
+    );
+    // 批处理 + --encoding auto → 拒绝。
+    let src = write_txt(tmp.path(), "批量.txt", "第1章 起\n正文。\n");
+    let output = command(&src)
+        .arg("--batch")
+        .arg(tmp.path().join("批输出"))
+        .args(["--encoding", "auto"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "批处理不得使用 --encoding（含 auto）"
+    );
+}

@@ -217,6 +217,7 @@ fn batch_matches_single_book_and_uses_selected_epub_style() {
     let mut job = job(tmp.path(), src);
     job.rules.literals.push("保留".into()); // 未授权清单不能生效
     job.rules.rules.push(RuleEntry {
+        id: novel_genius_core::rulelib::fresh_rule_id(),
         name: "字词".into(),
         pattern: "广告".into(),
         replacement: Some(" 亮".into()),

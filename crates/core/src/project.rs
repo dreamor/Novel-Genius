@@ -229,7 +229,9 @@ pub struct Project {
 
 /// 词法规范化路径：去掉 `.`、就地消解 `..`（不触碰文件系统、不解符号链接），
 /// 使相对资源基准与项目目录拼接后得到稳定可比较的路径。
-fn lexical_clean(path: &Path) -> PathBuf {
+/// 词法归一（不触碰文件系统、不解析符号链接）：拼 `.`、消 `..`。
+/// NG-162（五轮）：公开供桌面恢复保护统一文件身份比较（相对/绝对/别名）。
+pub fn lexical_clean(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -541,6 +543,8 @@ impl Project {
         project.validate()?;
         // 旧存档无章节 ID：加载时补齐，折叠等跨修订引用才稳定。
         project.book.ensure_ids();
+        // NG-107：旧存档规则库无稳定 ID：加载时补齐，规则编辑按 ID 定位目标。
+        project.rules.ensure_rule_ids();
         Ok(project)
     }
 }
@@ -580,7 +584,8 @@ fn write_json_temp(json: &str, path: &Path) -> Result<tempfile::NamedTempFile> {
 /// 带根路径（Unix `/tmp/…`、Windows `\tmp\…` 或盘符路径）一律视为绝对：
 /// Windows 上 `is_relative()` 对无盘符的根路径返回 true，若误判为相对会把它
 /// 拼到存档目录甚至当前盘符下（跨平台 CI 回归）。
-fn normalize_source_path(source: Option<&str>, path: &Path) -> Option<String> {
+/// 桌面另存后用它同步内存中的源路径与落盘存档一致（NG-113）。
+pub fn normalize_source_path(source: Option<&str>, path: &Path) -> Option<String> {
     let s = source.filter(|s| {
         let p = Path::new(s);
         p.is_relative() && !p.has_root()
@@ -726,6 +731,12 @@ impl Default for Recovery {
 }
 
 impl Recovery {
+    /// NG-136（三轮）：当前活动会话的恢复存档路径——删除保护据此区分「当前
+    /// 书稿的活副本」与「历史恢复存档」。
+    pub fn path(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap().path.clone()
+    }
+
     /// 仅分配路径，打开书时不创建、覆盖或删除任何文件。
     pub fn new() -> Self {
         Self::in_dir(config_dir())
@@ -952,6 +963,7 @@ mod tests {
     fn sample() -> Project {
         let mut rules = RuleLibrary::default();
         rules.rules.push(RuleEntry {
+            id: crate::rulelib::fresh_rule_id(),
             name: "替换".into(),
             pattern: "甲".into(),
             replacement: Some("乙".into()),
@@ -973,6 +985,22 @@ mod tests {
             Some(Path::new("/tmp/样例.txt")),
         )
         .unwrap()
+    }
+
+    /// NG-107：旧版项目存档的规则库无 id 字段——from_json 加载时补齐稳定 ID。
+    #[test]
+    fn old_project_rules_get_stable_ids() {
+        let json = sample().to_json().unwrap();
+        // 剥离 rules 内的 id 字段，模拟旧版存档。
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for r in v["rules"]["rules"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("id");
+        }
+        let loaded = Project::from_json(&v.to_string()).unwrap();
+        assert!(
+            loaded.rules.rules.iter().all(|r| r.id != 0),
+            "旧存档规则加载后必须持有稳定 ID"
+        );
     }
 
     /// R12 6.1：save_new 原子拒覆盖——目标已存在即失败，原文件不变；

@@ -100,13 +100,20 @@ pub struct FontEmbedInfo {
 }
 
 /// 调用方必须已独占创建本次任务的输出目录。
+/// 一次写出的结果：字体内嵌信息 + NG-126（二轮）实际写入 EPUB 的资源内容
+/// 版本清单（与打包同一份插图字节构建，供 publish_staged 绑定快照）。
+pub(crate) struct WriteOutputs {
+    pub font: Option<FontEmbedInfo>,
+    pub resources: std::collections::BTreeMap<String, u64>,
+}
+
 pub(crate) fn write_outputs(
     book: &Book<'_>,
     directory: &Path,
     formats: &[KindleFormat],
     converter: Option<&Path>,
     options: &epub::ExportOptions,
-) -> Result<Option<FontEmbedInfo>> {
+) -> Result<WriteOutputs> {
     // 插图缺失/不可读/格式不支持时明确失败，不再静默把图片标记留成字面文本。
     let missing = epub::missing_images(book, options.image_base.as_deref());
     if !missing.is_empty() {
@@ -130,7 +137,10 @@ pub(crate) fn write_outputs(
     };
     let epub_path = directory.join("book.epub");
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    epub::write_epub(temp.as_file_mut(), book, &opts)?;
+    // NG-126（二轮）：插图集合与写入 EPUB 的字节同源；资源清单用**源字体**
+    // （options 原值，与续跑重算同一比较基准）从同一份集合构建。
+    let images = epub::write_epub_with_images(temp.as_file_mut(), book, &opts)?;
+    let resources = epub::resource_manifest_from_images(&images, options);
     temp.persist_noclobber(&epub_path).map_err(|e| e.error)?;
     if !formats.is_empty() {
         if book.author.is_none() {
@@ -168,7 +178,10 @@ pub(crate) fn write_outputs(
             )?;
         }
     }
-    Ok(font_info)
+    Ok(WriteOutputs {
+        font: font_info,
+        resources,
+    })
 }
 
 pub(crate) fn filename(format: KindleFormat) -> &'static str {

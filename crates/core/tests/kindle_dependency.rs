@@ -77,7 +77,10 @@ fn epub_swapped_during_kindle_invalidates_kindle_and_retry_regenerates() {
     );
 
     // 续跑：reconcile 失效 EPUB/Kindle，重新制作正确的 E 成品。
+    // NG-106（二轮）：续跑会话携带发布时记录的制作身份（真实会话的进度里有
+    // pid；无 pid 的新会话面对有归属目录会被门禁拒绝接管）。
     let mut prog2 = PublishProgress::default();
+    prog2.set_publication_id(id.publication_id);
     assert!(out_e.reconcile_progress(
         &mut prog2,
         &dir_e,
