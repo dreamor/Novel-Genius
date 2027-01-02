@@ -3363,6 +3363,84 @@ mod tests {
         );
     }
 
+    /// NG-141 补格（五轮矩阵建议）：**Cancelled 状态 + Kindle 阶段部分完成**
+    /// 的会话恢复异 ID 目录（含完整 Kindle 产物）——归属不符拒绝，即使会话
+    /// 记录了 Kindle 摘要与身份。运行时同场景：目录成品不变。
+    #[test]
+    fn cancelled_session_with_kindle_progress_rejects_foreign_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_dir = tmp.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let input = write_input(&in_dir, "c.txt");
+        let out_dir = tmp.path().join("out");
+        // 任务 B 正常制作。
+        let job = BatchJob {
+            inputs: vec![input.clone()],
+            rules: RuleLibrary::default(),
+            out_dir: out_dir.clone(),
+            formats: vec![],
+            export_epub: true,
+        };
+        let reports_b = run(&job, None, |_, _, _| {});
+        assert!(reports_b[0].ok, "{}", reports_b[0].message);
+        let dir_b = out_dir.join("c");
+        let txt_b = fs::read_to_string(dir_b.join("book.txt")).unwrap();
+        // 任务 A：Cancelled 进度（模拟 Kindle 阶段中断）指向 B 的目录，
+        // 带 pid（与 B 不同）与已验证 TXT/EPUB 摘要——异 ID 拒绝。
+        let bytes = fs::read(&input).unwrap();
+        let progress_a = BookProgress {
+            file: input.display().to_string(),
+            dir: Some(dir_b.clone()),
+            stage: BookStage::Cancelled,
+            input_size: bytes.len() as u64,
+            input_mtime: fs::metadata(&input)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            input_hash: fnv1a(&bytes),
+            publish: crate::workflow::PublishSnapshot {
+                publication_id: Some(12345),
+                epub_done: true,
+                txt_checked: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 预检拒绝（异 ID）。
+        let session = BatchSession {
+            inputs: vec![input.clone()],
+            out_dir: out_dir.clone(),
+            recursive: false,
+            reports: vec![],
+            config: None,
+            books: vec![progress_a.clone()],
+            finished: false,
+        };
+        let audit = audit_resume_dirs(&session);
+        assert_eq!(audit[0].verdict, ResumeDirVerdict::Rejected);
+        // 运行时：B 成品不变，A 另配新目录。
+        let reports = run_controlled_with_hooks(
+            &job,
+            None,
+            &Plan::default(),
+            &ExportOptions::default(),
+            vec![],
+            &BatchControl::default(),
+            &BatchHooks {
+                resume: vec![progress_a],
+                persist: None,
+            },
+            |_, _, _| {},
+        );
+        assert!(reports[0].ok, "{}", reports[0].message);
+        assert!(reports[0].message.contains("归属校验未通过"));
+        assert_eq!(fs::read_to_string(dir_b.join("book.txt")).unwrap(), txt_b);
+        assert!(out_dir.join("c-2").join("book.epub").is_file());
+    }
+
     /// NG-106（二轮）：门禁单元——会话无制作身份而目录已有归属 → 拒绝；
     /// 双方都无身份（旧目录/旧会话）仍走产物摘要兼容路径。
     #[test]

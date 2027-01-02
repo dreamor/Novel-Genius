@@ -796,9 +796,13 @@ fn run(mut opts: Options) -> Result<()> {
         // 同一语义）——旧项目的相对 source_path 若按调用时 CWD 解释（另存时
         // from_book 的 absolute_source_path），副本重开会解析到工作目录的同名
         // 源稿（审查实测黄图变粉图）。
+        // NG-154（五轮）：源路径用**词法绝对化**（不解析符号链接）——
+        // bundle/a.txt（符号链接 → original/a.txt）的资源解释基准是 bundle/
+        // （用户所见目录）；canonicalize 会把基准漂移到 original/（审查实测
+        // 绿图变红图）。物理路径仅供文件身份判断。
         let original = project.source_path.clone().map(|sp| {
             if Path::new(&sp).is_relative() {
-                novel_genius_core::project::absolutize_resource(&sp, source.parent())
+                novel_genius_core::project::lexical_absolutize(&sp, source.parent())
             } else {
                 PathBuf::from(sp)
             }

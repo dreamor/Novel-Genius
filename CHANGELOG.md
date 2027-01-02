@@ -76,6 +76,8 @@
 - 相对路径打开恢复存档时来源保护失效（相对/绝对 PathBuf 直接比较不相等）：打开时词法绝对化 + 比较时 canonicalize→词法归一回退（`relative_recovery_source_is_protected`）。
 - 消耗型正则（\n→X）连续替换非末章结构性换行无限扩写（protect_boundaries 补回的换行衔接插入区间被续查当作命中）：结构性换行从查找/单处替换排除（`structural_newline_replace_does_not_expand_infinitely`）。
 - 阅读高亮消解 O(n²)（单行 8,000 命中 88 ms 超帧预算）：事件扫描线 O(n log n) + 同源相邻段延长。
+- 符号链接源路径被 canonicalize 解析为物理路径（bundle/a.txt → original/a.txt），另存副本重开后资源基准从 bundle/（绿）漂移到 original/（红）：`lexical_absolutize` 词法归一与 `absolutize_resource`（物理归一）语义分离，源路径保留符号链接语义（`symlinked_source_path_keeps_logical_resource_base`）。
+- 删除另一工作区仍在使用的恢复副本无任何提示：一分钟内仍在更新的存档在删除确认两阶段提示「可能属于另一个打开的窗口」（软保护；其数据安全由关闭前实存兜底保证）。
 - 批处理预检异步回调无请求序号（旧请求迟到解锁确认按钮）：`resume_audit_sequence` 作废过期回调。
 - 批处理续跑拒绝接管他任务目录时静默换新目录不留任何提示：预检审计（`audit_resume_dirs`）在确认面板报告拒收原因，运行时拒绝写明原因，原目录字节不变（`resume_audit_rejects_foreign_task_dir_and_reports_reason`）。
 - 规则编辑会话期间上移/删除/复制规则或导入规则库/切换方案后保存，会覆盖下标碰巧指向的其他规则：`RuleEntry` 持稳定 ID、编辑会话按 ID 定位、目标失效另存新规则并提示（`rule_editor_save_after_library_import_writes_new_rule_not_stale_index`、`move_and_delete_rule_keeps_edit_target`）。

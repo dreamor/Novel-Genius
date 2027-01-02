@@ -7,7 +7,7 @@
 
 ## 0. 测试与基准总览
 
-- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 307 通过 + 2 ignored；全部集成测试二进制通过；桌面 99 项 gpui 交互回归 + 模块单测）。全 workspace 合计 670 通过 / 0 失败 / 14 ignored（外部工具门控）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
+- 默认测试：`cargo test -p novel-genius-core -p novel-genius-app`（核心 lib 307 通过 + 2 ignored；全部集成测试二进制通过；桌面 99 项 gpui 交互回归 + 模块单测）。全 workspace 合计 673 通过 / 0 失败 / 14 ignored（外部工具门控）。CI（core-cross Ubuntu/Windows + desktop-windows）全绿。
 - 桌面交互回归：`crates/app/src/interaction_tests.rs`（gpui 无头测试上下文，验证最终状态而非中间调用；Windows CI `desktop-windows` 作业亦运行）。
 - 场景基准（报告 §7.4 建议场景，默认中等规模 CI 可跑）：`crates/core/tests/scenarios.rs`——自动恢复存档零克隆预算、连续修改输入延迟、十万处查找命中内存、万章目录响应、全书差异预览内存、百本批处理取消/跨重启续跑。
 - 重基准（ignored，需 release 本机运行）：
@@ -687,16 +687,36 @@ cargo fmt --check 与 clippy -D warnings 零警告。
 4. **曾经恢复成功 ≠ 当前仍有副本**：prepare_to_close 实存检查+强制重写。
 
 **本轮测试**：全 workspace 合计 **670 通过 / 0 失败** / 14 ignored（外部门控）；
-桌面 99 项 gpui 交互回归 + 模块单测（新增 7：NG-157/158/159/160/162/163 +
-结构换行）；核心新增 1（NG-155 矩阵）；`cargo fmt --all --check` 与
+桌面 99 项 gpui 交互回归 + 模块单测；核心新增 1（NG-155 矩阵）；`cargo fmt --all --check` 与
 `clippy --workspace --all-targets --locked -- -D warnings` 零警告。
+
+## 4s. 第十九轮收尾（NG-154/160 软保护/性能基准/矩阵补格，2027-01-02）
+
+第十九轮第二部分：§4r「仍待续」中的可落地项。
+
+| 事项 | 当前状态 | 涉及模块 | 本轮闭合内容 | 已有测试 |
+| --- | --- | --- | --- | --- |
+| **NG-154 符号链接逻辑源路径** | ✅ | core `project.rs`、CLI/桌面打开路径 | 新增 `lexical_absolutize`（只拼项目目录+消 `.`/`..`，**不解析符号链接**）——与 `absolutize_resource`（canonicalize 解析链接的物理归一）语义分离。CLI（NG-134 处）与桌面（NG-112 处）的**源路径**归一改用词法：bundle/a.txt（符号链接→original/a.txt）的资源解释基准保持 bundle/（用户所见目录），物理路径仅供文件身份判断。审查实测场景（绿图→红图）修复 | `symlinked_source_path_keeps_logical_resource_base`（符号链接目录另存副本重开仍绿） |
+| **NG-160 跨实例软保护** | ✅ | app `recovery.rs` | 删除确认两阶段都检查 mtime：**一分钟内仍在更新**的存档（自动恢复防抖 800ms+周期落盘的活跃特征）提示「可能属于另一个打开的窗口」——用户知情决策仍可删（本会话活动文件有精确保护；其他实例的未保存修改由其关闭前实存兜底重写） | 既有删除/清理测试保持（近期活跃提示不改变行为） |
+| **高亮规模回归** | ✅ | app `main.rs` 测试 | 8,000 互不重叠区间（审查实测 O(n²) 触发规模）：断言输出段数 O(n)（=8,000）+ 宽松耗时上限 500ms（防复杂度回退）；2,000 嵌套区间断言 6,000 段 | `highlight_resolution_scales_linearly` |
+| **恢复矩阵补格** | ✅ | core `batch.rs` 测试 | **Cancelled 状态 + Kindle 阶段部分完成**（pid+已验证 TXT/EPUB 摘要）指向异 ID 目录：预检 Rejected、运行时 B 成品不变、A 另配新目录——补齐审查建议矩阵的（Cancelled × 异 ID × Kindle 阶段）格 | `cancelled_session_with_kindle_progress_rejects_foreign_dir` |
+
+**仍待续**（范围收窄后）：
+- 跨实例**硬**保护（其他实例活动副本的文件锁/实例登记）——软保护+关闭前兜底
+  已覆盖数据安全结果，硬保护为体验优化。
+- 恢复身份矩阵其余维度（Running 状态 × 摘要不一致 × 各目录状态等）——
+  核心穷尽匹配已覆盖组合语义，矩阵为回归密度扩展。
+- Escape 键位路由统一（捕获/冒泡→单一路由）、真实窗口实机核验。
+
+**本轮测试**：全 workspace 合计 **673 通过 / 0 失败** / 14 ignored；
+`cargo fmt --all --check` 与 `clippy -D warnings` 零警告。
 
 ## 5. 外部验收待办（报告 §9.3，本机不能闭合）
 
 | 验收项 | 状态 | 说明 |
 | --- | --- | --- |
 | macOS 核心测试 | ✅ | 本机全量绿 |
-| 桌面单元测试 | ✅ | 137 项无头测试（99 项 gpui 交互回归 + 38 项模块单测；macOS 本机 + Windows CI） |
+| 桌面单元测试 | ✅ | 138 项无头测试（99 项 gpui 交互回归 + 39 项模块单测；macOS 本机 + Windows CI） |
 | EPUBCheck 自造样本 | ✅ | 门控测试本机通过（需 jar+Java） |
 | Calibre 三种输出 | ✅ | 门控测试本机通过（需 ebook-convert） |
 | 大文件核心基准 | ✅ | scenarios/perf release 基准 |

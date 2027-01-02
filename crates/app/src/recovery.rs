@@ -212,18 +212,48 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            // NG-160（五轮）：跨工作区软保护——**近期仍在更新**（默认 60 秒内
+            // mtime 变化）的存档可能属于另一个正在运行的工作区/实例（自动恢复
+            // 防抖 800ms + 周期落盘）。本会话活动文件已有精确保护，此处是对
+            // 其他实例的启发式警告：二次确认时提示，仍允许用户明确删除。
             if name_ok {
+                let recently_active = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() < 60);
                 match fs::remove_file(&path) {
                     Ok(()) => {
                         self.project.recoveries = project::recovery_infos();
-                        self.report(format!("已删除恢复存档 {}", path.display()), cx);
+                        let note = if recently_active {
+                            "（注意：该存档一分钟内仍在更新，可能属于另一个打开的窗口——如另一窗口有未保存修改，其关闭时会自动重写）"
+                        } else {
+                            ""
+                        };
+                        self.report(format!("已删除恢复存档 {}{note}", path.display()), cx);
                     }
                     Err(e) => self.report(format!("删除失败：{e}"), cx),
                 }
             }
         } else {
-            self.project.delete_confirm = Some(path);
-            self.report("再次点击「确认删除」才会删除（可能含未保存书稿）", cx);
+            self.project.delete_confirm = Some(path.clone());
+            // NG-160：首次确认即提示近期活跃（用户知情决策）。
+            let recently_active = || {
+                fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() < 60)
+            };
+            let active_hint = if recently_active() {
+                "；该存档一分钟内仍在更新，可能属于另一个打开的窗口"
+            } else {
+                ""
+            };
+            self.report(
+                format!("再次点击「确认删除」才会删除（可能含未保存书稿）{active_hint}"),
+                cx,
+            );
         }
         cx.notify();
     }

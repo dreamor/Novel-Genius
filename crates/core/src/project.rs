@@ -325,6 +325,23 @@ pub fn resolve_project_path(path: &str, project_dir: Option<&Path>) -> PathBuf {
 /// canonicalize（解析符号链接/Windows 短名）；不存在或项目目录本身相对（相对
 /// 参数启动）时按进程 CWD 补全为绝对。避免另存/恢复时相对资源漂移到新目录或
 /// 配置目录。CLI 与桌面共用同一语义。
+/// NG-154（五轮）：**词法绝对化**——只拼接项目目录并消 `.`/`..`，**不解析
+/// 符号链接**。用于源路径/资源基准等「逻辑路径」的归一：用户打开
+/// bundle/a.txt（符号链接 → original/a.txt）时，资源解释基准是 bundle/
+/// （用户所见目录），物理路径仅供文件身份判断（canonicalize）。与
+/// [`absolutize_resource`]（解析链接的物理归一）区分使用。
+pub fn lexical_absolutize(path: &str, project_dir: Option<&Path>) -> PathBuf {
+    let joined = resolve_project_path(path, project_dir);
+    if joined.is_absolute() {
+        lexical_clean(&joined)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => lexical_clean(&cwd.join(&joined)),
+            Err(_) => joined,
+        }
+    }
+}
+
 pub fn absolutize_resource(path: &str, project_dir: Option<&Path>) -> PathBuf {
     let joined = resolve_project_path(path, project_dir);
     if let Ok(c) = fs::canonicalize(&joined) {

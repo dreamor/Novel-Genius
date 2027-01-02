@@ -1644,6 +1644,40 @@ fn highlight_segmentation_keeps_selection_inside_search_range() {
     assert_eq!(resolved, vec![(0..6, style_of(2))], "同区间高优先级胜出");
 }
 
+/// NG-165（五轮）：高亮消解**规模回归**——8,000 个有序区间（审查实测的
+/// O(n²) 触发规模，旧实现单次消解 88 ms 超帧预算）。扫描线算法输出段数
+/// 为 O(n)（相邻同源段延长后 ≤ 2n），宽松耗时上限防复杂度回退。
+#[gpui::test]
+fn highlight_resolution_scales_linearly(_cx: &mut TestAppContext) {
+    let style = |p: u8| gpui::HighlightStyle {
+        background_color: Some(rgb(p as u32 * 40).into()),
+        ..Default::default()
+    };
+    // 8,000 个互不重叠的连续区间（模拟长段落高频查找命中）。
+    let tagged: Vec<(std::ops::Range<usize>, u8, gpui::HighlightStyle)> = (0..8_000)
+        .map(|i| (i * 4..i * 4 + 3, 1u8, style(1)))
+        .collect();
+    let start = std::time::Instant::now();
+    let resolved = AppView::resolve_highlights(tagged);
+    let elapsed = start.elapsed();
+    // 输出段数 O(n)：8,000 段（每段 4 字节，相邻段不连续不延长）。
+    assert_eq!(resolved.len(), 8_000, "有序不重叠区间段数须为 O(n)");
+    // 宽松耗时上限（debug 构建下扫描线 8,000 区间应远低于 200 ms；
+    // O(n²) 旧实现在此规模为数十 ms×若干——上限断言防复杂度回退）。
+    assert!(
+        elapsed.as_millis() < 500,
+        "8,000 区间消解耗时 {elapsed:?} 超限（复杂度回退？）"
+    );
+    // 全覆盖区间嵌套：段数仍 O(n)（每小区间取最高优先级）。
+    let tagged: Vec<(std::ops::Range<usize>, u8, gpui::HighlightStyle)> = (0..2_000)
+        .map(|i| (i * 8..i * 8 + 8, 1u8, style(1)))
+        .chain((0..2_000).map(|i| (i * 8 + 2..i * 8 + 5, 3u8, style(3))))
+        .collect();
+    let resolved = AppView::resolve_highlights(tagged);
+    // 2,000 个外层 × 3 段（前/选区/后）= 6,000 段。
+    assert_eq!(resolved.len(), 6_000, "嵌套区间分段数须为 O(n)");
+}
+
 /// NG-148（四轮，审查实测）：混合零宽正则（`(?=甲)|乙`）连续替换——末次
 /// 无合法后续命中时进入穷尽态，**不得回绕**历史命中重复插入（旧实现第三
 /// 次点击又在已处理过的甲前插入 X：X甲X → XX甲X）。

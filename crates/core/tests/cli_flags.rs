@@ -656,6 +656,90 @@ fn read_epub_image(out: &Path) -> String {
     s
 }
 
+/// NG-154（五轮，审查实测复现）：**符号链接源路径**——bundle/a.txt 是指向
+/// original/a.txt 的符号链接；项目记录相对 source_path "bundle/a.txt"。
+/// 旧实现另存时 `absolutize_resource` 的 canonicalize 把源路径解析为物理
+/// 路径 original/a.txt，副本重开后资源基准从 bundle/（绿）漂移到
+/// original/（红）。源路径须用**词法绝对化**（保留符号链接语义——用户的
+/// 打开路径决定资源解释基准），物理路径仅供文件身份判断。
+#[test]
+fn symlinked_source_path_keeps_logical_resource_base() {
+    // 符号链接测试在支持符号链接的平台执行。
+    if !cfg!(unix) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // original/（红图）+ bundle/a.txt → ../original/a.txt（符号链接）+ bundle/x.svg（绿）。
+    let original = root.join("original");
+    let bundle = root.join("bundle");
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::create_dir_all(&bundle).unwrap();
+    let green = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect fill="green"/></svg>"#;
+    let red =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect fill="red"/></svg>"#;
+    std::fs::write(original.join("a.txt"), "第1章 起\n![图](x.svg)\n").unwrap();
+    std::fs::write(original.join("x.svg"), red).unwrap();
+    std::fs::write(bundle.join("x.svg"), green).unwrap();
+    std::os::unix::fs::symlink("../original/a.txt", bundle.join("a.txt")).unwrap();
+    // 旧项目：相对 source_path 指向符号链接路径。
+    let book = novel_genius_core::model::OwnedBook::from_text(
+        "第1章 起\n![图](x.svg)\n",
+        "书",
+        None,
+        None,
+    )
+    .unwrap();
+    let mut p = novel_genius_core::project::Project::from_book(
+        book,
+        Default::default(),
+        Default::default(),
+        novel_genius_core::text::EncodingMeta {
+            encoding: novel_genius_core::text::Encoding::Utf8,
+            has_bom: false,
+        },
+        novel_genius_core::text::Newline::Lf,
+        None,
+    );
+    p.source_path = Some("bundle/a.txt".to_owned());
+    let rel = root.join("book.ngproj");
+    // 手工构造旧存档 JSON（正常 save 会归一源路径）。
+    let mut v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+    v["source_path"] = serde_json::json!("bundle/a.txt");
+    std::fs::write(&rel, v.to_string()).unwrap();
+    // 另存副本到 bundle/ 内。
+    let copy = bundle.join("copied.ngproj");
+    let out1 = root.join("另存输出");
+    let output = command(&rel)
+        .arg(&out1)
+        .args(["--format", "epub"])
+        .arg("--save-project")
+        .arg(&copy)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        read_epub_image(&out1).contains("green"),
+        "另存当次须用 bundle/（绿）"
+    );
+    // 重开副本：仍须用 bundle/（绿）——旧实现 canonicalize 成 original/a.txt
+    // 导致资源基准漂移到 original/（红）。
+    let out2 = root.join("重开输出");
+    let output = command(&copy)
+        .arg(&out2)
+        .args(["--format", "epub"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let img = read_epub_image(&out2);
+    assert!(
+        img.contains("green"),
+        "重开副本须保留符号链接逻辑路径（绿）：{img}"
+    );
+}
+
 /// NG-134（三轮，CLI 实测）：旧项目的**相对 source_path** 另存后重开不得解析
 /// 到工作目录——sub/book.ngproj 记录 "src/book.txt"（应为 sub/src/，黄图），
 /// 旧实现另存时按 CWD 归一成 工作目录/src/（粉图）。

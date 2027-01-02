@@ -461,10 +461,12 @@ impl AppView {
                     doc: Document::new(p.book),
                     // NG-112：相对源路径按存档所在目录绝对化（与落盘归一同一锚点），
                     // 恢复存档打开后资源定位不再依赖打开时的工作目录。
+                    // NG-154（五轮）：词法绝对化（不解析符号链接）——保留用户
+                    // 打开路径的资源解释语义。
                     source: p
                         .source_path
                         .as_ref()
-                        .map(|sp| core::project::absolutize_resource(sp, path.parent())),
+                        .map(|sp| core::project::lexical_absolutize(sp, path.parent())),
                     origin,
                     // NG-147（四轮）：记录恢复来源路径（未正式另存前受保护）。
                     // NG-162（五轮）：来源路径**打开时即词法绝对化**（相对路径
